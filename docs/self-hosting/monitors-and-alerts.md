@@ -113,15 +113,16 @@ Struct posts to Slack with your own Slack app:
    card is edited with the token too, and only the Slack app that posted a message can edit it
    (see below).
 
-With the `struct` command-line client, signed in to your server, flags add the channels and give
-them the token from a file, so it never appears on the command line:
+With the `struct` command-line client, signed in to your server with a
+[self-hosted profile](quick-start.md#optional-cli-access) named `local`, flags add the channels and
+give them the token from a file, so it never appears on the command line:
 
 ```bash
-struct notification-groups create --name "On call" --channel C0123ABCDE \
+struct --profile local notification-groups create --name "On call" --channel C0123ABCDE \
   --slack-bot-token-file ~/slack-bot-token
-struct notification-groups update "$GROUP_ID" --add-channel C0456FGHIJ \
+struct --profile local notification-groups update "$GROUP_ID" --add-channel C0456FGHIJ \
   --slack-bot-token-file ~/slack-bot-token
-struct notification-groups test "$GROUP_ID"
+struct --profile local notification-groups test "$GROUP_ID"
 ```
 
 `--slack-bot-token-file -` reads the token from standard input. Without the option, the client

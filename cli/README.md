@@ -109,6 +109,12 @@ report completed. Review `unknown` and `unsupported` separately. The checker run
 locally without starting the application. Confirm delivery with fresh traffic and
 `struct observations verify` after deployment.
 
+The `EXPECTATION` column in `verify` (`activationExpectation` with `--json`) shows
+`awaiting_code` for a baseline whose description starts with the line `[awaiting-code]`,
+published for code that may not be deployed yet. It never changes the status or health
+beside it. After rollout, check fresh values even if an older version is delivering,
+then clear the line. A dash means the server doesn't report the expectation.
+
 ## Moving to CLI 7
 
 For MCP setup, replace bare `struct connect` or `struct connect --agent claude_code` with `struct mcp install --client claude --print`. Replace `struct connect --agent cursor` with `struct mcp install --client cursor --print`. Omit `--print` to apply the configuration. Replace `struct connect --agent other_mcp` with `struct mcp url` and enter the URL in your client. Use `struct connect <provider>` for Cloud integrations.

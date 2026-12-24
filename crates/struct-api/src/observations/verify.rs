@@ -120,6 +120,7 @@ pub struct VerificationItem {
     pub observation_id: String,
     pub enabled: bool,
     pub status: &'static str,
+    pub activation_expectation: &'static str,
     pub trace_count: i64,
     pub log_count: i64,
     pub metrics_seen: Vec<String>,
@@ -919,6 +920,19 @@ async fn declared_by_observation(
     Ok(out)
 }
 
+/// Which code an Observation's author expects it to run on: `awaiting_code` when the first line of
+/// its baseline's description is `[awaiting-code]`. An overlay's description never says so.
+fn activation_expectation(observation: &Observation) -> &'static str {
+    let marked = ["[awaiting-code]\n", "[awaiting-code]\r\n"]
+        .iter()
+        .any(|line| observation.description.starts_with(line));
+    if observation.baseline_revision > 0 && marked {
+        "awaiting_code"
+    } else {
+        "current_code"
+    }
+}
+
 /// What every Observation's check of one scope shares.
 struct ScopeChecks<'a> {
     check: &'a Check<'a>,
@@ -937,6 +951,7 @@ impl ScopeChecks<'_> {
         index: usize,
         observation: &Observation,
     ) -> Result<(usize, VerificationItem), Failure> {
+        let activation_expectation = activation_expectation(observation);
         let issues = self
             .by_observation
             .get(&observation.observation_id)
@@ -949,6 +964,7 @@ impl ScopeChecks<'_> {
                     observation_id: observation.observation_id.clone(),
                     enabled: false,
                     status: "stopped",
+                    activation_expectation,
                     trace_count: 0,
                     log_count: 0,
                     metrics_seen: Vec::new(),
@@ -982,6 +998,7 @@ impl ScopeChecks<'_> {
                 observation_id: observation.observation_id.clone(),
                 enabled: true,
                 status,
+                activation_expectation,
                 trace_count: found.trace_count,
                 log_count: found.log_count,
                 metrics_seen: found.metrics_seen,

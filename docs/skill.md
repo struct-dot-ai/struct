@@ -14,7 +14,7 @@ For onboarding, investigations, Observations and monitoring, follow the [struct-
 If using the [CLI](https://docs.struct.ai/reference/cli.md):
 
 - **6.1.0:** Run `struct whoami --json`. There is no `profile` command.
-- **7:** Run `struct profile show` first. Confirm `cloud` and the intended API address, then run `struct whoami --json`. For a named profile, keep it on every command, including `struct --profile work profile show` and `struct --profile work whoami --json`.
+- **7:** Run `struct profile show` first. Confirm `cloud` and the intended API address, then run `struct whoami --json`. For a named profile, make sure every command names it once, including `struct --profile work profile show` and `struct --profile work whoami --json`.
 
 Check the returned workspace before continuing. `STRUCT_TOKEN` overrides saved logins; check [token bindings](https://docs.struct.ai/reference/cli-automation.md#environment) before using it with CLI 7.
 
@@ -30,4 +30,4 @@ struct login --profile local --mode self-hosted --server https://struct.example.
 
 Run `struct --profile local profile show`. Confirm `self-hosted` and the exact server address before a read such as `struct --profile local monitors list --json`. Use your profile name in place of `local` throughout. **Never retry without the profile:** saving it does not change the Cloud default.
 
-[Configure the application separately](https://docs.struct.ai/self-hosting/sending-data.md). Python and Node.js SDKs default to Cloud, not the CLI profile. For direct `struct.init` calls, pass your server's ingest URL as `endpoint`, plus `environment` and `service_name` (Python) or `serviceName` (Node.js). Verify the destination before supplying a key. Start with telemetry only; leave the SDK's Observation API address unset unless SDK and server compatibility is verified.
+[Configure the application separately](https://docs.struct.ai/self-hosting/sending-data.md). Python and Node.js SDKs default to Cloud, not the CLI profile. For direct `struct.init` calls, pass your server's ingest URL as `endpoint`, plus `environment` and `service_name` (Python) or `serviceName` (Node.js). Verify the destination before supplying a key. Start with telemetry. To load Observations too, set the SDK's API address (`api_url`, `apiUrl` or `STRUCT_API_URL`) to your server, after checking [which SDK releases can load them](https://docs.struct.ai/self-hosting/sending-data.md#observations).

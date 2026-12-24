@@ -1235,11 +1235,14 @@ export class StructSDK {
    */
   flush(timeoutMs?: number): Promise<void> {
     const timeout = flushTimeout(timeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS);
+    const began = Date.now();
     return flushStructComponents(timeout).then(
       (completed) => {
         if (completed) return;
         safe(
-          () => this._internalLogger.debug(`Struct SDK flush stopped waiting after ${timeout}ms (ingest may be slow)`),
+          () => this._internalLogger.debug(
+            `Struct SDK flush stopped waiting after ${Math.min(timeout, Date.now() - began)}ms (ingest may be slow)`
+          ),
           "flush.timeout_log",
           this._internalLogger
         );
