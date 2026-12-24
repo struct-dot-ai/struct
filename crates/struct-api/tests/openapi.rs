@@ -1,8 +1,8 @@
 //! The OpenAPI document the server writes about itself agrees with the contract: every served
 //! route is in it, and every built route declares the contract's key, body and answers.
 
-use serde_json::Value;
-use struct_api::contract::{Contract, Status};
+use serde_json::{json, Value};
+use struct_api::contract::{Contract, Credential, Status};
 use struct_api::error::ApiError;
 use struct_api::openapi::document;
 use struct_api::routes::built;
@@ -50,6 +50,36 @@ fn the_document_lists_every_served_route_and_no_other() {
         .sum();
     assert_eq!(documented, contract.served().count());
     assert_eq!(doc["servers"][0]["url"], "/api");
+}
+
+/// Every served route states its own security, so none that the shapes give the whole document
+/// applies to it: an empty list for a route that takes no key, the key scheme for any other.
+#[test]
+fn every_served_route_states_the_security_of_its_key() {
+    let contract = Contract::get();
+    let doc = document();
+    let mut open = 0;
+    for endpoint in contract.served() {
+        let pointer = format!(
+            "/paths/{}/{}",
+            endpoint.path.replace('~', "~0").replace('/', "~1"),
+            endpoint.method.as_str().to_ascii_lowercase()
+        );
+        let expected = if endpoint.credential == Some(Credential::None) {
+            open += 1;
+            json!([])
+        } else {
+            json!([{ "StructKey": [] }])
+        };
+        assert_eq!(
+            doc.pointer(&format!("{pointer}/security")),
+            Some(&expected),
+            "{} {}",
+            endpoint.method,
+            endpoint.path
+        );
+    }
+    assert!(open > 0, "the contract has routes that take no key");
 }
 
 #[test]
