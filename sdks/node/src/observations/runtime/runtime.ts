@@ -71,10 +71,12 @@ export const MAX_FAULTS = 10;
  */
 export const MAX_OPEN_CALLS = 4096;
 const TICK_MS = 1_000;
-/** Batches one flush drains, and the most a metric cut may fill. */
+/** Batches of a metric cut one drain packs, and the most a cut may fill. */
 const MAX_BATCHES_PER_DRAIN = 32;
 /** How long an Observation's health shows lost records after the last one, so someone checking later sees it. */
 const LOSS_SHOWN_MS = 5 * 60_000;
+/** Why records were lost that `shutdown()` had no time or no working connection for, as Python names it. */
+const ABANDONED = 'shutdown_abandoned';
 const BATCH_RECORDS = 512;
 
 export interface GuardSite {
@@ -572,6 +574,8 @@ export class ObservationsRuntime {
   private waking = false;
   /** The last tick asked for everything waiting to go, however little. */
   private due = false;
+  /** The Observations `reportUnsent` last found with records unsent. */
+  private unsent = new SavedSet<string>();
   /** Runs an early send outside the captured call that made it ready: nothing it starts inherits that request's context. */
   private readonly inOwnContext = keepAsyncContext();
   private readonly freshness: Freshness;
@@ -1587,12 +1591,13 @@ export class ObservationsRuntime {
     }
   }
 
-  /** Ticks the core (metric intervals, expired spans), then drains it into delivery. `force`
-   * collects the current metric interval now: for a flush, before an instance may freeze. A flush
-   * drains everything there is room for; the tick sends one batch and leaves the rest to `wake`. */
-  private drain(force = false): void {
+  /** Ticks the core (metric intervals, expired spans), then drains one batch into delivery and leaves
+   * the rest to `wake`. `force` collects the current metric interval now: for a flush, before an
+   * instance may freeze. True when an interval was collected. */
+  private drain(force = false): boolean {
     const core = this.core;
-    if (core === undefined || this.inCore) return;
+    if (core === undefined || this.inCore) return false;
+    let collected: boolean;
     this.inCore = true;
     try {
       if (core.cutTemporary()) {
@@ -1600,12 +1605,10 @@ export class ObservationsRuntime {
         const bound = setItems(this.bound);
         for (let i = 0; i < bound.length; i++) this.refresh(bound[i]);
       }
-      core.tick(force);
+      collected = core.tick(force);
       const ownsCut = this.continuation === undefined;
       this.due = core.waiting > 0;
-      let prepared = 0;
-      if (force) prepared = this.sendAll(core);
-      else if (this.shouldSend(core) && this.sendOne(core)) prepared++;
+      let prepared = this.shouldSend(core) && this.sendOne(core) ? 1 : 0;
       if (ownsCut) {
         while (prepared < MAX_BATCHES_PER_DRAIN && core.drainPaid()) prepared++;
         if (core.paidFrames > 0) this.continuation = startTimer(() => this.finishContinuation(core), 0);
@@ -1614,6 +1617,7 @@ export class ObservationsRuntime {
       this.leaveCore();
     }
     this.wake();
+    return collected;
   }
 
   /**
@@ -1633,13 +1637,6 @@ export class ObservationsRuntime {
     if (batch === null) return false;
     this.delivery.offer(batch, core.contents);
     return true;
-  }
-
-  /** Drains what waits into the send queue while it has room, and returns how many batches that took. */
-  private sendAll(core: Core): number {
-    let prepared = 0;
-    while (prepared < MAX_BATCHES_PER_DRAIN && core.waiting > 0 && this.delivery.hasRoom() && this.sendOne(core)) prepared++;
-    return prepared;
   }
 
   /**
@@ -1738,11 +1735,9 @@ export class ObservationsRuntime {
 
   /** Conditions the tick finds: Observations that lost records, no transform active, files the transform failed on. */
   private reportProcess(): void {
-    const losses = this.core?.takeLosses() ?? [];
-    for (let i = 0; i < losses.length; i++) {
-      const { observationId, reason } = losses[i];
-      this.health.report(`lost:${reason}:${observationId}`, reason, 'capacity_rejected', observationId, LOSS_SHOWN_MS);
-    }
+    const losses = this.core?.takeLosses() ?? {};
+    const reasons = saved.keys(losses);
+    for (let i = 0; i < reasons.length; i++) this.reportLost(losses[reasons[i]]!, reasons[i]);
     if (this.configApplied && this.modules.length === 0 && !loadHookInstalled()) {
       // No module registered and no load-time transform installed: no transform ran here. When
       // the load-time entry ran and refused, its reason is the code (`unsupported_node`,
@@ -1770,6 +1765,11 @@ export class ObservationsRuntime {
       this.health.report(key, failure.reason, 'installation_failed');
     }
     if (failures.dropped > 0) this.health.report('transform:dropped', 'unchanged_files_dropped', 'installation_failed');
+  }
+
+  private reportLost(observations: SavedSet<string>, reason: string): void {
+    const ids = observations.items();
+    for (let i = 0; i < ids.length; i++) this.health.report(`lost:${reason}:${ids[i]}`, reason, 'capacity_rejected', ids[i], LOSS_SHOWN_MS);
   }
 
   private deliveryStatus(): string | undefined {
@@ -1861,26 +1861,26 @@ export class ObservationsRuntime {
       };
     }
     this.prepareFlush();
-    this.drain(true);
-    let wait = this.delivery.flushWait();
     const core = this.core;
-    if (core === undefined || core.waiting === 0) return wait;
-    // The send queue had no room for the rest, which goes once these batches are sent. After a
-    // failed attempt there is still none, and the flush ends as it does for the batches it leaves.
+    let wait!: { done: Promise<boolean>; drop: () => void };
     let dropped = false;
-    const done = chain(wait.done, () => {
-      if (dropped || this.core !== core || this.inCore || !this.delivery.hasRoom()) return undefined;
-      this.inCore = true;
+    // Whether all this flush covers has left the core. Set once the current metric interval is
+    // collected, after the last one's points have gone; what is captured later doesn't extend it.
+    let left: (() => boolean) | undefined;
+    // Each round waits for the batches queued by then. The flush ends with the round that has the
+    // last of what it covers, or when a request fails.
+    const round = (): Promise<void> => {
+      let more = core !== undefined && this.core === core;
       try {
-        this.sendAll(core);
+        if (more && this.drain(left === undefined)) left ??= core!.mark();
+        more &&= left?.() !== true;
       } catch {
         this.fault();
-      } finally {
-        this.leaveCore();
       }
       wait = this.delivery.flushWait();
-      return wait.done;
-    });
+      return chain(wait.done, (sent) => (sent && more && !dropped ? round() : undefined));
+    };
+    const done = round();
     return {
       done,
       drop: () => {
@@ -1902,6 +1902,27 @@ export class ObservationsRuntime {
     } catch {
       // Health is best effort.
     }
+  }
+
+  /**
+   * `prepareFlush` for shutdown's last health flush: also reports each Observation with records not
+   * sent yet. Asked again, it clears those whose records have gone since. True while any are left.
+   */
+  reportUnsent(): boolean {
+    if (this.stopped) return false;
+    const unsent = new SavedSet<string>();
+    try {
+      this.core?.addUnsent(unsent);
+      this.delivery.addUnsent(unsent);
+      const before = this.unsent.items();
+      for (let i = 0; i < before.length; i++) if (!unsent.has(before[i])) this.health.recover(`lost:${ABANDONED}:${before[i]}`);
+      this.unsent = unsent;
+      this.reportLost(unsent, ABANDONED);
+    } catch {
+      // Health is best effort.
+    }
+    this.prepareFlush();
+    return unsent.size > 0;
   }
 
   /**

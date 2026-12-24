@@ -1145,13 +1145,26 @@ export class StructSDK {
 
     // Order matches the previous behavior (logger first, tracer second) so
     // any consumer that depended on relative ordering keeps working.
-    const flushAll = async (): Promise<void> => {
-      const captures = observations?.forceFlush().catch(() => undefined);
-      const health = this._healthLogs?.processor.flushWithin(timeout);
-      if (captures) await captures;
+    const flushProviders = async (): Promise<void> => {
       await this._loggerProvider?.shutdown().catch(() => undefined);
       await this._tracerProvider?.shutdown().catch(() => undefined);
-      await health;
+    };
+    const flushAll = async (): Promise<void> => {
+      const started = performance.now();
+      const providers = flushProviders();
+      const flushHealth = () => this._healthLogs?.processor.flushWithin(timeout - (performance.now() - started));
+      // The last part of the time is kept to report what captures lost. What hasn't gone by then is
+      // reported too, and still goes until the deadline.
+      const captures = observations?.flushWithin(timeout - (timeout < 4_000 ? timeout / 4 : 1_000));
+      void flushHealth();
+      await captures;
+      if (observations?.reportUnsent()) {
+        void flushHealth();
+        await observations.forceFlush().catch(() => undefined);
+        observations.reportUnsent();
+      }
+      await flushHealth();
+      await providers;
     };
 
     // The deadline race uses timer functions saved at load and no `Promise.race` (it iterates its

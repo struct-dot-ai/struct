@@ -14,7 +14,7 @@
  * A dropped batch counts once per record, in `X-Struct-Delivery`'s `refused`.
  */
 import { getObservationsState } from '../../global-state.js';
-import { MAX_BATCH_BYTES, type BatchContents } from './core/codec.js';
+import { addOwners, MAX_BATCH_BYTES, type BatchContents } from './core/codec.js';
 import {
   append,
   byteLength,
@@ -94,6 +94,7 @@ export interface DeliveryStatus {
 /** One batch being compressed, the flush callers waiting for it, and the batch it became. */
 interface Compression {
   waiting: SavedSet<(job: Compression) => void>;
+  contents?: BatchContents;
   pending?: Pending;
   reserved: boolean;
 }
@@ -281,7 +282,7 @@ export class Delivery {
     this.compressingBytes += size;
     shared.batches++;
     shared.bytes += size;
-    const job: Compression = { waiting: new SavedSet(), reserved: reserved !== undefined };
+    const job: Compression = { waiting: new SavedSet(), contents, reserved: reserved !== undefined };
     this.compressed.add(job);
     const compressed = chain(
       gzipAsync(batch),
@@ -365,21 +366,23 @@ export class Delivery {
    * when it starts (later ones don't extend it), and ends when they are sent or dropped, when the
    * send it took over stops (a failure, or a server's `Retry-After`), or when its caller drops
    * it. Each caller's process hold and wait end exactly once, whichever comes first; other
-   * callers' stay. Requests never hold the process themselves; these holds do.
+   * callers' stay. Requests never hold the process themselves; these holds do. `done` tells
+   * whether there were batches to wait for and all of them were sent or dropped.
    */
-  flushWait(): { done: Promise<void>; drop: () => void } {
-    if (this.stopped) return { done: resolved(undefined), drop: () => undefined };
+  flushWait(): { done: Promise<boolean>; drop: () => void } {
+    if (this.stopped) return { done: resolved(false), drop: () => undefined };
     this.flushing++;
     // Holds the process (not `unref`'d) until this caller's wait ends; saved timer functions.
     const keepAlive = startTimer(() => undefined, 1 << 30, { repeat: true, unref: false });
     this.keepAlives.add(keepAlive);
-    let resolve!: () => void;
-    const done = new saved.SafePromise<void>((r) => (resolve = r));
+    let resolve!: (all: boolean) => void;
+    const done = new saved.SafePromise<boolean>((r) => (resolve = r));
     // This flush's batches: those queued now, and those its compressions still running become.
     // Later offers are not this flush's. Every subscription below is one the caller leaves.
     const watched: Pending[] = [];
     const jobs = this.compressed.items(), compressing: Compression[] = [];
     for (let i = 0; i < jobs.length; i++) if (!jobs[i].reserved) append(compressing, jobs[i]);
+    const any = this.queue.length + compressing.length > 0;
     let compressLeft = compressing.length;
     let left = 0;
     let finished = false;
@@ -396,7 +399,7 @@ export class Delivery {
       watched.length = 0;
       compressing.length = 0;
       this.flushing--;
-      resolve();
+      resolve(any && left <= 0 && compressLeft === 0);
       // A batch a failed flush left behind goes back to the background schedule.
       if (this.flushing === 0 && this.queue.length > 0) this.kick();
     };
@@ -471,6 +474,16 @@ export class Delivery {
       pending.prepared = undefined;
     }
     this.queue.length = 0;
+  }
+
+  /** Adds each Observation with records in a batch not yet sent or dropped. */
+  addUnsent(owners: SavedSet<string>): void {
+    const batches: { contents?: BatchContents }[] = this.compressed.items();
+    for (let i = 0; i < this.queue.length; i++) append(batches, this.queue[i]);
+    for (let i = 0; i < batches.length; i++) {
+      const contents = batches[i].contents;
+      if (contents !== undefined) for (let c = 0; c < contents.length; c++) addOwners(owners, contents[c].entry);
+    }
   }
 
   /** Batches admitted and not yet sent or dropped, and their bytes. */

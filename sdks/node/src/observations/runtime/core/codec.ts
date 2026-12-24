@@ -5,7 +5,7 @@
  */
 import { TextEncoder } from 'node:util';
 
-import { append, saved } from '../primordials.js';
+import { append, saved, type SavedSet } from '../primordials.js';
 import { BOOL, FLOAT, INT, Issue, LongText, STRING_LIMIT } from './values.js';
 
 const MAGIC = [0x53, 0x4f, 0x43, 0x32];
@@ -37,12 +37,19 @@ export interface Entry {
   /** The encoding ID, 32 bytes. */
   id: Uint8Array;
   signature: readonly number[];
+  /** Empty for a metric, which several Observations can declare. */
   observationId: string;
+  /** Whose records these are. */
+  observations: readonly string[];
   overlayId?: string;
   revision: number;
   functionName: string | null;
   filePath: string | null;
   line: number | null;
+}
+
+export function addOwners(owners: SavedSet<string>, entry: Entry): void {
+  for (let i = 0; i < entry.observations.length; i++) owners.add(entry.observations[i]);
 }
 
 /** How many of a batch's records each definition has, so a lost batch is counted record by record. */

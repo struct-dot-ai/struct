@@ -103,22 +103,16 @@ describe('health conditions', () => {
   it('reported for a time recover by themselves once it passes without another report', () => {
     const now = { t: 0 };
     const { health, rows } = table(now);
-    const lose = () => health.report('lost:queue_full:orders', 'queue_full', 'capacity_rejected', 'orders', 100_000);
-    lose();
-    health.collect();
-    now.t = 90_000;
-    lose();
-    health.collect();
-    now.t = 189_999;
-    health.collect();
-    expect(rows.map((r) => r.reason)).toEqual(['capacity_rejected', 'capacity_rejected', 'capacity_rejected']);
-    now.t = 190_000;
-    health.collect();
-    expect(rows.map((r) => r.reason).slice(3)).toEqual(['recovered']);
+    const sent: number[] = [];
+    for (const t of [0, 90_000, 189_999, 190_000, 400_000]) {
+      now.t = t;
+      if (t <= 90_000) health.report('lost:queue_full:orders', 'queue_full', 'capacity_rejected', 'orders', 100_000);
+      health.collect();
+      sent.push(rows.length);
+    }
+    expect(sent).toEqual([1, 2, 3, 4, 4]);
+    expect(rows.map((r) => r.reason)).toEqual(['capacity_rejected', 'capacity_rejected', 'capacity_rejected', 'recovered']);
     expect(health.keys()).toEqual([]);
-    now.t = 400_000;
-    health.collect();
-    expect(rows).toHaveLength(4);
   });
 
   it('send every change of a flapping condition in order, then repeat its last state on the same cadence', () => {

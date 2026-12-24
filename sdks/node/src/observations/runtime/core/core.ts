@@ -10,7 +10,7 @@
  * appends one fixed-shape record; format 2 encoding and compression run in the batcher.
  * Only the main thread calls it, and never reentrantly.
  */
-import { append, blank, byteLength, hasOwn, lowerCase, matches, put, safe, saved, SavedSet, toJson, utf8, viewLength } from '../primordials.js';
+import { append, blank, byteLength, hasOwn, indexOfItem, lowerCase, matches, put, safe, saved, SavedSet, toJson, utf8, viewLength } from '../primordials.js';
 import { systemClocks, type Clocks } from '../freshness.js';
 import type { CutCredit } from '../delivery.js';
 import { Health } from '../health.js';
@@ -36,6 +36,7 @@ import {
   SharedSpanIds,
   SpanRecord,
   type RefusalCounter,
+  addOwners,
   encodeBatch,
   MAX_RECORDS,
   SEED_BYTES,
@@ -266,12 +267,6 @@ interface Instrument {
   retiredOwners: number;
   historicCount: number;
   lostLateHistory: boolean;
-}
-
-/** An Observation that lost records, and why. */
-export interface Loss {
-  observationId: string;
-  reason: string;
 }
 
 /** One definition's diagnostic under one reason. */
@@ -649,8 +644,8 @@ export class Core {
   onBatchReady: (() => void) | undefined;
   /** What the last batch drained carries. */
   contents: BatchContents = [];
-  /** Whose records were lost, and why, since `takeLosses` last asked. */
-  private losses: Record<string, Loss | undefined> = { __proto__: null } as unknown as Record<string, Loss | undefined>;
+  /** Whose records were lost since `takeLosses` last asked, by reason. */
+  private losses = { __proto__: null } as unknown as Record<string, SavedSet<string> | undefined>;
   private instruments: Record<string, Instrument | undefined> = { __proto__: null } as unknown as Record<string, Instrument | undefined>;
   private instrumentCount = 0;
   private readonly retiredInstruments = { __proto__: null } as unknown as Record<string, Instrument | undefined>;
@@ -1619,6 +1614,13 @@ export class Core {
     return this.queueTail - this.queueHead + this.points.length - this.pointsHead;
   }
 
+  /** Tells, when asked later, whether all that waits now has left for batches. */
+  mark(): () => boolean {
+    const last = this.admitted;
+    const points = this.pointsHead < this.points.length ? this.points : undefined;
+    return () => this.admitted - (this.queueTail - this.queueHead) >= last && this.points !== points;
+  }
+
   /**
    * Whether enough waits for a batch of its own: a usual one, or a full one while the sender is
    * `behind`. Metric points never wait for more: the next interval isn't collected until they go.
@@ -1636,7 +1638,7 @@ export class Core {
   private lose(entry: Entry, reason: string, count: number): void {
     this.refuse(reason, count);
     this.countDefinition(entry.id, hexOf32(entry.id), reason, count);
-    this.losses[reason + ':' + entry.observationId] ??= { observationId: entry.observationId, reason };
+    addOwners(this.losses[reason] ??= new SavedSet<string>(), entry);
   }
 
   /** `lose` for every record of a batch. */
@@ -1644,14 +1646,19 @@ export class Core {
     for (let i = 0; i < contents.length; i++) this.lose(contents[i].entry, reason, contents[i].count);
   }
 
-  /** The Observations that lost records since the last call. */
-  takeLosses(): Loss[] {
-    const keys = saved.keys(this.losses);
-    const out: Loss[] = [];
-    if (keys.length === 0) return out;
-    for (let i = 0; i < keys.length; i++) append(out, this.losses[keys[i]] as Loss);
-    this.losses = { __proto__: null } as unknown as Record<string, Loss | undefined>;
-    return out;
+  /** The Observations that lost records since the last call, by reason. */
+  takeLosses(): Record<string, SavedSet<string> | undefined> {
+    const losses = this.losses;
+    this.losses = { __proto__: null } as unknown as typeof losses;
+    return losses;
+  }
+
+  /** Adds each Observation with something still here, the current metric interval included. */
+  addUnsent(owners: SavedSet<string>): void {
+    this.collect(now());
+    while (this.drainPaid()) continue;
+    for (let i = this.queueHead; i < this.queueTail; i++) addOwners(owners, entryOf(this.queue[i]!));
+    for (let i = this.pointsHead; i < this.points.length; i++) addOwners(owners, this.points[i].entry);
   }
 
   /** A definition's refusal: in the reason's total and in its own diagnostic. */
@@ -1716,15 +1723,18 @@ export class Core {
     return rotated;
   }
 
-  /** The controller's tick: collects the metric interval every minute (now, with `force`). True when points wait. */
+  /**
+   * The controller's tick: collects the metric interval every minute (now, with `force`), unless
+   * the last one's points still wait. True when it did.
+   */
   tick(force: boolean, at = now()): boolean {
     if (this.openSpans !== 0) this.clearCutPairs(at, true);
-    if (force || at - this.intervalStart >= COLLECTION_INTERVAL_NS) {
-      if (this.pointsHead < this.points.length) this.refuse('metric_collection_skipped');
-      else this.collect(at);
-    }
+    const due = force || at - this.intervalStart >= COLLECTION_INTERVAL_NS;
+    const collects = due && this.pointsHead === this.points.length;
+    if (collects) this.collect(at);
+    else if (due && !force) this.refuse('metric_collection_skipped');
     if (this.retry.length > 0) this.registerMetrics();
-    return this.pointsHead < this.points.length || this.frozenCut !== undefined;
+    return collects;
   }
 
   /**
@@ -2419,8 +2429,8 @@ export class Core {
       const id = hexBytes(encoding.id, 32);
       if (id === null) refused('encoding_refused');
       const entry: Entry = binding
-        ? { key: '', kind, id, signature, observationId: observation.id, revision: overlayId === undefined ? observation.revision : publication ?? 0, overlayId, functionName: code.functionName, filePath: code.filePath, line: code.line }
-        : { key: '', kind, id, signature, observationId: '', revision: 0, overlayId: undefined, functionName: null, filePath: null, line: null };
+        ? { key: '', kind, id, signature, observationId: observation.id, observations: [observation.id], revision: overlayId === undefined ? observation.revision : publication ?? 0, overlayId, functionName: code.functionName, filePath: code.filePath, line: code.line }
+        : { key: '', kind, id, signature, observationId: '', observations: [observation.id], revision: 0, overlayId: undefined, functionName: null, filePath: null, line: null };
       entry.key = entry.overlayId === undefined
         ? `${encoding.id}\u0000${entry.observationId}\u0000${entry.revision}\u0000${entry.functionName ?? ''}\u0000${entry.filePath ?? ''}\u0000${entry.line ?? ''}`
         : entryKey(entry, entry.revision);
@@ -2993,6 +3003,15 @@ export class Core {
     this.retiredCount--;
   }
 
+  /** Points made from now on belong to the entry's Observation too. Any the package has dropped leave the list. */
+  private share(instrument: Instrument, entry: Entry): void {
+    const id = entry.observations[0], known = instrument.entry.observations;
+    if (indexOfItem(known, id) >= 0) return;
+    const observations = [id];
+    for (let i = 0; i < known.length; i++) if (this.config.byId?.[known[i]] !== undefined) append(observations, known[i]);
+    instrument.entry = { ...instrument.entry, observations };
+  }
+
   private registerMetrics(reconcile = false): void {
     const health = this.registrationHealth;
     let pending: SavedSet<string> | undefined;
@@ -3034,6 +3053,7 @@ export class Core {
           name.count++;
         }
         action.instrument = instrument;
+        this.share(instrument, action.entry);
         if (binding.registered++ === 0) this.metricBindings++;
       }
       if (binding.registered < binding.metrics.length) {
