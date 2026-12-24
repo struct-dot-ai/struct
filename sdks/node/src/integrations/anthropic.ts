@@ -44,7 +44,7 @@ import { propagateUserPromptToParent as sharedPropagateUserPromptToParent } from
 import { instrumentCall } from "../instrument.js";
 import { loadCopies, loadOptionalCopies } from "./load.js";
 import { createOwnershipSlot } from "./shared-ownership.js";
-import { followReader, readInStore } from "./stream-reader.js";
+import { followReaders, readInStore } from "./stream-reader.js";
 import { getSharedRegistry } from "./weak-registry.js";
 import {
   GEN_AI,
@@ -727,9 +727,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       } = {};
       const originalIter = it[Symbol.asyncIterator]!.bind(it);
       try {
-        it[Symbol.asyncIterator] = () => {
-          const reader = originalIter();
-          return followReader(reader, (inner) => ({
+        it[Symbol.asyncIterator] = followReaders(originalIter, (inner) => {
+          return {
             next: () =>
               runWithStore(storeSnapshot, () =>
                 inner.next().then(
@@ -780,8 +779,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 finalize(undefined, e);
                 return inner.throw ? inner.throw(e) : Promise.reject(e);
               }),
-          }), () => finalize(undefined, undefined));
-        };
+          };
+        });
       } catch {
         // The resolved stream object is frozen/sealed or the property is
         // non-writable — assigning Symbol.asyncIterator threw. A successful
@@ -800,7 +799,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     }): void {
       const originalIter = target[Symbol.asyncIterator]!.bind(target);
       try {
-        target[Symbol.asyncIterator] = () => readInStore(originalIter(), storeSnapshot);
+        target[Symbol.asyncIterator] = readInStore(originalIter, storeSnapshot);
       } catch {
         // Same hazard class as instrumentRawStream above: the target is
         // frozen/sealed or the property is non-writable. This call happens

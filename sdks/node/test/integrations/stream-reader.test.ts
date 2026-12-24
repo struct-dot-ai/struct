@@ -80,6 +80,9 @@ function langchainCalls(release: string, library: string): Streaming[] {
 
 const contentOf = (piece: any): unknown => piece.content ?? piece;
 
+/** Whether leaving an `await using` block can dispose of a generator: Node 24 and later. */
+const disposable = (Symbol as any).asyncDispose in (async function* () {})();
+
 /** The name of everything the app can reach on `reader`, inherited or not. */
 function offers(reader: object): string[] {
   const names = new Set<string>();
@@ -125,6 +128,14 @@ describe.each([
     });
   });
 
+  it.runIf(disposable)("reads one piece by hand and disposes of the reader", async () => {
+    await expectSame(async (reader) => {
+      const first = contentOf((await reader.next()).value);
+      await (reader as any)[Symbol.asyncDispose]();
+      return { first, readOn: await reader.next().catch(String) };
+    });
+  });
+
   it("finds everything the package's reader offers", async () => {
     const span = await expectSame(async (reader) => {
       const found = offers(reader);
@@ -141,12 +152,55 @@ it.each(["langchain-core-v0", "@langchain/core"])("a model in %s keeps LangChain
   expect(offers(langchainModel(library)._streamIterator("hi"))).toEqual(withoutStruct);
 });
 
-it("hands over a reader Struct can't change as it is, and ends the record", async () => {
-  const { spanExporter } = await setupBoth();
-  const reader = Object.freeze({ next: async () => ({ done: true, value: undefined }) });
-  const stream = { [Symbol.asyncIterator]: () => reader };
-  const create = wrapCreate((() => Promise.resolve(stream)) as never) as (params: object) => Promise<typeof stream>;
+/** Reads `events`, and starts again after the last one, so a second call can use it too. */
+function reusableReader(): Reader {
+  let at = 0;
+  const end = (value?: unknown) => ((at = 0), { done: true as const, value });
+  return {
+    next: async () => (at < events.length ? { done: false, value: events[at++] } : end()),
+    return: async (value) => end(value),
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
+}
 
-  expect((await create({ model: "claude-x", stream: true }))[Symbol.asyncIterator]()).toBe(reader);
-  expect(spanExporter.getFinishedSpans()).toHaveLength(1);
+describe("two calls in a row are each recorded once, with their answer", () => {
+  /** Each call gets `stream()`. The app reads one piece by hand and loops over the rest. */
+  async function expectBothRecorded(stream: () => AsyncIterable<any>): Promise<void> {
+    const { spanExporter } = await setupBoth();
+    const create = wrapCreate((() => Promise.resolve(stream())) as never) as (params: object) => Promise<AsyncIterable<any>>;
+    for (let call = 0; call < 2; call++) {
+      const reader = (await create({ model: "claude-x", stream: true }))[Symbol.asyncIterator]() as Reader;
+      const pieces = [(await reader.next()).value];
+      for await (const piece of reader) pieces.push(piece);
+      expect(pieces).toEqual(events);
+    }
+    const answer = { "gen_ai.response.id": "msg_1", "gen_ai.usage.input_tokens": 7, "gen_ai.usage.output_tokens": 3 };
+    expect(spanExporter.getFinishedSpans().map((span) => span.attributes)).toMatchObject([answer, answer]);
+  }
+
+  it.each<[string, (reader: Reader) => Reader, { changed: boolean }]>([
+    ["an ordinary one", (reader) => reader, { changed: true }],
+    ["a frozen one", (reader) => Object.freeze(reader), { changed: false }],
+    [
+      "one whose return() is fixed",
+      (reader) => Object.defineProperty(reader, "return", { writable: false, configurable: false }),
+      { changed: false },
+    ],
+  ])("when they get the same reader, %s", async (_kind, prepare, { changed }) => {
+    const reader = prepare(reusableReader());
+    const own = reader.next;
+    await expectBothRecorded(() => ({ [Symbol.asyncIterator]: () => reader }));
+    expect(reader.next !== own).toBe(changed);
+  });
+
+  it("when they get the same stream", async () => {
+    const stream = {
+      async *[Symbol.asyncIterator]() {
+        yield* events;
+      },
+    };
+    await expectBothRecorded(() => stream);
+  });
 });

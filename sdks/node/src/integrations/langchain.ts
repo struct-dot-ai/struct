@@ -693,8 +693,8 @@ function wrapSuppressedStreamIterator(proto: Record<string, unknown>, method: st
     if (ownerHandler === undefined) {
       return (original as Function).apply(this, args);
     }
-    const inner = (original as Function).apply(this, args) as unknown;
-    return readInStore(inner, { ...(getStore() ?? {}), suppressGenAi: true, langchainHandler: ownerHandler });
+    const snapshot = { ...(getStore() ?? {}), suppressGenAi: true, langchainHandler: ownerHandler };
+    return readInStore(() => (original as Function).apply(this, args), snapshot)();
   };
   wrapped[STRUCT_WRAPPED] = true;
   wrapped[SUPPRESS_ORIGINAL] = original;
@@ -885,7 +885,7 @@ function wrapIteratorWithSuppression(
     // escaped throw would reject the customer's successful call.
     if (!it || typeof it[Symbol.asyncIterator] !== "function") return;
     const originalIter = it[Symbol.asyncIterator]!.bind(it);
-    it[Symbol.asyncIterator] = () => readInStore(originalIter(), suppressedSnapshot);
+    it[Symbol.asyncIterator] = readInStore(originalIter, suppressedSnapshot);
   } catch {
     // Same hazard class as anthropic.ts's instrumentRawStream /
     // instrumentSyncIterable (Task-10 review fix): the LangChain-created
