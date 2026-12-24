@@ -16,8 +16,10 @@ of the shared groups, where every other full-app test would show this hint.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import logging
 import os
 import signal
 import socket
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import time
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any
 
@@ -275,23 +278,60 @@ def test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone(
         ([("ignore", "", DeprecationWarning)], True),
         ([("ignore", "", Warning, "another_module")], True),
         ([("ignore",), ("always", "", UserWarning)], True),
+        ([("ignore", "", Warning, "", "the hint's line")], False),
+        ([("error", "", Warning, "", "the hint's line")], False),
+        ([("ignore",), ("always", "", Warning, "", "the hint's line")], True),
+        ([("ignore", "", Warning, "", "another line")], True),
+        ([("error", "", Warning, "", "another line")], True),
+        ([("ignore",), ("always", "", Warning, "", "another line")], False),
     ],
 )
 def test_the_hint_is_printed_exactly_when_python_would_print_it(
-    filters: list[tuple[Any, ...]], printed: bool
+    filters: list[tuple[Any, ...]], printed: bool, tmp_path: Path
 ) -> None:
     # Struct writes the hint to stderr's file itself, so it applies the app's filters itself too.
     from struct_sdk import _auto
 
-    with warnings.catch_warnings(record=True) as shown:
-        warnings.resetwarnings()
-        for arguments in filters:
-            warnings.filterwarnings(*arguments)
+    text, show_hint = _auto._DJANGO_SETTINGS_MISSING, _auto._warn_once.__wrapped__
+
+    def outcome(warn: Callable[[], None], filters: list[tuple[Any, ...]]) -> tuple[bool, list[Any]]:
+        raised = False
+        with warnings.catch_warnings(record=True) as shown:
+            warnings.resetwarnings()
+            for arguments in filters:
+                warnings.filterwarnings(*arguments)
+            try:
+                warn()
+            except UserWarning:
+                raised = True
+        return raised, [(str(w.message), w.category, w.filename, w.lineno) for w in shown]
+
+    # pytest's own stderr is a stream like one that an app puts there.
+    with (tmp_path / "console.txt").open("w") as console, contextlib.redirect_stderr(console):
+        _, [(*_, line)] = outcome(lambda: show_hint(text), [])
+        lines = {"the hint's line": line, "another line": line + 1}
+        filters = [tuple(lines.get(argument, argument) for argument in arguments) for arguments in filters]
+        struct = outcome(lambda: show_hint(text), filters)
+        python = outcome(
+            lambda: warnings.warn_explicit(text, UserWarning, _auto.__file__, line, _auto.__name__), filters
+        )
+    assert struct == python
+    assert bool(python[1]) is printed
+
+
+def test_a_log_that_captures_warnings_gets_the_hint(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+    from struct_sdk import _auto
+
+    console = tmp_path / "console.txt"
+    with console.open("w") as stderr, contextlib.redirect_stderr(stderr):
+        logging.captureWarnings(True)
         try:
-            warnings.warn_explicit(_auto._DJANGO_SETTINGS_MISSING, UserWarning, "", 1, _auto.__name__)
-        except UserWarning:
-            pass
-        assert (_auto._python_prints(_auto._DJANGO_SETTINGS_MISSING), bool(shown)) == (printed, printed)
+            _auto._warn_once.__wrapped__(_auto._DJANGO_SETTINGS_MISSING)
+        finally:
+            logging.captureWarnings(False)
+    (record,) = caplog.records
+    assert (record.name, record.getMessage().strip().endswith(HINT)) == ("py.warnings", True)
+    assert console.read_text() == ""
 
 
 def test_a_stream_the_app_put_in_stderr_gets_the_hint() -> None:

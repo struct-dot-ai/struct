@@ -38,7 +38,7 @@ import threading
 import warnings
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, entry_points, version
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, TextIO, cast
 
 from opentelemetry import context, metrics, trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, Context
@@ -781,32 +781,40 @@ def _warn_once(text: str) -> None:
     too, the process exits with status 120 instead of the app's own. The app's warning filters, its
     ``warnings.showwarning`` hook and a stream it put in ``sys.stderr`` still decide what happens to
     the warning."""
+    line = sys._getframe().f_lineno
+    action = _warning_action(text, line)
+    if action == "ignore":
+        return
+    if action == "error":
+        raise UserWarning(text)
     stderr = sys.stderr
     file = getattr(stderr, "buffer", None)
     file = getattr(file, "raw", file)
-    if type(stderr) is not io.TextIOWrapper or not isinstance(file, io.FileIO) or not _python_prints(text):
-        warnings.warn(text, UserWarning)
-    elif not _nobody_reads(file):
-        unbuffered: Any = codecs.getwriter(stderr.encoding)(file, "backslashreplace")
-        warnings.showwarning(UserWarning(text), UserWarning, __file__, sys._getframe().f_lineno, unbuffered, "")
+    unbuffered: Optional[TextIO] = None
+    if (
+        type(stderr) is io.TextIOWrapper
+        and isinstance(file, io.FileIO)
+        and warnings.showwarning is getattr(warnings, "_showwarning_orig", None)
+    ):
+        if _nobody_reads(file):
+            return
+        unbuffered = cast(TextIO, codecs.getwriter(stderr.encoding)(file, "backslashreplace"))
+    warnings.showwarning(UserWarning(text), UserWarning, __file__, line, unbuffered, "")
 
 
-def _python_prints(text: str) -> bool:
-    """Whether Python itself would print a UserWarning of ``text`` from this module: the app's filters
-    neither hide it nor raise it, and the app has no ``warnings.showwarning`` hook of its own."""
-    if warnings.showwarning is not getattr(warnings, "_showwarning_orig", None):
-        return False
+def _warning_action(text: str, line: int) -> str:
+    """What the app's warning filters do with a UserWarning of ``text`` from ``line`` of this module."""
     # Python 3.14 can keep filters per thread or task.
     filters: Any = getattr(warnings, "_get_filters", lambda: warnings.filters)()
-    for action, message, category, module, line in filters:
+    for action, message, category, module, only_line in filters:
         if (
             issubclass(UserWarning, category)
             and (message is None or message.match(text))
             and (module is None or module.match(__name__))
-            and not line
+            and only_line in (0, line)
         ):
-            return action not in ("ignore", "error")
-    return True
+            return action
+    return "default"
 
 
 def _nobody_reads(file: io.FileIO) -> bool:
