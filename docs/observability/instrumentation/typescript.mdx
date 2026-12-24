@@ -562,7 +562,7 @@ export default withStruct({
 What `withStruct` actually modifies in your Next.js build:
 
 1. **`serverExternalPackages`:** appends `@struct-ai/sdk`, `openai`, `@anthropic-ai/sdk`, and `@langchain/core` after your own entries so prototype patches and routes share the same module instance. Any of those packages already listed in `transpilePackages` or `experimental.optimizePackageImports` is skipped with a warning (Next.js forbids listing a package in both, and calls through skipped packages may lack AI telemetry). `ai` (Vercel AI SDK 7+) works while bundled because Struct registers through `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS`. Check Next.js's default externals and add other hooked libraries (such as `pino`, `ioredis`, or `mysql2`) to `serverExternalPackages` if needed.
-2. **Per-request Vercel flush marker (`STRUCT_NEXT_FLUSH`):** sets `env.STRUCT_NEXT_FLUSH = '1'`. Because `@struct-ai/sdk` loads externally and Next.js only inlines `env` into bundled code, pass `process.env.STRUCT_NEXT_FLUSH` to `enableRequestFlush()` in `instrumentation.ts`. On Vercel, that schedules a bounded flush (at most 2 seconds via the request context's `waitUntil`) for Struct's own components (private providers, Observations, `structLogRecordProcessor()`, `structMetricReader()`) and caps `structSpanProcessor().forceFlush()`'s wait to 2 seconds inside `@vercel/otel`'s end-of-request flush. Outside Vercel it does nothing.
+2. **Per-request Vercel flush marker (`STRUCT_NEXT_FLUSH`):** sets `env.STRUCT_NEXT_FLUSH = '1'`. Because `@struct-ai/sdk` loads externally and Next.js only inlines `env` into bundled code, pass `process.env.STRUCT_NEXT_FLUSH` to `enableRequestFlush()` in `instrumentation.ts`. On Vercel, that schedules a bounded flush (at most 2 seconds via the request context's `waitUntil`) for Struct's own components (private providers, Observations, `structLogRecordProcessor()`, `structMetricReader()`) and caps `structSpanProcessor().forceFlush()`'s wait to 2 seconds inside `@vercel/otel`'s end-of-request flush. On your own servers, the same call makes Struct [send its data when Next.js stops](#self-hosted-next-js).
 3. **Build-time Observations guard rules:** adds `@struct-ai/sdk/observations/webpack-loader` limited to the Node.js server compilation:
    - **Webpack (Next.js 15+):** pushes an `enforce: 'pre'` rule on `isServer && nextRuntime === 'nodejs'` builds.
    - **Turbopack (Next.js 16+):** adds loader rules with condition `{ all: ['node', { not: 'foreign' }] }` placed ahead of existing rules. On Next.js 15 with Turbopack, Observations guards are left out with a warning because Next.js 15 lacks Turbopack loader conditions — build with webpack or upgrade to Next.js 16+.
@@ -686,7 +686,9 @@ Use it instead of `app.enableShutdownHooks()`. That closes the app and then send
 
 ### Self-hosted Next.js
 
-`next start` and the standalone server handle SIGTERM themselves. They let running requests finish and then exit before Struct has sent its data, so each stop loses the data described above, in containers too. The SDK doesn't prevent this yet.
+`next start` and the standalone server handle SIGTERM themselves: they let running requests finish, then exit. Starting in `0.5.7`, Struct sends its data before they exit, so [the setup above](#next-js-and-withstruct) needs no handler. This adds at most about two seconds to a stop. Some data can still be lost if Struct can't be reached, if thousands of logs are waiting, or if `after()` work is still running.
+
+In `0.5.6` and earlier, each stop loses the data described above, in containers too.
 
 Next.js can leave the signal to your own handler if you set `NEXT_MANUAL_SIG_HANDLE`. We don't recommend it for this: that handler has no way to wait for running requests, so each stop would cut them off.
 

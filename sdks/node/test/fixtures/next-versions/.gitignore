@@ -1,0 +1,3 @@
+# What the tests copy and build in each version's folder
+/1*/*
+!/1*/package.json

@@ -657,8 +657,13 @@ apps get no HTTP server metrics; Edge routes get no Struct telemetry.
 Struct's own telemetry after each request through the request context's
 `waitUntil`, waiting at most 2 s; delivery isn't guaranteed within that wait
 (Struct's span processor is left to `@vercel/otel`, which flushes it). Without
-`withStruct` and `enableRequestFlush` there is no per-request flush. Elsewhere in
-serverless, call `await struct.flush()` before the handler returns: it flushes
+`withStruct` and `enableRequestFlush` there is no per-request flush.
+
+On your own servers, the same setup sends what Struct holds when `next start` or the
+standalone server stops, waiting at most 2 s. The `close()` callback of any other
+`http.Server` in the app waits for that too.
+
+Elsewhere in serverless, call `await struct.flush()` before the handler returns: it flushes
 every Struct component, including Struct's processors and reader in your providers,
 but never your own; waits at most 2 s (`struct.flush(500)` for less); never
 rejects; and keeps the SDK running.
@@ -759,10 +764,14 @@ model answers, the counts add up every attempt.
 ## Development
 
 - `npm test` — unit + e2e tests (mocked, no network, no API keys). Excludes
-  `test/live/**` and `test/otel-vendors/**`. Run `npm run install:compat` first: it installs
-  the OpenAI v5 client and the OpenTelemetry JS 3 host fixture the tests load.
+  `test/live/**`, `test/otel-vendors/**` and `test/next-versions/**`. Run
+  `npm run install:compat` first: it installs the OpenAI v5 client and the OpenTelemetry
+  JS 3 host fixture the tests load.
 - `npm run test:vendors` — opt-in: installs the Sentry 10 and `dd-trace` fixture (about
   87 MB) and runs the OpenTelemetry factory tests inside those hosts.
+- `npm run test:next` — opt-in: installs every Next.js release line the SDK supports (about
+  3.5 GB), builds a small app on each and checks that it keeps its last data when it stops.
+  Add `-- -t "Next.js 16.5"` to test one of them.
 - `npm run typecheck` — `tsc --noEmit`.
 - `npm run build` — `tshy` (the dual ESM/CJS `dist/`), then bundles the OTLP serializers,
   metric exporter base and private trace provider. The Observations capture core is plain JavaScript in `dist/`.

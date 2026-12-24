@@ -19,13 +19,17 @@
  *
  * The per-request flush is on only after `enableRequestFlush()` receives the marker
  * `withStruct` puts in the Next.js build (`STRUCT_NEXT_FLUSH`), so apps that only call
- * `struct.init()` get no new per-request work.
+ * `struct.init()` get no new per-request work. Outside Vercel the same call makes web servers
+ * send what Struct holds as they close, so a self-hosted Next.js app keeps its last data.
  *
  * State lives on `globalThis` under `Symbol.for` keys, so the ESM and CommonJS copies of the
  * SDK share it.
  */
 
+import type { Server } from "node:http";
+
 import { getGlobalState, peekGlobalState } from "./global-state.js";
+import { nodeRequire } from "./node-require.js";
 
 /** What Struct flushes: anything with OpenTelemetry's `forceFlush()`. */
 export interface StructFlushable {
@@ -51,6 +55,9 @@ export type FlushScope = "all" | "request";
 
 /** Default budget of `struct.flush()` and the per-request flush on Vercel, in wall-clock ms. */
 export const DEFAULT_FLUSH_TIMEOUT_MS = 2_000;
+
+/** How long a closed web server waits for Struct's data before it reports the close, in wall-clock ms. */
+const SERVER_CLOSE_TIMEOUT_MS = 2_000;
 
 /** The `env` key `withStruct` sets in the Next.js config, and the only value that turns the
  * per-request flush on. */
@@ -123,7 +130,8 @@ export function registerFlushable(component: StructFlushable, role: FlushRole): 
 }
 
 /**
- * Turn the per-request flush on Vercel on when `marker` is `withStruct`'s build marker.
+ * When `marker` is `withStruct`'s build marker, turn on the per-request flush on Vercel and,
+ * anywhere else, the send as web servers close (`sendAsServersClose`).
  *
  * Next.js inlines `withStruct`'s `env.STRUCT_NEXT_FLUSH` only into bundled code, and the SDK
  * loads outside the bundle, so the app's `instrumentation.ts` hands the inlined value over:
@@ -134,9 +142,40 @@ export function enableRequestFlush(marker: unknown): void {
   try {
     if (marker !== NEXT_FLUSH_MARKER_VALUE) return;
     Object.defineProperty(getGlobalState(), "requestFlush", { value: true, configurable: true, enumerable: true, writable: true });
+    if (!process.env.VERCEL) sendAsServersClose();
   } catch {
-    // A frozen global loses only the per-request flush.
+    // A frozen global loses only these flushes.
   }
+}
+
+/**
+ * Makes every `http.Server` in this process send what Struct holds as it starts to close, and
+ * again before it reports that it has closed, waiting at most `SERVER_CLOSE_TIMEOUT_MS`.
+ *
+ * On SIGTERM, Next.js closes its web server, waits for the running requests, then calls
+ * `process.exit()`. It has no shutdown hook, but it waits for that close. Waiting there needs no
+ * signal listener, and the exit code and the order of the stop stay Next.js's own.
+ */
+function sendAsServersClose(): void {
+  const state = getGlobalState();
+  if (state.serverClose !== undefined) return;
+  const { prototype } = (nodeRequire("node:http") as typeof import("node:http")).Server;
+  const original = prototype.close;
+  Object.defineProperty(state, "serverClose", { value: original, configurable: true, enumerable: true, writable: true });
+  prototype.close = function close(this: Server, callback?: (error?: Error) => void): Server {
+    original.call(this, (...args) => {
+      // The flush's own timers don't keep Node running, and nothing else may be left to.
+      const running = setTimeout(noop, MAX_TIMER_MS);
+      void flushStructComponents(SERVER_CLOSE_TIMEOUT_MS).then(() => {
+        clearTimeout(running);
+        // Outside the promise, so an error the app throws stays an uncaught exception.
+        if (typeof callback === "function") process.nextTick(() => callback.apply(this, args));
+      });
+    });
+    // A client that keeps sending can hold the server open until the platform kills the app.
+    void flushStructComponents(SERVER_CLOSE_TIMEOUT_MS);
+    return this;
+  };
 }
 
 /** Whether `enableRequestFlush` received `withStruct`'s marker in this process. */
@@ -442,12 +481,16 @@ export function registeredRoleForTests(component: object): FlushRole | undefined
   return components().get(component as StructFlushable);
 }
 
-/** Test-only: forget every registered component and turn the per-request flush off. */
+/** Test-only: forget every registered component, turn the per-request flush off and unwrap `close()`. */
 export function resetFlushablesForTests(): void {
   components().clear();
   const state = peekGlobalState();
   if (state !== undefined) {
     delete state.requestFlush;
     delete state.requestFlushScheduled;
+    if (state.serverClose !== undefined) {
+      (nodeRequire("node:http") as typeof import("node:http")).Server.prototype.close = state.serverClose;
+      delete state.serverClose;
+    }
   }
 }

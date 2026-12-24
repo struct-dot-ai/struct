@@ -3,6 +3,11 @@ title: 'TypeScript SDK releases'
 description: 'Published @struct-ai/sdk releases for Node.js and TypeScript and what each one changed.'
 ---
 
+## 0.5.7 — not yet published
+
+- **Self-hosted Next.js keeps its last data:** when `next start` or the standalone server stops, the SDK now sends the spans, logs, metrics and Observation events it still holds before Next.js exits. Before, each stop lost them. If you set up your app [as the guide shows](/observability/instrumentation/typescript#next-js-and-withstruct), you don't need to change anything. A stop takes up to two seconds longer, for example when Struct can't be reached. See [Self-hosted Next.js](/observability/instrumentation/typescript#self-hosted-next-js).
+- **Other web servers in the same Next.js app:** if your code closes another `http.Server`, its `close()` callback now also waits for Struct's data to be sent, for at most two seconds. The server itself stops as quickly as before.
+
 ## 0.5.6 — not yet published
 
 **Behavior change (`struct.init()` reads OpenTelemetry's service, version and environment):** if `struct.init()` leaves out `serviceName`, `serviceVersion` or `environment`, the SDK now takes it from `OTEL_SERVICE_NAME` or `OTEL_RESOURCE_ATTRIBUTES`. Before, it ignored those variables and used `default-agent`, `0.0.0` or `development`. An option you pass still wins.
