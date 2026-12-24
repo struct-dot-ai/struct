@@ -171,11 +171,16 @@ Verified by: [safe.test.ts](../../sdks/node/test/fault-isolation/safe.test.ts)
 ## SDK-TS-18 — shutdown() returns within its timeout
 
 Resolve shutdown without rejecting, even when an exporter hangs. Prefer the caller’s timeout, then
-`shutdownTimeoutMs`, then 5,000 ms.
+`shutdownTimeoutMs`, then 5,000 ms. Give Observations, logs and spans their final drain
+in that order. At the deadline, cancel the SDK's own pending span and log exports, including
+queued sends, retries and direct or proxied connections. Do not start another wait or stop
+the application's providers. A `flush()` timeout still stops only the wait.
 
 See the test `hanging span exporter — returns within default 5s timeout`.
 
 Verified by: [shutdown.test.ts](../../sdks/node/test/fault-isolation/shutdown.test.ts)
+
+Verified by: [network-routing.test.ts](../../sdks/node/test/network-routing.test.ts)
 
 ## SDK-TS-19 — Oversized content stays valid JSON
 

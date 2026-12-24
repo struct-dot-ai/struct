@@ -479,6 +479,8 @@ What `struct.init()` creates and runs:
 3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, `serviceName` and `environment` are set, an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread.
 4. **Manual scopes & explicit shutdown:** enables `struct.agent()` and `struct.tool()`. Starting in `0.5.3`, `struct.init()` installs **no** `beforeExit` or signal listeners — your application owns shutdown. Call `await struct.flush()` (default 2-second wait, never rejects, keeps the SDK running) before a serverless handler returns, or use Next.js `withStruct` + `enableRequestFlush` on Vercel. Call `await struct.shutdown()` (default `shutdownTimeoutMs`: `5000` ms) when the process is shutting down.
 
+   A `flush()` timeout only stops waiting. At the `shutdown()` deadline, Struct cancels its own unfinished span and log exports and retries, both direct and through a proxy. You can lose records that haven't reached Struct. Your application remains responsible for shutting down providers it supplies.
+
 ### Disable AI auto-instrumentation
 
 Starting in `0.5.3`, you can turn off all or individual AI library integrations with `instrumentations` in `struct.init()` or the `STRUCT_DISABLED_INSTRUMENTATIONS` environment variable:

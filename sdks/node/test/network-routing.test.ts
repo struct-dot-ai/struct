@@ -1,6 +1,6 @@
 import { createServer, get as httpGet, globalAgent } from 'node:http';
 import { get } from 'node:https';
-import type { AddressInfo } from 'node:net';
+import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { LoggerProvider } from '@opentelemetry/sdk-logs';
 import { MeterProvider } from '@opentelemetry/sdk-metrics';
@@ -138,6 +138,74 @@ it.each([
     NO_PROXY: rule,
   });
   expect(route === undefined).toBe(direct);
+});
+
+it.each(['direct TLS', 'CONNECT', 'tunneled TLS'])(
+  'cancels private span and log connections stalled in %s at the SDK deadline',
+  async (stage) => {
+    const pending = new Set<Duplex>();
+    let attempts = 0;
+    const stall = (peer: Duplex) => {
+      attempts++;
+      peer
+        .on('close', () => pending.delete(peer))
+        .on('end', () => peer.end())
+        .resume();
+      if (stage === 'CONNECT') pending.add(peer);
+      else {
+        peer.once('data', () => pending.add(peer));
+        if (stage === 'tunneled TLS') peer.write('HTTP/1.1 200 OK\r\n\r\n');
+      }
+    };
+    const direct = stage === 'direct TLS';
+    const server = direct ? createTcpServer(stall) : createServer().on('connect', (_, peer) => stall(peer));
+    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
+    const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+    if (!direct) vi.stubEnv('HTTPS_PROXY', `http://${host}`);
+    const sdk = new StructSDK();
+    sdk.init({
+      endpoint: direct ? `https://${host}` : 'https://ingest.test',
+      ingestKey: 'pk-sample',
+      instrumentations: false,
+    });
+    try {
+      sdk.getTracer().startSpan('dispatch').end();
+      sdk.getLogger().emit({ body: 'sent' });
+      const flush = sdk.flush(5000);
+      await vi.waitFor(() => expect(pending.size).toBe(2), { timeout: 2000 });
+      await sdk.shutdown(150);
+      await vi.waitFor(() => expect(pending.size).toBe(0));
+      await flush;
+      expect(attempts).toBe(2);
+    } finally {
+      for (const peer of pending) peer.destroy();
+      server.close();
+    }
+  },
+  8000,
+);
+
+it('cancels private retry waits but does not cancel an ordinary flush at its deadline', async () => {
+  collector.setThen('503:1');
+  const sdk = new StructSDK();
+  sdk.init({ endpoint: collector.endpoint, ingestKey: 'pk-sample', instrumentations: false });
+  sdk.getTracer().startSpan('dispatch').end();
+  sdk.getLogger().emit({ body: 'sent' });
+  await sdk.flush(50);
+  await Promise.all([collector.waitFor('/v1/logs', 2), collector.waitFor('/v1/traces', 2)]);
+  await sdk.shutdown(100);
+  collector.setThen('ok');
+  await new Promise((resolve) => setTimeout(resolve, 1400));
+  expect(collector.requests).toHaveLength(4);
+}, 8000);
+
+it('drains private logs before spans when the receiver responds in time', async () => {
+  const sdk = new StructSDK();
+  sdk.init({ endpoint: collector.endpoint, ingestKey: 'pk-sample', instrumentations: false });
+  sdk.getTracer().startSpan('dispatch').end();
+  sdk.getLogger().emit({ body: 'sent' });
+  await sdk.shutdown();
+  expect(collector.requests.map((request) => request.path)).toEqual(['/v1/logs', '/v1/traces']);
 });
 
 it.each(['CONNECT', 'TLS'])(

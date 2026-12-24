@@ -150,6 +150,12 @@ await struct.agent({ name: "checkout" }, async () => {
 await struct.shutdown();
 ```
 
+`struct.shutdown()` gives pending telemetry a final chance to reach Struct.
+When the timeout expires (5 seconds by default), the SDK cancels its own
+unfinished span and log exports and retries, whether direct or through a proxy.
+Unsent records can be lost. Use `struct.flush()` if the app will keep running:
+its timeout only stops waiting. Your app still owns any providers you supply.
+
 Unused AI libraries are not eagerly imported at `init()` time on Node versions with
 `module.registerHooks()` (Node 22.15+, 24+, 26+); opt out of all or individual AI
 instrumentations via `init({ instrumentations: false | { enabled, openai, anthropic, langchain, vercelAi, ai } })`
