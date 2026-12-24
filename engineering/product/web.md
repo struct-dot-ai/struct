@@ -124,14 +124,19 @@ detail; Metrics has the metric catalog, charts, breakdowns and each chart's menu
 `POST /api/telemetry/query`, `GET /api/telemetry/describe`, `GET /api/telemetry/services` and
 `POST /api/telemetry/metric-labels` as the signed-in person, and signing out cancels them. A link's
 `q` opens its document in its tab and runs it; `/explore/spans` opens the Traces tab's spans of the
-last hour. Recent runs stay in the page's memory. Saved queries are not offered. Add to dashboard
+last hour. Recent runs stay in the page's memory. The Saved menu saves the query in the field under
+a name, private or shared with the team, saves changes to the person's own open query, deletes it,
+and lists the tab's saved queries the person can see, their own and the team's
+([SAVED-QUERY-1](saved-queries.md)). It reads and writes `/api/explore/saved-queries` with the
+session's CSRF header. Add to dashboard
 adds the query that ran as a panel; opened from a dashboard, Explore links back to it, and from a
 panel it offers Update panel. A chart's Create monitor is offered to a person with the admin role
 and opens the new monitor form with the chart's condition. Monitors and Observations link into
 Explore.
 
 See [App.test.tsx](../../web/app/src/App.test.tsx) and
-[api.test.ts](../../web/app/src/explore/api.test.ts) for the app's routes and reads.
+[api.test.ts](../../web/app/src/explore/api.test.ts) for the app's routes and reads, and
+[ExplorePage.test.tsx](../../web/app/src/explore/ExplorePage.test.tsx) for the Saved menu over them.
 
 Verified by: [ExplorePage.test.tsx](../../web/ui/src/explore/ExplorePage.test.tsx)
 
