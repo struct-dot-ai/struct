@@ -199,6 +199,13 @@ struct observations show checkout.outcome --scope <scope-id> --json
 struct observations show checkout.outcome --scope <scope-id> --expectation --json
 ```
 
+On an updated self-hosted server, `struct observations verify --json` and the MCP tool
+`verify_observations` also give each Observation its `activationExpectation`, beside its live
+status. Until the code ships, a running SDK can report the missing function as `unhealthy`
+with reason `target_pending`. That is expected while the Observation is `awaiting_code`; any
+other reason needs attention. CLI versions after 7.0.0 also show the expectation in the
+`EXPECTATION` column of the text output, with `-` when the server doesn't report it.
+
 The values `awaiting_code` and `current_code` (the default) describe author intent.
 Struct does not watch deployments, clear
 the marker automatically, suppress issues or change when the SDK captures. A stopped
