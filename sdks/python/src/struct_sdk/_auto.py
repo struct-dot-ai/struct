@@ -707,7 +707,7 @@ def _instrument_one(
     if instrumentor.is_instrumented_by_opentelemetry:
         return False
     if entry_point.name == "django" and _django_settings_missing():
-        if not _django_serves_from_a_second_process():
+        if not _only_launches_the_app():
             _contain_logged(
                 lambda: warnings.warn(_DJANGO_SETTINGS_MISSING, UserWarning),
                 site="auto.django_settings_hint",
@@ -752,11 +752,14 @@ def _django_settings_missing() -> bool:
     return conf is None or not conf.settings.configured
 
 
-def _django_serves_from_a_second_process() -> bool:
-    """Whether this is the first process of an auto-reloading development server, Django's own or
-    django-extensions'. It answers no requests. It starts a second process that does, and Struct
-    traces Django there, because manage.py has named the settings module by then."""
-    return (
+def _only_launches_the_app() -> bool:
+    """Whether this process answers no requests and only starts the one that does, where Struct
+    starts, and decides about Django, again.
+
+    ``ddtrace-run`` runs the app's command in its own place, and there ddtrace may trace Django. An
+    auto-reloading development server, Django's own or django-extensions', starts a second process,
+    and there manage.py has named the settings module, so Struct traces Django."""
+    return os.path.basename(sys.argv[0]) == "ddtrace-run" or (
         not {"runserver", "runserver_plus"}.isdisjoint(sys.argv)
         and "--noreload" not in sys.argv
         and "true" not in (os.environ.get("RUN_MAIN"), os.environ.get("WERKZEUG_RUN_MAIN"))

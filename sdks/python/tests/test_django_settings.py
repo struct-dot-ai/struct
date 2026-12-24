@@ -136,25 +136,43 @@ def test_the_development_server_shows_the_hint_only_if_its_requests_go_untraced(
 
 
 @pytest.mark.parametrize(
-    ("arguments", "env", "second_process_serves"),
+    ("command", "env", "only_launches"),
     [
-        ("runserver_plus", {}, True),
-        ("runserver_plus --noreload", {}, False),
-        ("runserver_plus", {"WERKZEUG_RUN_MAIN": "true"}, False),
-        ("migrate", {}, False),
+        ("manage.py runserver_plus", {}, True),
+        ("manage.py runserver_plus --noreload", {}, False),
+        ("manage.py runserver_plus", {"WERKZEUG_RUN_MAIN": "true"}, False),
+        ("manage.py migrate", {}, False),
+        ("/venv/bin/ddtrace-run gunicorn mysite.wsgi", {}, True),
+        ("/venv/bin/gunicorn mysite.wsgi", {}, False),
     ],
 )
-def test_the_first_process_of_a_reloading_server_is_known_by_its_command(
-    monkeypatch: pytest.MonkeyPatch, arguments: str, env: dict[str, str], second_process_serves: bool
+def test_a_process_that_only_launches_the_app_is_known_by_its_command(
+    monkeypatch: pytest.MonkeyPatch, command: str, env: dict[str, str], only_launches: bool
 ) -> None:
     from struct_sdk import _auto
 
-    monkeypatch.setattr(sys, "argv", ["manage.py", *arguments.split()])
+    monkeypatch.setattr(sys, "argv", command.split())
     for name in ("RUN_MAIN", "WERKZEUG_RUN_MAIN"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    assert _auto._django_serves_from_a_second_process() is second_process_serves
+    assert _auto._only_launches_the_app() is only_launches
+
+
+def test_ddtrace_run_leaves_the_hint_to_the_app_it_runs(tmp_path: Path) -> None:
+    # Struct also starts in ddtrace-run itself, a Python script that then runs the app in its place.
+    launcher = tmp_path / "ddtrace-run"
+    launcher.write_text(f"#!{sys.executable}\nimport os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n")
+    launcher.chmod(0o755)
+    receiver = _OtlpReceiver()
+    (instrument, *app), env = _command(receiver, zero_code=True)
+    try:
+        result = subprocess.run([instrument, str(launcher), *app], env=env, capture_output=True, text=True,
+                                timeout=60, cwd=APP.parent)
+    finally:
+        receiver.server.shutdown()
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    assert result.stderr.count("Struct records no Django spans") == 1
 
 
 @pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])

@@ -109,15 +109,20 @@ Leave `django` off while `DJANGO_SETTINGS_MODULE` is unset and Django's settings
 OpenTelemetry's instrumentor would then configure Django with empty settings, and every request
 would fail. Show one `UserWarning` per process that says to set the variable in the process
 environment before the app starts, and how an app that doesn't use Django turns the warning off.
-Struct usually starts before the app sets up logging, when a log record would reach no one. Show no
-warning in the first process of an auto-reloading `runserver` or `runserver_plus`. It answers no
-requests, and Struct traces the process it starts to answer them, which gets the variable from it. A
-failing check, a warning raised as an error, or an app's warnings hook that raises or exits skips
+Struct usually starts before the app sets up logging, when a log record would reach no one.
+
+Show no warning in a process that answers no requests and only starts the one that does, because
+Struct starts, and decides, again there. `ddtrace-run` runs the app's command in its own place, and
+there ddtrace may trace Django (SDK-PY-36). The first process of an auto-reloading `runserver` or
+`runserver_plus` starts a second one, which gets the variable from it and is traced.
+
+A failing check, a warning raised as an error, or an app's warnings hook that raises or exits skips
 only `django` and logs at DEBUG.
 
 See the tests `test_instrumentation_options_disable_a_library`,
 `test_settings_the_app_names_after_struct_starts_are_kept`,
 `test_the_development_server_shows_the_hint_only_if_its_requests_go_untraced`,
+`test_ddtrace_run_leaves_the_hint_to_the_app_it_runs`,
 `test_a_hint_raised_as_an_error_skips_only_django_and_never_breaks_init`,
 `test_a_warnings_hook_that_exits_costs_only_the_hint` and
 `test_settings_configured_in_code_before_init_get_django_spans`.
