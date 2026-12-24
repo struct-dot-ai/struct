@@ -13,6 +13,7 @@ LEVELS = {"INFO": "ℹ️ **INFO**", "WARNING": "⚠️ **WARNING**", "ERROR": "
 CELLS = ("product", "architecture", "code", "tests", "live")
 KINDS = {"product": "P", "architecture": "A"}
 LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}")
+SYNC_APP = "struct-cli-contract-sync[bot]"
 REPO = re.compile(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*")
 COMMENT = re.compile(r"(issuecomment-|discussion_r|pullrequestreview-)([1-9][0-9]*)")
 STREAMS = {"issuecomment-": "issue", "discussion_r": "inline", "pullrequestreview-": "review"}
@@ -177,8 +178,13 @@ def index(items):
 
 
 def validate_context(c):
-    require(type(c) is dict and REPO.fullmatch(c["repository"]) and LOGIN.fullmatch(c["author"]))
+    """A GitHub App may open the PR. Only the contract sync can be trusted. No App confirms a choice."""
+    require(type(c) is dict and REPO.fullmatch(c["repository"]))
+    login = c["author"].removesuffix("[bot]")
+    require(LOGIN.fullmatch(login))
     require(type(c["number"]) is int and c["number"] > 0 and type(c["trusted"]) is bool)
+    if login != c["author"]:
+        require(not c.get("maintainer_description") and (not c["trusted"] or c["author"] == SYNC_APP))
     for key in ("base_sha", "head_sha"):
         validate(c[key], DEFS["sha"])
         require(c.get("current_" + key, c[key]) == c[key])

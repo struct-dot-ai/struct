@@ -258,6 +258,30 @@ class Flow(unittest.TestCase):
         with self.assertRaisesRegex(context.Skip, "maintainer request"):
             self.collect({"repository": REPO, "action": "synchronize", "pull_request": self.api.pr})
 
+    def test_app_opened_pr_gets_comments_and_keeps_its_history(self):
+        from test_verdict import file, finding, sample_result, snapshot
+
+        self.api.pr.update(body=snapshot()["description"],
+                           user={"login": "example-sync[bot]", "type": "Bot", "id": 77})
+        self.api.rows["pulls/3/files"] = [file()]
+        reviews = self.api.rows["pulls/3/reviews"]
+
+        def send(number, fields):
+            reviews.append(dict(fields, id=55 + len(reviews), state="COMMENTED",
+                                user=dict(login=BOT, type="Bot")))
+            return reviews[-1]
+
+        for event, issues in ((self.event, [finding()]), (command(), [])):
+            _, packet = self.collect(event)
+            self.assertFalse(packet["trusted"] or packet["maintainer_description"])
+            result = dict(sample_result(), findings=issues)
+            bundle = dict(result=result, fingerprint=run.fingerprint(packet, result))
+            run.deliver(self.api, event, BOT, bundle, send, approvals=True)
+            self.assertEqual(len(reviews[-1]["comments"]), len(issues))
+            self.assertNotIn("Incomplete", reviews[-1]["body"])
+            self.assertIn("A human reviewer must approve this PR.", reviews[-1]["body"])
+        self.assertEqual(packet["previous"], context.history(reviews[0]["body"])["state"])
+
     def test_queued_request_cannot_follow_a_push_before_collection(self):
         self.api.pr["head"]["repo"] = {"id": 100}
         queued = command()
