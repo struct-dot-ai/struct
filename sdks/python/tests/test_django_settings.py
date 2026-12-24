@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import IO
 
 import pytest
 
@@ -64,11 +65,14 @@ def _command(receiver: _OtlpReceiver, *, zero_code: bool, **extra: str) -> tuple
     return command, env
 
 
-def _run(receiver: _OtlpReceiver, *, zero_code: bool, **extra: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    receiver: _OtlpReceiver, stderr: int | IO[bytes] = subprocess.PIPE, /, *, zero_code: bool, **extra: str
+) -> subprocess.CompletedProcess[str]:
     command, env = _command(receiver, zero_code=zero_code, **extra)
     try:
         # From the app's directory, as Django apps start: opentelemetry-instrument puts it on the path.
-        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, cwd=APP.parent)
+        return subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=stderr, text=True, timeout=60,
+                              cwd=APP.parent)
     finally:
         receiver.server.shutdown()
 
@@ -142,8 +146,14 @@ def test_the_development_server_shows_the_hint_only_if_its_requests_go_untraced(
         ("manage.py runserver_plus --noreload", {}, False),
         ("manage.py runserver_plus", {"WERKZEUG_RUN_MAIN": "true"}, False),
         ("manage.py migrate", {}, False),
+        ("/venv/bin/django-admin runserver --settings=mysite.settings", {}, True),
+        ("-m django runserver --settings=mysite.settings", {}, True),
         ("/venv/bin/ddtrace-run gunicorn mysite.wsgi", {}, True),
         ("/venv/bin/gunicorn mysite.wsgi", {}, False),
+        # The app's own module can have the same name as Django's command.
+        ("/venv/bin/gunicorn runserver", {}, False),
+        ("/venv/bin/gunicorn -c gunicorn.conf.py runserver", {}, False),
+        ("-m gunicorn runserver", {}, False),
     ],
 )
 def test_a_process_that_only_launches_the_app_is_known_by_its_command(
@@ -151,7 +161,12 @@ def test_a_process_that_only_launches_the_app_is_known_by_its_command(
 ) -> None:
     from struct_sdk import _auto
 
-    monkeypatch.setattr(sys, "argv", command.split())
+    arguments = command.split()
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, *arguments])
+    if arguments[0] == "-m":
+        # A zero-code start comes before Python puts the module's path here.
+        arguments[:2] = ["-m"]
+    monkeypatch.setattr(sys, "argv", arguments)
     for name in ("RUN_MAIN", "WERKZEUG_RUN_MAIN"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
@@ -192,6 +207,30 @@ def test_a_warnings_hook_that_exits_costs_only_the_hint() -> None:
     receiver, downstream = _OtlpReceiver(), LoopbackServer(record=False)
     try:
         result = _run(receiver, zero_code=False, STRUCT_EXIT_ON_WARNING="1", STRUCT_DOWNSTREAM=downstream.url)
+    finally:
+        downstream.close()
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    (span,) = receiver.spans
+    assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
+    assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
+
+
+@pytest.mark.parametrize(
+    ("zero_code", "full_disk"),
+    [(True, False), (False, False), (False, True)],
+    ids=["zero-code-unread-pipe", "init-in-code-unread-pipe", "init-in-code-full-disk"],
+)
+def test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone(
+    zero_code: bool, full_disk: bool, tmp_path: Path
+) -> None:
+    # Python exits with status 120 when text that stderr refused is still waiting at the end.
+    reader, writer = os.pipe()
+    os.close(reader)
+    receiver, downstream = _OtlpReceiver(), LoopbackServer(record=False)
+    try:
+        with os.fdopen(writer, "wb") as unread_pipe, (tmp_path / "console.txt").open("wb") as file:
+            result = _run(receiver, file if full_disk else unread_pipe, zero_code=zero_code,
+                          STRUCT_FULL_DISK=str(int(full_disk)), STRUCT_DOWNSTREAM=downstream.url)
     finally:
         downstream.close()
     assert _response(result) == {"status": 200, "body": "hello from django"}

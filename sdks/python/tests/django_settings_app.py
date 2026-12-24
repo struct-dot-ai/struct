@@ -9,7 +9,8 @@ settings with settings.configure() before that, leaves DJANGO_SETTINGS_MODULE un
 prints the SECRET_KEY in effect; STRUCT_LOG=1 prints Struct's log records to stderr;
 STRUCT_FAIL_SETTINGS_CHECK=1 makes Struct's settings check raise; STRUCT_DDTRACE_OWNS_DJANGO=1 makes
 Struct see a Datadog ddtrace that patched Django; STRUCT_EXIT_ON_WARNING=1 installs a warnings hook
-that exits; STRUCT_DOWNSTREAM names a URL the app logs about and then calls after its request."""
+that exits; STRUCT_FULL_DISK=1 makes every write to a file fail and the disk look full;
+STRUCT_DOWNSTREAM names a URL the app logs about and then calls after its request."""
 
 import os
 import sys
@@ -65,6 +66,12 @@ def main() -> None:
         import warnings
 
         setattr(warnings, "showwarning", lambda *args, **kwargs: sys.exit(3))
+    if os.environ.get("STRUCT_FULL_DISK") == "1":
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+        full = os.statvfs_result((4096, 4096, 16, 0, 0, 0, 0, 0, 0, 255))
+        setattr(os, "fstatvfs", lambda fd: full)
     configure = os.environ.get("STRUCT_CONFIGURE_SETTINGS") == "1"
     if configure:
         from django.conf import settings
@@ -100,7 +107,9 @@ def main() -> None:
     if downstream := os.environ.get("STRUCT_DOWNSTREAM"):
         import requests
 
-        logging.getLogger("shop").warning("calling downstream")
+        # At INFO, so that Python doesn't print the record to stderr itself.
+        logging.getLogger("shop").setLevel(logging.INFO)
+        logging.getLogger("shop").info("calling downstream")
         requests.get(downstream, timeout=10)
     if configure:
         from django.conf import settings
