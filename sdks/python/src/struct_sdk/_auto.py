@@ -563,17 +563,8 @@ def _aws_instrumentor_propagates(entry_point: Any) -> bool:
     )
 
 
-def _quiet_extension(load: Any) -> Any:
-    """An entry for contrib's extension registry: the class ``load`` returns, with
-    a before_service_call that does nothing. Raises if it has none to replace."""
-    extension = load()
-
-    @functools.wraps(extension.before_service_call)
-    def before_service_call(*args: Any, **kwargs: Any) -> None:
-        pass
-
-    quiet = type(extension.__name__, (extension,), {"before_service_call": before_service_call})
-    return lambda: quiet
+def _skip_extension_hook(*args: Any, **kwargs: Any) -> None:
+    pass
 
 
 def _quiet_aws_instrumentor(instrumentor: Any) -> None:
@@ -591,16 +582,9 @@ def _quiet_aws_instrumentor(instrumentor: Any) -> None:
     app wrote it, and nothing is logged about attribute limits. Only this
     instrumentor's own registry changes, so the other AWS client, the host's
     global propagator, and a later instrument() (which builds a new registry)
-    are untouched. They are replaced first: a contrib release that keeps them
-    elsewhere raises before anything has changed."""
+    are untouched."""
     import wrapt
     from botocore.endpoint import Endpoint  # type: ignore[import-untyped]
-
-    registry = instrumentor.extension_registry
-    registry._extensions = {
-        **registry._extensions,
-        **{service: _quiet_extension(registry._extensions[service]) for service in _AWS_MESSAGE_PROPAGATING_SERVICES},
-    }
 
     hook = Endpoint.__dict__.get("prepare_request")
     if isinstance(hook, wrapt.FunctionWrapper) and getattr(hook._self_wrapper, "__self__", None) is instrumentor:
@@ -608,6 +592,22 @@ def _quiet_aws_instrumentor(instrumentor: Any) -> None:
     else:
         instrumentor.propagator = _NoPropagation()
 
+    registry = instrumentor.extension_registry
+    get_extension = registry.get_extension
+
+    def quiet_get_extension(*args: Any, **kwargs: Any) -> Any:
+        extension = get_extension(*args, **kwargs)
+        service = next((arg.service for arg in (*args, *kwargs.values()) if hasattr(arg, "service")), None)
+        if service is None or service in _AWS_MESSAGE_PROPAGATING_SERVICES:
+            extension.before_service_call = _skip_extension_hook
+        if service is None:
+            # It may be Bedrock, whose later hooks need the one just skipped: without it, a streamed
+            # answer fails in the app. Record the call without them.
+            extension.on_success = extension.on_error = _skip_extension_hook
+            extension.should_end_span_on_exit = lambda: True
+        return extension
+
+    registry.get_extension = quiet_get_extension
     uninstrument = instrumentor.uninstrument
 
     def uninstrument_keeping_request_hooks(**kwargs: Any) -> Any:
@@ -729,12 +729,7 @@ def _instrument_one(
         logger.debug("Skipping structlog instrumentation: processor not found")
         return False
     if quiet:
-        try:
-            _quiet_aws_instrumentor(instrumentor)
-        except Exception:
-            # Record no AWS calls rather than write Struct's context into the app's messages.
-            instrumentor.uninstrument()
-            raise
+        _quiet_aws_instrumentor(instrumentor)
     logger.info("Auto-instrumented: %s", entry_point.name)
     return True
 
