@@ -1030,6 +1030,77 @@ async fn only_a_person_publishes_a_pinned_draft() {
     assert_eq!(published.json["publishedBy"]["kind"], "api_key");
 }
 
+/// The MCP client Ada connected, vouched for as her sign-in would vouch for it; under the rules for
+/// API keys when `key_rules`.
+fn mcp_client(key_rules: bool) -> Caller {
+    Caller::Vouched(Arc::new(Vouched {
+        actor: "mcp:ada".into(),
+        credential_id: "mcp-ada".into(),
+        key_rules,
+        admin: false,
+        observation_actor: ObservationActor {
+            kind: "mcp_client".into(),
+            channel: "mcp".into(),
+            user_id: Some("ada".into()),
+            credential_id: Some("mcp-ada".into()),
+            ..ObservationActor::default()
+        },
+    }))
+}
+
+/// An MCP client acting for a person publishes a pinned draft whose review holds, as the person
+/// would: the receipt names the MCP client, and a retry answers it again. A pin naming another
+/// incarnation or a deadline that passed is stale for it too, and moves nothing. Under the rules
+/// for API keys it publishes only drafts it created: another's is refused before its receipt is
+/// looked up, also once the draft is published.
+#[tokio::test]
+async fn an_mcp_client_acting_for_a_person_publishes_a_pinned_draft_whose_review_holds() {
+    let (app, _) = clocked_state();
+    let ada = signed_in_as(&app, owner());
+    let mcp = signed_in_as(&app, mcp_client(false));
+    let keyed = signed_in_as(&app, mcp_client(true));
+    let made = draft(&ada, &[], adding("checkout", json!({"kind": "baseline"}))).await;
+    let incarnation = scope_of(&ada, &made).await["incarnation"].clone();
+    for pin in [
+        json!({"scopeIncarnation": "scope_inc_replaced", "validUntil": null}),
+        json!({"scopeIncarnation": incarnation, "validUntil": "2026-12-02T23:59:59Z"}),
+    ] {
+        let publish = pinned(&app, &made, &writer(), pin.clone()).await;
+        let refused = send(&mcp, Method::POST, &publish, &[], None).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::CONFLICT,
+            "{pin}: {}",
+            refused.json
+        );
+        assert_eq!(refused.json, review_stale(), "{pin}");
+    }
+    assert_eq!(scope_of(&ada, &made).await["headRevision"], 0);
+
+    let review =
+        json!({"scopeIncarnation": incarnation, "validUntil": null, "requesterUserId": "ada"});
+    let publish = pinned(&app, &made, &writer(), review).await;
+    let not_its_own = |answer: &Answer| {
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.json);
+        assert_eq!(
+            answer.json["detail"]["code"],
+            "api_key_observation_draft_not_permitted"
+        );
+    };
+    not_its_own(&send(&keyed, Method::POST, &publish, &[], None).await);
+    let published = send(&mcp, Method::POST, &publish, &[], None).await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.json);
+    assert_eq!(published.json["publicationRevision"], 1);
+    assert_eq!(published.json["publishedBy"]["kind"], "mcp_client");
+    assert_eq!(published.json["publishedBy"]["userId"], "ada");
+    let again = send(&mcp, Method::POST, &publish, &[], None).await;
+    assert_eq!(
+        (again.status, &again.json),
+        (StatusCode::OK, &published.json)
+    );
+    not_its_own(&send(&keyed, Method::POST, &publish, &[], None).await);
+}
+
 /// The draft's baseline moved, and with it the scope's head: the publication's projection, before
 /// any lock, refuses first.
 #[tokio::test]

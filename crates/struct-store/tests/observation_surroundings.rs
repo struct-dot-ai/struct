@@ -22,6 +22,8 @@
 //!
 //! A draft that fails or is dropped under that lock writes nothing and leaves nothing locked.
 //!
+//! An MCP client acting for a person publishes a draft created for a review as the person would.
+//!
 //! The tests are `#[ignore]`d: they need `STRUCT_STORE_TEST_ADMIN_URL` and read
 //! `STRUCT_STORE_TEST_URL`, as `tests/postgres.rs` does (README.md, "Tests that need PostgreSQL"),
 //! and the `api` feature. Each makes a database of its own and drops it when it passes.
@@ -48,6 +50,7 @@ use struct_api::observations::model::ObservationActor;
 use struct_api::observations::preview::PreviewAttemptHook;
 use struct_api::observations::publication::Publisher;
 use struct_api::observations::request::{create_draft, CreateDraftRequest};
+use struct_api::observations::restriction::DraftReview;
 use struct_api::observations::runtime::{ClientRule, PrivateBuildRule};
 use struct_api::observations::store::DraftAdmission;
 use struct_api::observations::{Failure, Observations, ObservationsConfig};
@@ -1625,5 +1628,151 @@ async fn a_draft_admitted_under_a_lock_that_fails_or_is_dropped_writes_nothing()
     assert_eq!(after["drafts"], before["drafts"]);
     assert!(db.held().await.is_empty());
     pool.close().await;
+    db.finish().await;
+}
+
+// ── An MCP client publishes a draft created for a review ──
+
+/// The publisher the routes make of an MCP client acting for Ada, as a sign-in vouches for it: its
+/// credential `mcp-ada` is checked again under the lock, against the surroundings' publishers;
+/// under the rules for API keys when `key_rules`.
+fn mcp_client(key_rules: bool) -> Publisher {
+    Publisher {
+        actor: ObservationActor {
+            kind: "mcp_client".into(),
+            channel: "mcp".into(),
+            user_id: Some("ada".into()),
+            credential_id: Some("mcp-ada".into()),
+            ..ObservationActor::default()
+        },
+        key_id: "mcp-ada".into(),
+        api_key: key_rules,
+        restriction: None,
+    }
+}
+
+/// The ID of a draft the key `publisher` created for Ada's review, from `body`.
+async fn reviewed(observations: &Observations, body: Value) -> String {
+    let review = DraftReview {
+        requester: Some("ada".into()),
+    };
+    observations
+        .create_reviewed_draft(
+            &ObservationActor::key("publisher"),
+            &draft_request(&body),
+            &review,
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+/// Set `value` at `path` in a draft's review pin, as another writer of the store may.
+async fn repin(db: &Database, draft_id: &str, path: &str, value: Value) {
+    sqlx::query(
+        "UPDATE struct.observation_drafts \
+         SET validation = jsonb_set(validation, ARRAY['agentReview', $2], $3) WHERE id = $1",
+    )
+    .bind(draft_id)
+    .bind(path)
+    .bind(value)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+}
+
+/// An MCP client acting for a person publishes a draft created for a review once, while the review
+/// holds: one publication and one outbox entry, recorded as the MCP client's, and a retry answers
+/// the same receipt. A review pinned to another incarnation of the scope, past its deadline, or
+/// validated against an earlier head is refused 409 `agent_review_stale`, writing nothing. With its
+/// credential revoked it is refused 403 `publication_forbidden`, the retry of what it published
+/// included; under the rules for API keys, a draft another actor created is refused before its
+/// receipt is looked up.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn an_mcp_client_publishes_a_reviewed_draft_once_while_the_review_and_its_credential_hold() {
+    let db = Database::create("obs_mcp_review").await;
+    sqlx::query("INSERT INTO elsewhere.publishers VALUES ('mcp-ada', true)")
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let observations = db.observations(Arc::new(Elsewhere::default()));
+    let draft = reviewed(&observations, adding("checkout", 0, "job.done")).await;
+    let before = db.written().await;
+    let receipt = observations
+        .publish(&mcp_client(false), &draft)
+        .await
+        .unwrap();
+    let by = receipt.published_by.clone().unwrap();
+    assert_eq!(
+        (by.kind.as_str(), by.user_id.as_deref()),
+        ("mcp_client", Some("ada"))
+    );
+    let published = db.written().await;
+    assert_eq!(
+        (published.publications, published.outbox),
+        (before.publications + 1, before.outbox + 1)
+    );
+    let again = observations.publish(&mcp_client(false), &draft).await;
+    assert_eq!(again.unwrap(), receipt);
+    assert_eq!(db.written().await, published);
+
+    let incarnation = reviewed(&observations, adding("checkout", 1, "job.other")).await;
+    repin(
+        &db,
+        &incarnation,
+        "scopeIncarnation",
+        json!("scope_inc_replaced"),
+    )
+    .await;
+    let deadline = reviewed(&observations, adding("checkout", 1, "job.third")).await;
+    repin(&db, &deadline, "validUntil", json!("2026-01-01T00:00:00Z")).await;
+    for stale in [&incarnation, &deadline] {
+        let refused = observations.publish(&mcp_client(false), stale).await;
+        assert_eq!(code(refused), "409 agent_review_stale");
+    }
+    assert_eq!(db.written().await, published);
+    let head = reviewed(&observations, adding("checkout", 1, "job.fourth")).await;
+    let mut overlay = adding("checkout", 0, "job.tried");
+    overlay["target"] = json!({"kind": "overlay", "id": "try-1"});
+    overlay["completion"] = json!({"expiresAfterSeconds": 3600});
+    let overlay = observations
+        .create_draft(
+            &ObservationActor::key("publisher"),
+            &draft_request(&overlay),
+        )
+        .await
+        .unwrap();
+    observations
+        .publish(&publisher("publisher"), &overlay.id)
+        .await
+        .unwrap();
+    let moved = db.written().await;
+    let refused = observations.publish(&mcp_client(false), &head).await;
+    assert_eq!(code(refused), "409 agent_review_stale");
+    assert_eq!(db.written().await, moved);
+
+    let current = reviewed(&observations, adding("checkout", 1, "job.fifth")).await;
+    sqlx::query("UPDATE elsewhere.publishers SET may_publish = false WHERE id = 'mcp-ada'")
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    for revoked in [&draft, &current] {
+        let refused = observations.publish(&mcp_client(false), revoked).await;
+        assert_eq!(code(refused), "403 publication_forbidden");
+    }
+    assert_eq!(db.written().await, moved);
+    sqlx::query("UPDATE elsewhere.publishers SET may_publish = true WHERE id = 'mcp-ada'")
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let refused = observations.publish(&mcp_client(true), &draft).await;
+    assert_eq!(code(refused), "403 api_key_observation_draft_not_permitted");
+    assert_eq!(db.written().await, moved);
+    let receipt = observations
+        .publish(&mcp_client(false), &current)
+        .await
+        .unwrap();
+    assert_eq!(receipt.publication_revision, 3);
     db.finish().await;
 }
