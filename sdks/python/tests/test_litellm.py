@@ -1191,10 +1191,15 @@ def test_a_request_goes_out_once_when_struct_cannot_see_who_sends_it(
     fault: type[BaseException],
 ) -> None:
     """An app's audit hook can refuse ``sys._getframe()``."""
+    import struct_sdk.core as struct_core
     import struct_sdk.openai as struct_openai
 
     def refuse() -> Any:
         raise fault("no access to frames")
+
+    class BrokenHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            raise fault("the app's log handler failed")
 
     def send(client: Any, path: Optional[str]) -> Any:
         request = {"model": "gpt-4.1-mini", "messages": _MESSAGES}
@@ -1208,20 +1213,29 @@ def test_a_request_goes_out_once_when_struct_cannot_see_who_sends_it(
     def run(api: _OpenAI, path: Optional[str]) -> Any:
         return asyncio.run(asend(api.aclient(), path)) if asynchronous else send(api.client(), path)
 
+    def send_each() -> None:
+        for path in (None, "/chat/completions", "/embeddings"):
+            api, refusing = _OpenAI(), _OpenAI(status_code=429)
+            answer = run(api, path)
+            assert (answer.id if path is None else answer["id"]) == "chatcmpl-1"
+            with pytest.raises(openai.RateLimitError):
+                run(refusing, path)
+            assert (len(api.requests), len(refusing.requests)) == (1, 1)
+
     caplog.set_level(logging.DEBUG)
     make_sdk()
+    monkeypatch.setattr(struct_core, "_first_failure_logged", set())
     monkeypatch.setattr(struct_openai, "sys", types.SimpleNamespace(_getframe=refuse))
-    for path in (None, "/chat/completions", "/embeddings"):
-        api, refusing = _OpenAI(), _OpenAI(status_code=429)
-        answer = run(api, path)
-        assert (answer.id if path is None else answer["id"]) == "chatcmpl-1"
-        with pytest.raises(openai.RateLimitError):
-            run(refusing, path)
-        assert (len(api.requests), len(refusing.requests)) == (1, 1)
+    send_each()
 
     # create() is recorded whoever calls it.
     assert [s.attributes.get("error.type") for s in _spans(span_exporter)] == [None, "RateLimitError"]
     assert _loud_records(caplog) == []
+    reports = [r for r in caplog.records if "openai.chat.post.caller" in r.getMessage()]
+    assert [r.exc_info is not None for r in reports] == [True] + [False] * 5
+
+    monkeypatch.setattr(logging.getLogger("struct_sdk"), "handlers", [BrokenHandler()])
+    send_each()
 
 
 def test_unpatching_openai_restores_the_clients_post(openai_patch_on_this_sdk: Any, make_sdk: Any) -> None:

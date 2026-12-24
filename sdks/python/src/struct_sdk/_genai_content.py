@@ -36,7 +36,7 @@ from urllib.parse import urlparse
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
-from struct_sdk.core import _contain_logged, _record_span_error, _span_error_description
+from struct_sdk.core import _contain_logged, _record_span_error, _span_error_description, _suppressed
 
 logger = logging.getLogger("struct_sdk._genai_content")
 
@@ -336,8 +336,10 @@ def guarded_client_span(
 
 
 def _log_contained(site: str) -> None:
+    """``_contain``'s report, for a fault caught inline: call it from the
+    ``except`` block. Only the first fault per site carries a traceback."""
     try:
-        logger.debug("telemetry self-fault contained at %s", site, exc_info=True)
+        _suppressed(site)
     except BaseException:  # noqa: BLE001 — containment is the contract here
         pass
 
