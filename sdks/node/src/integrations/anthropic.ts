@@ -489,8 +489,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         fallbackModel = event.content_block.to?.model ?? fallbackModel;
       }
     };
-    let finalized = false;
     let ignoreAbort: (() => void) | undefined;
+    let finalized = false;
     const finalize = (result: ResponseMessage | undefined, err: unknown) => {
       if (finalized) return;
       finalized = true;
