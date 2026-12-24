@@ -33,6 +33,7 @@ from opentelemetry.sdk.trace import Span as SdkSpan
 from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.trace import NonRecordingSpan, StatusCode, set_span_in_context
 
+from struct_sdk._anthropic_spans import sent_context
 from struct_sdk._genai_content import truncate_and_serialize
 from struct_sdk.core import _contain_logged
 
@@ -263,7 +264,7 @@ class OperationDetailsProcessor(SpanProcessor):
 
         record: dict[str, Any] = {
             "timestamp": span.end_time,
-            "context": set_span_in_context(NonRecordingSpan(span.get_span_context())),
+            "context": set_span_in_context(NonRecordingSpan(sent_context(span))),
             "severity_text": "DEBUG",
             "severity_number": SeverityNumber.DEBUG,
             "body": OPERATION_DETAILS_EVENT,  # Struct's readers match the body

@@ -109,7 +109,7 @@ For JavaScript and TypeScript services, see
 
 | Library | Span type | Notes |
 |---|---|---|
-| `anthropic` | `chat {model}` | Cache-token accounting; streaming chats with tool-use reconstruction. Bedrock and Vertex variants supported if installed. |
+| `anthropic` | `chat {model}` | Cache-token accounting; streaming chats with tool-use reconstruction. Bedrock and Vertex variants supported if installed. One span per call, also with `anthropic` 1.14.0 and later, which makes its own. See [Anthropic SDK](#anthropic-sdk-raw). |
 | `openai` (Responses and Chat Completions) | `chat {model}` | `responses.create` and `chat.completions.create` on sync and async clients, streaming or not, including the `.stream()` helpers (Azure and OpenAI-compatible clients such as vLLM, Groq, DeepSeek and xAI included). Raw `create(stream=True)` spans end exactly once on exhaustion, `close()`, `with` exit, error, cancellation or garbage collection; every loop over a stream shares one iteration (LiteLLM starts one per chunk), so a `break` ends the span when it releases the stream. Helper streams that exit early end when the helper is released. Chat Completions streamed usage is recorded when you pass `stream_options={"include_usage": True}`; Responses records terminal usage without that option. The SDK never changes your request. Cached-token accounting from the usage details. Message-content capture at parity with the Anthropic integration: in event modes, one `gen_ai.client.inference.operation.details` record per call (one output message per choice; for a stream, written when the stream ends); in span modes, `gen_ai.input.messages` / `gen_ai.output.messages` on the span. Reasoning items are skipped (`encrypted_content` is never emitted). Non-streaming `chat.completions.parse()` and the older `beta.chat.completions.parse()` entry point are traced on sync and async clients, including Azure. `responses.parse()` is not traced. |
 | `pydantic_ai` | `invoke_agent {agent}`, `chat {model}`, `execute_tool {tool}` | pydantic-ai's own instrumentation, turned on with the tracer provider Struct's GenAI spans use. See [pydantic-ai](#pydantic-ai). |
 | `agents` (OpenAI Agents SDK) | `invoke_agent {workflow}`, `invoke_agent {agent}`, `chat {model}`, `execute_tool {tool}` | A `TracingProcessor` added next to the host's: every run, agent, model call (Responses, Chat Completions and LiteLLM models, streamed or not), function tool and handoff. See [OpenAI Agents SDK](#openai-agents-sdk). |
@@ -478,6 +478,19 @@ result = await registry[block.name](**block.input)   # arguments + result captur
 `anthropic.Anthropic`, `anthropic.AsyncAnthropic`, and the bedrock/vertex
 clients are all auto-instrumented for chat spans.
 
+From version 1.14.0 the `anthropic` package also makes its own OpenTelemetry
+span for each API call. When Struct or a framework traces that call, Struct
+receives one `chat` span with the fields and token counts of both, sent once
+both have ended. For a stream read through `with_raw_response`, that is when
+your app has read it. Your other OpenTelemetry exporters still receive both
+spans. In [full-app mode](#full-app-mode), a call Struct doesn't trace, such as
+`messages.parse()`, arrives as the package's `anthropic.messages.create` span.
+
+If you turned on the package's own recording of prompts and answers
+(`ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content`), set
+[`content_capture`](#content-capture) as well to see them in Struct. The
+`chat` span doesn't take them from the package's span.
+
 #### MCP
 
 ```python
@@ -673,13 +686,14 @@ Emits attributes per the OTel GenAI semantic conventions:
 
 The OTel conventions ask instrumentations to document the error values
 they report ("Instrumentations SHOULD document the list of errors they
-report"). This SDK emits exactly four kinds of value, all alongside
+report"). This SDK emits exactly five kinds of value, all alongside
 span `StatusCode.ERROR`:
 
 | Value | When | Meaning |
 | --- | --- | --- |
 | exception class name (e.g. `RuntimeError`, `httpx.ConnectError`) | the instrumented call raised | We failed to execute the request. Also records an OTel exception event. |
 | `tool_error` | an `execute_tool` span whose result signalled failure **in band** — Anthropic `tool_result` blocks with `is_error: true`, MCP `CallToolResult.isError` (also on MCP `tools/call` spans), or a LangChain `ToolMessage` with `status="error"` | The tool ran and reported a failure back to the model (bad arguments, a domain "no"), so the model can self-correct. No exception object exists, so no class name is available. |
+| the `anthropic` package's error name (e.g. `api_error`, `overloaded_error`) | a `chat` span for a streamed call whose failure only the package saw (`anthropic` 1.14.0 or later), for example when the server cut the stream short | Your app may have seen no exception, so there may be no class name. |
 | JSON-RPC error code (e.g. `-32602`) | an MCP `tools/call` span whose request got a JSON-RPC error response | Also in `rpc.response.status_code`; the status carries the error's message (MCP semantic conventions). |
 | `_OTHER` | an OpenAI Agents SDK span the Agents SDK marked as failed (a model call, tool, agent or the whole run), or one still open when its trace ended | The Agents SDK reports the failure as a message, not an exception, so no class name is available. `_OTHER` is the semantic conventions' fallback value. The message goes in the span status. |
 

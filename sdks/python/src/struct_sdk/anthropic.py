@@ -31,9 +31,11 @@ import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Generator, Optional, cast
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
+from struct_sdk._anthropic_spans import covered_by
 from struct_sdk._genai_content import (
     _MAX_FIELD_SIZE,
     _contain,
@@ -56,6 +58,7 @@ from struct_sdk._genai_content import (
     truncate_parts,
 )
 from struct_sdk._operation_details import record_content
+from struct_sdk.core import _current_task_or_none, reset_genai
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK, _PendingToolCallQueue
@@ -876,6 +879,19 @@ async def _finish_stream_span_async(
         )
 
 
+def _cover_request(span: trace.Span) -> Any:
+    """Name ``span`` as the one that covers the request a stream manager sends on enter, without
+    making it the current span. Undo with ``reset_genai``."""
+    window: Any = None
+
+    def attach() -> None:
+        nonlocal window
+        window = otel_context.attach(covered_by(span)), _current_task_or_none()
+
+    _contain(attach, "anthropic.stream.cover_request")
+    return window
+
+
 class _TracedStreamManager:
     """Wraps a sync Anthropic ``MessageStreamManager`` so the chat span ends
     exactly once when the customer's ``with`` block exits (the only guaranteed
@@ -900,11 +916,14 @@ class _TracedStreamManager:
         # Anthropic does request setup on enter, so __enter__ can raise
         # (auth/connection). If it does, __exit__ never runs — end the span here
         # or it leaks unexported. Re-raise so the customer still sees their error.
+        window = _cover_request(self._struct_span)
         try:
             self._stream = self._inner.__enter__()
         except BaseException as e:
             self._finish_once((type(e), e, e.__traceback__))
             raise
+        finally:
+            _contain(lambda: reset_genai(window), "anthropic.stream.release_request")
         return self._stream
 
     def __exit__(self, *exc: Any) -> Any:
@@ -946,11 +965,14 @@ class _TracedAsyncStreamManager:
     async def __aenter__(self) -> Any:
         # See _TracedStreamManager.__enter__: a failed enter must still end the
         # span (it would otherwise leak unexported), then re-raise.
+        window = _cover_request(self._struct_span)
         try:
             self._stream = await self._inner.__aenter__()
         except BaseException as e:
             await self._finish_once((type(e), e, e.__traceback__))
             raise
+        finally:
+            _contain(lambda: reset_genai(window), "anthropic.stream.release_request")
         return self._stream
 
     async def __aexit__(self, *exc: Any) -> Any:

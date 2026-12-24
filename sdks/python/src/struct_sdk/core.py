@@ -79,6 +79,7 @@ from opentelemetry.util.types import AttributeValue
 import requests
 from requests.adapters import HTTPAdapter
 
+from struct_sdk import _anthropic_spans
 from struct_sdk._fork_safe_http import fork_safe_session
 from struct_sdk._otel_logs import (
     BatchLogRecordProcessor,
@@ -305,8 +306,11 @@ def is_genai_suppressed() -> bool:
     return bool(_otel_context.get_value(_GENAI_SUPPRESS_KEY))
 
 
-def suppress_genai_token(*, owns_provider_stamp: bool = False) -> "tuple[Token[_OtelContext], Optional[asyncio.Task[Any]]]":
-    """Attach the suppression key to the current OTel context.
+def suppress_genai_token(
+    owner: Optional[trace.Span] = None, *, owns_provider_stamp: bool = False
+) -> "tuple[Token[_OtelContext], Optional[asyncio.Task[Any]]]":
+    """Attach the suppression key to the current OTel context. ``owner`` is the ``chat`` span that
+    owns the window's call, for a caller that does not make it the current span.
 
     Returns ``(token, enter_task)`` that MUST be passed to ``reset_genai()`` when
     the suppression window ends. The suppression window spans TWO LangChain
@@ -315,6 +319,8 @@ def suppress_genai_token(*, owns_provider_stamp: bool = False) -> "tuple[Token[_
     for a task-affinity-safe detach.
     """
     context = _otel_context.set_value(_GENAI_SUPPRESS_KEY, True)
+    if owner is not None:
+        context = _anthropic_spans.covered_by(owner, context)
     if owns_provider_stamp:
         context = _otel_context.set_value(_PROVIDER_STAMP_OWNED_KEY, True, context)
     token = _otel_context.attach(context)
@@ -1218,15 +1224,35 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
     """Queues inside the export scope, so a full queue is reported at DEBUG
     like Struct's other export faults; host processors are unaffected. This
     runs for every span the host ends, so it sets the scope's context variable
-    directly instead of through ``_struct_export_scope``'s context manager."""
+    directly instead of through ``_struct_export_scope``'s context manager.
+
+    A model call that the Anthropic package traces too is queued once, when both
+    of its spans have ended (``_anthropic_spans``)."""
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        _anthropic_spans.started(span)
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
         token = _in_struct_export.set(True)
         try:
-            super().on_end(span)
+            if not _anthropic_spans.ended(span, self):
+                super().on_end(span)
         finally:
             _in_struct_export.reset(token)
+
+    def queue(self, span: ReadableSpan) -> None:
+        super().on_end(span)
+
+    def force_flush(self, timeout_millis: Optional[int] = None) -> bool:
+        with _struct_export_scope():
+            _anthropic_spans.release(shutdown=False)
+        return super().force_flush(timeout_millis)
+
+    def shutdown(self) -> None:
+        with _struct_export_scope():
+            _anthropic_spans.release(shutdown=True)
+        super().shutdown()
 
 
 class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):
@@ -2491,6 +2517,8 @@ class StructSDK:
         if job.runtime is not None:
             _contain_logged(lambda: job.runtime.shutdown(deadline), site="observations.shutdown")
         full_app, meter_provider, logger_provider, tracer_provider = job.providers
+        # A host's provider is only flushed, which would leave these waiting.
+        _contain_logged(lambda: _anthropic_spans.release(shutdown=True), site="anthropic_spans.shutdown")
         if full_app is not None:
             try:
                 full_app.shutdown(max(0, int((deadline - time.monotonic()) * 1000)))

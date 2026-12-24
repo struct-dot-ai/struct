@@ -85,6 +85,13 @@ jobs:
         env:
           STRUCT_DJANGO_REQUIRED: '1'
         run: uv run --locked --no-default-groups --group django pytest -q tests/test_django_settings.py
+      - name: Test one record per call next to the anthropic package's own spans
+        env:
+          STRUCT_ANTHROPIC_SPANS_REQUIRED: '1'
+        run: |
+          for version in 1.14.0 2.25.0; do
+            uv run --locked --with "anthropic==$version" pytest -q tests/test_anthropic_own_spans.py
+          done
       - name: Test ddtrace request isolation, OpenTelemetry forwarding and a zero-code start
         env:
           STRUCT_DDTRACE_REQUIRED: '1'

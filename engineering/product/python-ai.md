@@ -1,6 +1,7 @@
 ---
 covers:
   - sdks/python/src/struct_sdk/__init__.py
+  - sdks/python/src/struct_sdk/_anthropic_spans.py
   - sdks/python/src/struct_sdk/_genai_content.py
   - sdks/python/src/struct_sdk/_operation_details.py
   - sdks/python/src/struct_sdk/core.py
@@ -571,3 +572,24 @@ or exception and clean up context on exit.
 See the test `test_api_errors_re_raise_unchanged_and_mark_the_span`.
 
 Verified by: [test_ag2.py](../../sdks/python/tests/test_ag2.py)
+
+## SDK-PY-117 — An Anthropic call is one record when its package traces it too
+
+From 1.14.0 the `anthropic` package makes its own span for each API call. When a `chat` span from
+Struct or a framework covers the call, send Struct one record: the `chat` span with the package's
+token counts, other fields and span ID. Leave out the package's copies of prompts and answers, and
+its web request fields, which Struct counts on the HTTP client's span. A call that no `chat` span
+covers keeps the package's span. The application's other exporters receive both spans unchanged.
+
+The record waits until both spans have ended. A flush sends a call whose `chat` span already has the
+answer, and shutdown sends the rest. Past 8,192 open spans, send the oldest call's spans as two
+records, so that one that never ends cannot use up memory or hide tokens.
+
+See the tests `test_struct_receives_one_record_and_the_hosts_backend_both`,
+`test_every_form_of_call_is_one_record`,
+`test_the_record_has_the_packages_fields_but_not_its_content_or_web_request`,
+`test_a_call_struct_does_not_trace_keeps_the_packages_span`,
+`test_shutdown_sends_a_call_whose_other_span_is_still_open` and
+`test_past_the_limit_the_oldest_waiting_call_is_two_records`.
+
+Verified by: [test_anthropic_own_spans.py](../../sdks/python/tests/test_anthropic_own_spans.py)
