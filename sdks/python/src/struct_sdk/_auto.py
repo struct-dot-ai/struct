@@ -216,6 +216,10 @@ class FullAppState:
         if self.runtime is not None:
             self.runtime.watch_running_loop()
 
+    def senders(self) -> list[Any]:
+        """Everything of Struct's added here that holds data to send."""
+        return [*self.host_processors, self.host_metric_reader, self.struct_meter_provider]
+
     def shutdown(self, timeout_millis: int) -> None:
         if self.restore_logging_config is not None:
             self.restore_logging_config()

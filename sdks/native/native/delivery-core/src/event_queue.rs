@@ -1965,6 +1965,37 @@ impl EventQueue {
         }
     }
 
+    /// Waits until every metric set handed over so far is done with: each of its batches was
+    /// sent or given up. False once `until` passes, and in a forked child.
+    pub fn wait_metrics(&self, until: Instant) -> bool {
+        if self.armed != crate::fork::generation() {
+            return false;
+        }
+        loop {
+            // A sender moves a set from the handoff to its points and on to a lease while it
+            // holds `taker`, so under it none is between the places `metrics_idle` looks.
+            let Ok(taker) = self.taker.lock() else {
+                return false;
+            };
+            let Ok(leases) = self.leases.lock() else {
+                return false;
+            };
+            if self.metrics_idle(&leases) {
+                return true;
+            }
+            drop(taker);
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || self
+                    .wake
+                    .wait_timeout(leases, remaining.min(TAKE_POLL))
+                    .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
     /// The host withdrew what it has captured so far (a stop, replacement or withdrawal of its
     /// configuration, or a lapsed lease): no event record written before now is sent. Queued
     /// records still leave the ring in batches that settle `retired`, and a batch a sender holds
@@ -3316,6 +3347,39 @@ mod tests {
         assert_eq!(count, Some(1));
         assert!(took < Duration::from_millis(500), "{took:?}");
         assert!(queue.wait(target, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_wait_for_metrics_ends_with_the_last_batch_of_the_set() {
+        let (queue, _slot) = slow_queue(512, Duration::ZERO);
+        assert!(queue.wait_metrics(Instant::now()), "no metrics yet");
+        // One batch names at most `MAX_DEFINITIONS` metrics, so these take two.
+        let instruments = struct_observation_codec::MAX_DEFINITIONS + 1;
+        let metrics = crate::testing::metrics_with_points(instruments);
+        queue.attach_metrics(Arc::clone(&metrics));
+        let until = Instant::now() + Duration::from_secs(5);
+        while !metrics.can_swap() {
+            assert!(Instant::now() < until, "the keeper readies a spare");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(queue.tick_metrics_as(crate::testing::TestWriter, true));
+        assert!(!metrics.can_swap());
+        assert!(!queue.wait_metrics(Instant::now()), "handed over");
+        let first = queue.take(Duration::ZERO).expect("the first batch");
+        assert!(!queue.wait_metrics(Instant::now()), "in flight");
+        first.finish();
+        assert!(!queue.wait_metrics(Instant::now()), "more points to send");
+        let last = queue.take(Duration::ZERO).expect("the last batch");
+        assert_eq!(first.points + last.points, instruments);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            last.finish();
+        });
+        let started = Instant::now();
+        assert!(queue.wait_metrics(started + Duration::from_secs(5)));
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        sender.join().unwrap();
+        assert_eq!(metrics.process_counts(), (0, 0), "no collection skipped");
     }
 
     #[test]

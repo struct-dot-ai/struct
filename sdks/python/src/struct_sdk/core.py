@@ -1559,6 +1559,8 @@ class _ProcessLifecycle:
     providers: tuple[Any, Any, Any, Any] = (None, None, None, None)
     pending_processors: list[Any] = dataclasses.field(default_factory=list)
     worker: Optional[threading.Thread] = None
+    # The latest flush before shutdown: its thread, and when its caller stops waiting for it.
+    flush: Optional[tuple[threading.Thread, float]] = None
 
     def attach_processor(self, create: Callable[[], Any], attach: Callable[[Any], None]) -> None:
         """Own each export worker until its provider has accepted ownership."""
@@ -2017,7 +2019,13 @@ class StructSDK:
         def register_exit_hook() -> None:
             atexit.register(self._shutdown)
 
+        def register_stop_hooks() -> None:
+            from struct_sdk import _stop
+
+            _stop.register()
+
         _contain_logged(register_exit_hook, site="init.exit_hook")
+        _contain_logged(register_stop_hooks, site="init.stop_hooks")
 
         try:
             if auto_instrument:
@@ -2501,7 +2509,7 @@ class StructSDK:
             return
         with job.lock:
             if job.deadline is None:
-                job.deadline = time.monotonic() + max(0, self._shutdown_timeout_seconds)
+                job.deadline = self._stop_deadline(job)
             deadline = job.deadline
             job.requested.set()
         owner = job.runtime
@@ -2524,6 +2532,38 @@ class StructSDK:
             if old_worker is not None and old_worker is not threading.current_thread():
                 old.finished.wait(max(0, deadline - time.monotonic()))
         self._prune_pending_cleanup_jobs()
+
+    def _stop_deadline(self, job: _ProcessLifecycle) -> float:
+        """When stopping must be over. A flush that ingest hasn't answered yet has used that time:
+        waiting for ingest again would double how long the process takes to stop."""
+        if job.flush is not None and job.flush[0].is_alive():
+            return job.flush[1]
+        return time.monotonic() + max(0, self._shutdown_timeout_seconds)
+
+    def _start_flush(self) -> Callable[[], bool]:
+        """Send what Struct holds, on a thread of its own, and leave Struct on. Returns whether to
+        keep waiting: until it is sent or the shutdown time budget is spent."""
+        job = self._shutdown_job
+        if job is None or job.pid != os.getpid() or job.requested.is_set():
+            return lambda: False  # Nothing of this process's, or shutdown sends it.
+        deadline = self._stop_deadline(job)
+
+        def remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        def flush() -> None:
+            if job.runtime is not None:
+                # Half the time at most, so an unanswered Observation leaves some for the rest.
+                _contain_logged(lambda: job.runtime.flush(remaining() / 2), site="flush.observations")
+            full_app, *providers = job.providers
+            for sender in (*(full_app.senders() if full_app is not None else ()), *providers):
+                if sender is not None:
+                    _contain_logged(functools.partial(sender.force_flush, int(remaining() * 1000)), site="flush")
+
+        worker = threading.Thread(target=flush, name="struct-sdk-flush", daemon=True)
+        job.flush = (worker, deadline)
+        worker.start()
+        return lambda: worker.is_alive() and time.monotonic() < deadline
 
     def _do_shutdown(self, job: _ProcessLifecycle) -> None:
         """Worker that calls each provider's shutdown(); each call is isolated.
