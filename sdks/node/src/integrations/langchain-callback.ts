@@ -783,6 +783,7 @@ export class StructCallbackHandler {
       extractParam(extraParams, "model") ??
       extractParam(extraParams?.invocation_params, "model") ??
       extractParam(extraParams?.invocation_params, "modelName") ??
+      extractParam(metadata, "ls_model_name") ??
       runName ??
       "unknown";
 
