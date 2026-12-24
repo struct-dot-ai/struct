@@ -16,13 +16,14 @@ use std::time::Duration;
 use struct_observation_codec::format2::{
     health, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
 };
-use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value};
+use struct_observation_codec::{Binding, Definition, EncodingDefinition, FieldValue, Value};
 use struct_observations::clickhouse::{CatalogCache, ClickHouse, Settings};
 use struct_observations::collector::REQUESTS_IN_FLIGHT;
 use struct_observations::deadletter::DeadLetter;
 use struct_observations::definitions::{built_in, LookupFailed};
 use struct_observations::process::{Origin, Processed};
 use struct_observations::run::{self, Counts, Deployment, TypedWriter, Verdict, Window};
+use struct_observations::settings::DEFINITION_BYTES_IN_FLIGHT;
 use struct_observations::sink::{DeadLetterSink, OtlpSink, Refused, Signal};
 use struct_observations::source::{Batch, BatchSource};
 use struct_observations::typed::Prefix;
@@ -319,6 +320,35 @@ impl Deployment for CountingStarts {
     async fn resolve(&self, context: &(), ids: &[[u8; 32]]) -> Result<Verdict, LookupFailed> {
         self.0.fetch_add(1, Ordering::SeqCst);
         resolve_built_in(context, ids)
+    }
+
+    fn prefix(&self, _: &()) -> Prefix {
+        Prefix::none()
+    }
+}
+
+/// [`CountingStarts`], where every batch also uses one large definition: the same copy, or one of
+/// its own.
+struct LargeDefinition {
+    definition: Definition,
+    shared: Option<Arc<Definition>>,
+    starts: AtomicUsize,
+}
+
+impl Deployment for LargeDefinition {
+    type Context = ();
+
+    async fn resolve(&self, context: &(), ids: &[[u8; 32]]) -> Result<Verdict, LookupFailed> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        let Verdict::Check(mut found) = resolve_built_in(context, ids)? else {
+            unreachable!("built-in definitions are never refused");
+        };
+        let definition = match &self.shared {
+            Some(shared) => shared.clone(),
+            None => Arc::new(self.definition.clone()),
+        };
+        found.insert(definition.encoding_id(), definition);
+        Ok(Verdict::Check(found))
     }
 
     fn prefix(&self, _: &()) -> Prefix {
@@ -1580,4 +1610,81 @@ async fn a_stop_that_arrives_during_an_acknowledgement_starts_no_waiting_batch()
         "the waiting batch never reaches its lookup"
     );
     assert_eq!(acknowledged(&log), [0], "the waiting batch goes back");
+}
+
+#[tokio::test]
+async fn batches_sharing_a_definition_start_past_what_a_copy_each_would_fill() {
+    let statics: Vec<String> = (0..60)
+        .map(|i| {
+            let text = "x".repeat(1_000);
+            format!(r#"{{"name":"text_{i}","type":"string","value":"{text}"}}"#)
+        })
+        .collect();
+    let json = format!(
+        r#"{{"version":1,"kind":"event","definition_id":"def_large","output_id":"out_large","event_name":"large","severity":"INFO","fields":[{{"name":"status","type":"int"}}],"static":[{}]}}"#,
+        statics.join(",")
+    );
+    let definition = Definition::from_json(json.as_bytes()).unwrap();
+    let copies = DEFINITION_BYTES_IN_FLIGHT / definition.canonical_bytes().len();
+    let batches = copies + 100;
+    for shared in [true, false] {
+        let log: Log = Arc::default();
+        // No batch finishes until the collector takes its request.
+        let otlp = FakeOtlp(Script::new(Vec::new(), 0, &log));
+        otlp.0.full.store(true, Ordering::SeqCst);
+        let dead_letters = FakeDeadLetters(Script::new(Vec::new(), 0, &log));
+        let source = FiniteSource {
+            queued: Mutex::new(
+                (0..batches)
+                    .map(|i| FakeBatch {
+                        payload: batch(),
+                        partition: 0,
+                        offset: i as u64,
+                        skipped: false,
+                    })
+                    .collect(),
+            ),
+            log: log.clone(),
+        };
+        let deployment = LargeDefinition {
+            definition: definition.clone(),
+            shared: shared.then(|| Arc::new(definition.clone())),
+            starts: AtomicUsize::new(0),
+        };
+        let mut counts = LoggedCounts(log.clone());
+        let typed = typed();
+        let looping = run::run_window(
+            &source,
+            &deployment,
+            &otlp,
+            &dead_letters,
+            &mut counts,
+            &typed,
+            Window::UNBOUNDED,
+            usize::MAX,
+            std::future::pending(),
+        );
+        let checks = async {
+            until("every batch taken", || {
+                source.queued.lock().unwrap().is_empty()
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let started = deployment.starts.load(Ordering::SeqCst);
+            if shared {
+                assert_eq!(started, batches);
+            } else {
+                assert!(started <= copies, "{started} of {copies}");
+            }
+            assert!(acknowledged(&log).is_empty());
+            otlp.0.full.store(false, Ordering::SeqCst);
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            futures::future::join(looping, checks),
+        )
+        .await
+        .expect("every batch is written once the collector recovers");
+        assert_eq!(acknowledged(&log).len(), batches);
+    }
 }

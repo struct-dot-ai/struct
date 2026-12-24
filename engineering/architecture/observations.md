@@ -221,6 +221,12 @@ for its whole charge. A charge above the bound takes all of it, so the batch run
 batch keeps its queue bytes, so a full queue answers ingest's retryable `503` while ClickHouse is
 slow.
 
+The definitions of the batches in flight have their own 64 MiB, with or without Kafka. A batch
+reserves 64 KiB for each encoding ID it names before its lookup, then keeps only what the definitions
+weigh. Batches that share one cached copy of a definition share its charge until the last of them is
+written, so many small batches of the same events do not fill this room.
+See `batches_sharing_a_definition_start_past_what_a_copy_each_would_fill`.
+
 The writer holds at most `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts (2,048 by default) and
 `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` bytes for insert bodies and reserved Native conversion and
 sorting workspace (1 GiB by default). Event rows are
@@ -251,6 +257,7 @@ Verified by: [unpacked_charge.rs](../../crates/struct-observations/tests/unpacke
 Verified by: [run.rs](../../crates/struct-observations/src/run.rs)
 Verified by: [config.rs](../../crates/struct-server/src/config.rs)
 Verified by: [machine.rs](../../crates/struct-server/src/machine.rs)
+Verified by: [loop_seams.rs](../../crates/struct-observations/tests/loop_seams.rs)
 
 ## OBS-READ-7 — Store each combined batch once by its seed
 
