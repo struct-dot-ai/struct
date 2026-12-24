@@ -111,10 +111,16 @@ would fail. Show one `UserWarning` per process that says to set the variable in 
 environment before the app starts, and how an app that doesn't use Django turns the warning off.
 Struct usually starts before the app sets up logging, when a log record would reach no one.
 
-Show no warning in a process that answers no requests and only starts the one that does, because
-Struct starts, and decides, again there. `ddtrace-run` runs the app's command in its own place, and
-there ddtrace may trace Django (SDK-PY-36). The first process of an auto-reloading `runserver` or
-`runserver_plus` starts a second one, which gets the variable from it and is traced.
+Show no warning in `ddtrace-run` itself, or in the first of the two processes that an auto-reloading
+`runserver` or `runserver_plus` uses, started by a script such as `manage.py`, by `django-admin` or by
+`python -m django`. Neither answers requests, and Struct starts, and decides, again in the process
+that does. `ddtrace-run` runs the app's command in its own place, and there ddtrace may trace Django
+(SDK-PY-36). The development server's second process gets the variable from the first and is traced.
+Other processes that answer no requests, such as the parent of several Uvicorn workers, may still
+show the warning.
+
+Show none when stderr is on a full disk or is a pipe that nobody reads. Python would keep the text,
+fail to write it again as the process ends, and exit with status 120 instead of the app's own.
 
 A failing check, a warning raised as an error, or an app's warnings hook that raises or exits skips
 only `django` and logs at DEBUG.
@@ -124,7 +130,8 @@ See the tests `test_instrumentation_options_disable_a_library`,
 `test_the_development_server_shows_the_hint_only_if_its_requests_go_untraced`,
 `test_ddtrace_run_leaves_the_hint_to_the_app_it_runs`,
 `test_a_hint_raised_as_an_error_skips_only_django_and_never_breaks_init`,
-`test_a_warnings_hook_that_exits_costs_only_the_hint` and
+`test_a_warnings_hook_that_exits_costs_only_the_hint`,
+`test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone` and
 `test_settings_configured_in_code_before_init_get_django_spans`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)

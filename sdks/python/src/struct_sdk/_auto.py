@@ -30,6 +30,8 @@ import functools
 import json
 import logging
 import os
+import select
+import stat
 import sys
 import threading
 import warnings
@@ -707,7 +709,7 @@ def _instrument_one(
     if instrumentor.is_instrumented_by_opentelemetry:
         return False
     if entry_point.name == "django" and _django_settings_missing():
-        if not _only_launches_the_app():
+        if not _only_launches_the_app() and not _stderr_refuses_text():
             _contain_logged(
                 lambda: warnings.warn(_DJANGO_SETTINGS_MISSING, UserWarning),
                 site="auto.django_settings_hint",
@@ -753,17 +755,40 @@ def _django_settings_missing() -> bool:
 
 
 def _only_launches_the_app() -> bool:
-    """Whether this process answers no requests and only starts the one that does, where Struct
-    starts, and decides about Django, again.
+    """Whether this process is ``ddtrace-run`` or the first of an auto-reloading development
+    server's two. Neither answers requests, and Struct starts, and decides about Django, again in
+    the process that does.
 
-    ``ddtrace-run`` runs the app's command in its own place, and there ddtrace may trace Django. An
-    auto-reloading development server, Django's own or django-extensions', starts a second process,
-    and there manage.py has named the settings module, so Struct traces Django."""
-    return os.path.basename(sys.argv[0]) == "ddtrace-run" or (
-        not {"runserver", "runserver_plus"}.isdisjoint(sys.argv)
-        and "--noreload" not in sys.argv
+    ``ddtrace-run`` runs the app's command in its own place, and there ddtrace may trace Django. The
+    development server, Django's own or django-extensions', starts a second process, and there
+    manage.py has named the settings module, so Struct traces Django."""
+    # As typed: in a zero-code start, sys.argv has "-m" but not yet the name of the module.
+    program, *arguments = sys.orig_argv[-len(sys.argv) :] or [""]
+    program = os.path.basename(program)
+    return program == "ddtrace-run" or (
+        # Gunicorn's first argument is the app's module, which can be called runserver too.
+        (program.endswith(".py") or program in ("django-admin", "django"))
+        and arguments[:1] in (["runserver"], ["runserver_plus"])
+        and "--noreload" not in arguments
         and "true" not in (os.environ.get("RUN_MAIN"), os.environ.get("WERKZEUG_RUN_MAIN"))
     )
+
+
+def _stderr_refuses_text() -> bool:
+    """Whether stderr is a file on a full disk, or a pipe that nobody reads any more. Python keeps
+    text that stderr refuses and tries it again as the process ends. If stderr refuses it then too,
+    the process exits with status 120 instead of the app's own."""
+    try:
+        fd = sys.stderr.fileno()
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            disk = os.fstatvfs(fd)
+            # Some filesystems report no sizes at all.
+            return disk.f_blocks > 0 and disk.f_bavail == 0
+        poll = select.poll()
+        poll.register(fd, select.POLLOUT)
+        return any(event & (select.POLLERR | select.POLLHUP) for _, event in poll.poll(0))
+    except Exception:
+        return False
 
 
 def _guard_structlog_processor(instrumentor_class: Any) -> bool:
