@@ -677,6 +677,7 @@ class _StructExportDiagnostics(logging.Filter):
 _EXPORT_DIAGNOSTICS = _StructExportDiagnostics()
 _exporter_loggers_lock = threading.Lock()
 _exporter_loggers_seen = 0
+_contained_loggers: list[logging.Logger] = []
 
 
 def _reset_exporter_loggers_lock_after_fork() -> None:
@@ -708,12 +709,13 @@ def _filter_exporter_loggers() -> None:
     # opentelemetry.exporter* and metrics SDK logger, rescanning only when new
     # loggers exist. urllib3's records stay the host's, so its loggers only
     # contain the host's handlers, as Struct's own do.
-    global _exporter_loggers_seen
+    global _contained_loggers, _exporter_loggers_seen
     loggers = logging.Logger.manager.loggerDict
     if len(loggers) == _exporter_loggers_seen:
         return
     with _exporter_loggers_lock:
         known = list(loggers.items())  # The app's threads may add more meanwhile.
+        contained = []
         for name, candidate in known:
             if not isinstance(candidate, logging.Logger):
                 continue
@@ -724,12 +726,16 @@ def _filter_exporter_loggers() -> None:
                 candidate.addFilter(_EXPORT_DIAGNOSTICS)
             if moved or name.startswith(("urllib3", "struct_sdk")):
                 _contain_host_handlers(candidate)
+                contained.append(candidate)
+        _contained_loggers = contained
         _exporter_loggers_seen = len(known)
 
 
 @contextlib.contextmanager
 def _struct_export_scope(*, host_records: bool = False) -> Any:
     _filter_exporter_loggers()
+    for known in _contained_loggers:  # The host may have given one another ``handle`` since.
+        _contain_host_handlers(known)
     token = _in_struct_export.set(not host_records)
     try:
         yield
@@ -1259,7 +1265,9 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
     """Queues inside the export scope, so a full queue is reported at DEBUG
     like Struct's other export faults; host processors are unaffected. This
     runs for every span the host ends, so it sets the scope's context variable
-    directly instead of through ``_struct_export_scope``'s context manager."""
+    directly instead of through ``_struct_export_scope``'s context manager, and
+    leaves looking for a replaced ``handle`` to the exports: they start long
+    before the queue is full."""
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
