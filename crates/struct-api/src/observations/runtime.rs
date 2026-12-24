@@ -426,6 +426,7 @@ pub fn client_runtime(client: Option<&str>) -> Option<&'static str> {
         "struct-sdk-python" => Some("python"),
         "struct-sdk-node" => Some("node"),
         "struct-sdk-ruby" => Some("ruby"),
+        "struct-sdk-rust" => Some("rust"),
         _ => None,
     }
 }
@@ -438,7 +439,7 @@ enum Scheme {
 }
 
 fn scheme(client: &str) -> Scheme {
-    if client == "struct-sdk-node" {
+    if matches!(client, "struct-sdk-node" | "struct-sdk-rust") {
         Scheme::SemVer
     } else {
         Scheme::Pep440
@@ -747,6 +748,24 @@ impl ClientPolicy {
         };
         let scheme = scheme(client);
         let bound = |text: &str| AnyVersion::parse(text, scheme);
+        if client == "struct-sdk-rust"
+            && rule
+                .min_version
+                .iter()
+                .chain(&rule.max_version)
+                .chain(&rule.blocked_versions)
+                .chain(
+                    rule.native
+                        .as_ref()
+                        .and_then(|n| n.min_module_version.as_ref()),
+                )
+                .any(|text| bound(text).is_none())
+        {
+            return deny(
+                "version_policy_invalid",
+                format!("{client} has an invalid version restriction."),
+            );
+        }
         let Some(version) = AnyVersion::parse(client_version, scheme) else {
             return deny(
                 "version_malformed",
@@ -1389,6 +1408,149 @@ mod tests {
                 .message,
             "X-Struct-Client is required for Observation delivery."
         );
+    }
+
+    #[test]
+    fn recognizing_the_rust_runtime_does_not_approve_the_client() {
+        assert_eq!(client_runtime(Some("struct-sdk-rust")), Some("rust"));
+        let policy = ClientPolicy::standard();
+        for client in ["struct-sdk-rust/1.0.0", "struct-sdk-rust/0.0.0-dev.12"] {
+            let result = policy.evaluate(&identity(client, None, ""));
+            assert!(!result.allowed);
+            assert_eq!(result.code, "client_unknown");
+        }
+    }
+
+    #[test]
+    fn an_explicit_rust_rule_uses_semver() {
+        let mut policy = ClientPolicy::standard();
+        let private = identity("struct-sdk-rust/0.0.0-dev.12", None, "");
+        policy
+            .clients
+            .insert("struct-sdk-rust".into(), ClientRule::default());
+        assert_eq!(
+            policy.evaluate(&private).code,
+            "version_private_not_approved"
+        );
+
+        policy
+            .clients
+            .get_mut("struct-sdk-rust")
+            .unwrap()
+            .private_builds = Some(PrivateBuildRule::default());
+        for (version, code) in [
+            ("0.0.0-dev.12", "approved"),
+            ("1.0.0", "approved"),
+            ("1.0.0-rc.1", "version_prerelease"),
+            ("0.dev12", "version_malformed"),
+            ("1.0", "version_malformed"),
+        ] {
+            let client = format!("struct-sdk-rust/{version}");
+            assert_eq!(
+                policy.evaluate(&identity(&client, None, "")).code,
+                code,
+                "{client}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_rust_version_restriction_refuses_the_whole_rule() {
+        let mut policy = ClientPolicy::standard();
+        for mut rule in [
+            ClientRule {
+                min_version: Some("2.0".into()),
+                ..ClientRule::default()
+            },
+            ClientRule {
+                max_version: Some("0.9".into()),
+                ..ClientRule::default()
+            },
+            ClientRule {
+                blocked_versions: vec!["1.5.0".into(), "1.0".into()],
+                ..ClientRule::default()
+            },
+            ClientRule {
+                native: Some(NativeRule {
+                    min_module_version: Some("2.0".into()),
+                    ..NativeRule::default()
+                }),
+                ..ClientRule::default()
+            },
+        ] {
+            rule.private_builds = Some(PrivateBuildRule::default());
+            policy.clients.insert("struct-sdk-rust".into(), rule);
+            for client in ["struct-sdk-rust/1.0.0", "struct-sdk-rust/0.0.0-dev.12"] {
+                let result =
+                    policy.evaluate(&identity(client, Some("example/1.0.0; module=1.0.0"), ""));
+                assert!(!result.allowed);
+                assert_eq!(result.code, "version_policy_invalid");
+            }
+        }
+    }
+
+    #[test]
+    fn rust_release_private_and_native_rules_are_enforced_together() {
+        let private = PrivateBuildRule {
+            min_build: Some(12),
+            blocked_builds: vec![13],
+        };
+        let mut rule = ClientRule {
+            min_version: Some("1.0.0".into()),
+            max_version: Some("2.0.0".into()),
+            blocked_versions: vec!["1.5.0".into()],
+            private_builds: Some(private.clone()),
+            native: Some(NativeRule {
+                min_module_version: Some("3.0.0".into()),
+                private_builds: None,
+            }),
+            required_capabilities: vec!["remote-disable".into()],
+            ..ClientRule::default()
+        };
+        let mut policy = ClientPolicy::standard();
+        policy
+            .clients
+            .insert("struct-sdk-rust".into(), rule.clone());
+        let check = |policy: &ClientPolicy, version, module, caps, expected: &str| {
+            let client = format!("struct-sdk-rust/{version}");
+            let native = format!("example/1.0.0; module={module}");
+            let decision = policy.evaluate(&identity(&client, Some(&native), caps));
+            assert_eq!(decision.code, expected, "{client} {native} {caps}");
+            assert_eq!(decision.allowed, expected == "approved");
+        };
+        for (version, expected) in [
+            ("0.9.9", "version_below_minimum"),
+            ("1.0.0", "approved"),
+            ("1.5.0", "version_blocked"),
+            ("2.0.0", "approved"),
+            ("2.0.1", "version_above_maximum"),
+            ("1.1.0-rc.1", "version_prerelease"),
+            ("0.0.0-dev.11", "version_private_below_minimum"),
+            ("0.0.0-dev.12", "approved"),
+            ("0.0.0-dev.13", "version_private_blocked"),
+        ] {
+            check(&policy, version, "3.0.0", "remote-disable", expected);
+        }
+        check(&policy, "1.0.0", "3.0.0", "", "capability_missing");
+        for (module, expected) in [
+            ("2.9.9", "native_module_below_minimum"),
+            ("3.1.0-rc.1", "native_module_prerelease"),
+            ("0.0.0-dev.12", "native_module_private_not_approved"),
+            ("3.0", "native_module_malformed"),
+        ] {
+            check(&policy, "1.0.0", module, "remote-disable", expected);
+        }
+        rule.allow_prerelease = true;
+        rule.native.as_mut().unwrap().private_builds = Some(private);
+        policy.clients.insert("struct-sdk-rust".into(), rule);
+        for (module, expected) in [
+            ("3.1.0-rc.1", "approved"),
+            ("0.0.0-dev.11", "native_module_private_below_minimum"),
+            ("0.0.0-dev.12", "approved"),
+            ("0.0.0-dev.13", "native_module_private_blocked"),
+        ] {
+            check(&policy, "1.1.0-rc.1", module, "remote-disable", expected);
+        }
     }
 
     #[test]
