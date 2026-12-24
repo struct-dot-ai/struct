@@ -38,11 +38,22 @@ export function CliQuickstartLink({ href }: { href: string }) {
   );
 }
 
+/** `local` may already be saved for another server, and every command here would go to that one. */
+export function CliProfileNote({ server }: { server: string }) {
+  return (
+    <>
+      If <code>profile show</code> does not report {server}, replace <code>local</code> with another
+      name in every command here, sign-in included.
+    </>
+  );
+}
+
 export function CliSetupDialog({
   open,
   onOpenChange,
   setupPrompt,
   cliCommands,
+  commandNote,
   alert,
   promptStatus,
   commandStatus,
@@ -52,6 +63,7 @@ export function CliSetupDialog({
   onOpenChange: (open: boolean) => void;
   setupPrompt: string | null;
   cliCommands: string | null;
+  commandNote?: ReactNode;
   alert?: ReactNode;
   promptStatus?: ReactNode;
   commandStatus?: ReactNode;
@@ -130,6 +142,7 @@ export function CliSetupDialog({
                 {copiedKey === 'commands' ? 'Copied' : 'Copy commands'}
               </Button>
             </div>
+            {commandNote ? <p className="text-ink-mid m-0 text-[12px]">{commandNote}</p> : null}
             {cliCommands ? (
               <pre className="bg-shell border-edge text-ink m-0 overflow-x-auto rounded-[6px] border p-3 font-mono text-[12px] leading-relaxed">
                 <code>{cliCommands}</code>

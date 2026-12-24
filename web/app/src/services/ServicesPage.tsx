@@ -6,6 +6,7 @@ import { useParams } from 'react-router-dom';
 import {
   ServicesContext,
   ServicesList,
+  CliProfileNote,
   CliQuickstartLink,
   CliSetupButton,
   CliSetupDialog,
@@ -48,7 +49,7 @@ function cliCommands(server: string) {
 
 /** What to hand a coding agent: the same steps, with this server's address. */
 function setupPrompt(server: string) {
-  return `Set up Struct for our services. Use ${QUICKSTART}.md (or run \`struct --profile local docs list\`). Inspect our codebase, runtime, existing telemetry and deploy templates first, then propose a concrete plan tailored to our stack from what Struct supports and ask me which alert channels we want. Target our Struct server \`${server}\` with CLI 7 (\`${INSTALL_CLI}\`) via \`struct login --profile local --mode self-hosted --server ${server} --device\`, and verify \`struct --profile local profile show\` reports that server before making changes. Ensure telemetry arrives, publish targeted Observations on key code paths and confirm they deliver, create and backtest low-noise monitors, and prove alert delivery with a test notification. Keep credentials out of chat and source control. Verify each stage independently and report what remains.`;
+  return `Set up Struct for our services. Use ${QUICKSTART}.md (or run \`struct --profile local docs list\`). Inspect our codebase, runtime, existing telemetry and deploy templates first, then propose a concrete plan tailored to our stack from what Struct supports and ask me which alert channels we want. Target our Struct server \`${server}\` with CLI 7 (\`${INSTALL_CLI}\`) via \`struct login --profile local --mode self-hosted --server ${server} --device\`, and pass \`--profile local\` to every command, including help and guides: without it, the CLI uses Struct Cloud. Verify \`struct --profile local profile show\` reports that server before making changes. If it does not, sign in under another profile name and pass that name instead. Ensure telemetry arrives, publish targeted Observations on key code paths and confirm they deliver, create and backtest low-noise monitors, and prove alert delivery with a test notification. Keep credentials out of chat and source control. Verify each stage independently and report what remains.`;
 }
 
 export function ServicesPage() {
@@ -62,6 +63,7 @@ export function ServicesPage() {
           onOpenChange={setSetup}
           setupPrompt={setupPrompt(loginServer())}
           cliCommands={cliCommands(loginServer())}
+          commandNote={<CliProfileNote server={loginServer()} />}
           links={<CliQuickstartLink href={QUICKSTART} />}
         />
       ) : null}

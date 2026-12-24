@@ -1,7 +1,9 @@
+import type { ReactNode } from 'react';
 import { cn } from '../cn';
 import { outlinedButton, raisedSurface } from '../redesign/classes';
 import { copyText } from '../redesign/copyText';
 import { Popover, PopoverContent, PopoverTrigger } from '../redesign/popover';
+import { CliProfileNote } from '../services/CliSetup';
 import { agentPrompt } from './listFilters';
 import { useObservations } from './source';
 import type { CodePick } from './listFilters';
@@ -16,7 +18,12 @@ function cliSteps(cli: string) {
   ].join('\n');
 }
 
-function Way({ title, text, code }: { title: string; text?: string; code: string }) {
+/** What an agent must know first: a command that names no profile goes to Struct Cloud. */
+function agentTarget(server: string) {
+  return `Target our Struct server \`${server}\` with CLI 7 and pass \`--profile local\` to every command, including help and guides: without it, the CLI uses Struct Cloud. Verify \`struct --profile local profile show\` reports that server before making changes. If it does not, sign in under another profile name with \`struct login --profile <name> --mode self-hosted --server ${server} --device\` and pass that name instead.`;
+}
+
+function Way({ title, text, code }: { title: string; text?: ReactNode; code: string }) {
   return (
     <div className="border-hair mt-3.5 border-t pt-3.5">
       <div className="flex items-center justify-between gap-3">
@@ -54,6 +61,7 @@ export function AddObservationPanel({
   const { useAddSetup } = useObservations();
   const setup = useAddSetup();
   if (!setup) return null;
+  const prompt = agentPrompt(services, code);
 
   return (
     <Popover>
@@ -63,7 +71,7 @@ export function AddObservationPanel({
         aria-label="Add an observation"
         className={cn(
           raisedSurface,
-          'w-[460px] max-w-[calc(100vw-48px)] rounded-[8px] px-[18px] pb-[18px] pt-4 text-[12px]'
+          'max-h-[var(--radix-popover-content-available-height)] w-[460px] max-w-[calc(100vw-48px)] overflow-y-auto rounded-[8px] px-[18px] pb-[18px] pt-4 text-[12px]'
         )}
       >
         <div className="text-ink text-[13px] font-semibold">Add an observation</div>
@@ -77,16 +85,25 @@ export function AddObservationPanel({
               ? 'With Struct connected to it. Paste this and finish the sentence.'
               : 'Use an agent with access to the signed-in Struct CLI. Paste this and finish the sentence.'
           }
-          code={agentPrompt(services, code)}
+          code={setup === 'connected' ? prompt : `${agentTarget(setup.server)} ${prompt}`}
         />
         <Way
           title="The CLI"
           text={
-            setup === 'connected'
-              ? undefined
-              : `If needed, sign in first with a key that can publish observations: struct login --profile local --mode self-hosted --server ${setup.server}`
+            setup === 'connected' ? undefined : (
+              <>
+                {`Use CLI 7. If needed, sign in first with a key that can publish observations: struct login --profile local --mode self-hosted --server ${setup.server}`}
+                <span className="mt-1 block">
+                  <CliProfileNote server={setup.server} />
+                </span>
+              </>
+            )
           }
-          code={cliSteps(setup === 'connected' ? 'struct' : 'struct --profile local')}
+          code={
+            setup === 'connected'
+              ? cliSteps('struct')
+              : `struct --profile local profile show\n${cliSteps('struct --profile local')}`
+          }
         />
       </PopoverContent>
     </Popover>

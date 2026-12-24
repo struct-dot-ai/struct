@@ -109,11 +109,15 @@ it('narrows a populated list through Services and the full code point tree befor
   fireEvent.click(within(panel).getByRole('button', { name: 'Copy the commands' }));
   expect(write).toHaveBeenNthCalledWith(
     1,
-    'Add a Struct observation to checkout on auth.tokens Tokens.issue. I want to see'
+    expect.stringMatching(
+      /^Target our Struct server .* Add a Struct observation to checkout on auth\.tokens Tokens\.issue\. I want to see$/
+    )
   );
+  expect(write.mock.calls[0][0]).toContain(`\`${window.location.origin}\` with CLI 7`);
   expect(write).toHaveBeenNthCalledWith(
     2,
     [
+      'struct --profile local profile show',
       'struct --profile local observations guide',
       'struct --profile local observations draft --file draft.json --document observations.json',
       'struct --profile local observations preview <draft-id> --for 5m',
