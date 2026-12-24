@@ -8,7 +8,8 @@ STRUCT_IN_CODE=1 calls struct.init() first; STRUCT_CONFIGURE_SETTINGS=1 instead 
 settings with settings.configure() before that, leaves DJANGO_SETTINGS_MODULE unset and also
 prints the SECRET_KEY in effect; STRUCT_LOG=1 prints Struct's log records to stderr;
 STRUCT_FAIL_SETTINGS_CHECK=1 makes Struct's settings check raise; STRUCT_DDTRACE_OWNS_DJANGO=1 makes
-Struct see a Datadog ddtrace that patched Django."""
+Struct see a Datadog ddtrace that patched Django; STRUCT_EXIT_ON_WARNING=1 installs a warnings hook
+that exits; STRUCT_DOWNSTREAM names a URL the app logs about and then calls after its request."""
 
 import os
 import sys
@@ -60,6 +61,10 @@ def main() -> None:
         from struct_sdk import _auto
 
         setattr(_auto, "_ddtrace_instrumented", lambda: {"django"})
+    if os.environ.get("STRUCT_EXIT_ON_WARNING") == "1":
+        import warnings
+
+        setattr(warnings, "showwarning", lambda *args, **kwargs: sys.exit(3))
     configure = os.environ.get("STRUCT_CONFIGURE_SETTINGS") == "1"
     if configure:
         from django.conf import settings
@@ -92,6 +97,11 @@ def main() -> None:
     django.setup()
     response = Client().get("/hello")
     result = {"status": response.status_code, "body": response.content.decode()}
+    if downstream := os.environ.get("STRUCT_DOWNSTREAM"):
+        import requests
+
+        logging.getLogger("shop").warning("calling downstream")
+        requests.get(downstream, timeout=10)
     if configure:
         from django.conf import settings
 

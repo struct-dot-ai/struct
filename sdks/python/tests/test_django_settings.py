@@ -32,6 +32,7 @@ if os.environ.get("STRUCT_DJANGO_REQUIRED") != "1":
     pytest.importorskip("django")
     pytest.importorskip("opentelemetry.instrumentation.django")
 
+from ._loopback import LoopbackServer  # noqa: E402
 from .test_full_app_mode import _QUIET_THIRD_PARTY_IMPORTS, _OtlpReceiver  # noqa: E402
 
 APP = Path(__file__).with_name("django_settings_app.py")
@@ -167,6 +168,18 @@ def test_a_hint_raised_as_an_error_skips_only_django_and_never_breaks_init(zero_
         lines = result.stderr.splitlines()
         assert "INFO:struct_sdk.auto:Auto-instrumented: requests" in lines
         assert [line for line in lines if line.startswith("INFO:struct_sdk:Struct SDK initialized: ")]
+
+
+def test_a_warnings_hook_that_exits_costs_only_the_hint() -> None:
+    receiver, downstream = _OtlpReceiver(), LoopbackServer(record=False)
+    try:
+        result = _run(receiver, zero_code=False, STRUCT_EXIT_ON_WARNING="1", STRUCT_DOWNSTREAM=downstream.url)
+    finally:
+        downstream.close()
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    (span,) = receiver.spans
+    assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
+    assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
 
 
 @pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])

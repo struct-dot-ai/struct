@@ -708,7 +708,10 @@ def _instrument_one(
         return False
     if entry_point.name == "django" and _django_settings_missing():
         if not _django_serves_from_a_second_process():
-            warnings.warn(_DJANGO_SETTINGS_MISSING, UserWarning)
+            _contain_logged(
+                lambda: warnings.warn(_DJANGO_SETTINGS_MISSING, UserWarning),
+                site="auto.django_settings_hint",
+            )
         return False
     if entry_point.name == "system_metrics":
         instrumentor.__init__(config=_process_metrics_config())

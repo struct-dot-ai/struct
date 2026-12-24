@@ -31,7 +31,11 @@ Django's generated `manage.py` and `wsgi.py` set the variable only after an
 `init()` placed above that line has run. Without settings at `init()`, Struct
 leaves Django untraced so the app keeps its own settings, and shows one
 `UserWarning` per process. Setting the variable later does not turn Django
-tracing on; restart the process with it set.
+tracing on; restart the process with it set. `manage.py runserver` with
+auto-reload is the exception: it is traced without the variable and shows no
+warning, because the process that answers requests gets the variable from the
+one that started it. `runserver --noreload` and production servers such as
+Gunicorn and Uvicorn still need it set before the app starts.
 
 The SDK supports Python 3.10 and later. [Python setup guide](https://docs.struct.ai/observability/instrumentation/python)
 
