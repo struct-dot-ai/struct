@@ -221,6 +221,16 @@ Duplicating instrumentation can report the same operation twice. An application 
 tracers in code must start ddtrace first
 ([PY-RUNTIME-9](../architecture/python-runtime.md#py-runtime-9--start-after-ddtrace-patches)).
 
+Record an AWS call without adding Struct's context to it, so Datadog's stays the only one: no trace
+header, nothing in SNS message attributes or Lambda payloads. Settle this once, when turning the AWS
+instrumentor on. If an OpenTelemetry release has moved what that needs, turn the instrumentor off
+again, so AWS calls go unrecorded and stay as the app made them.
+
+See the tests `test_ddtrace_mode_writes_no_struct_context_into_messages_or_payloads` and
+`test_ddtrace_mode_records_no_aws_calls_when_it_cannot_keep_them_quiet`.
+
+Verified by: [test_aws_client_operations.py](../../sdks/python/tests/test_aws_client_operations.py)
+
 `ddtrace-run` imports the next `sitecustomize` before it patches anything, so a zero-code start in
 front of it (`opentelemetry-instrument ddtrace-run …` with `OTEL_PYTHON_DISTRO=struct`) would see
 nothing patched. Inside that import, decide what to leave to ddtrace only after ddtrace's

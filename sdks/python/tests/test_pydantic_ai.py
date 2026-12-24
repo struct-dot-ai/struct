@@ -1864,10 +1864,9 @@ def test_changed_provider_arguments_keep_the_answer_and_the_platform(
     assert [chat.attributes["gen_ai.provider.name"] for chat in chats] == ["azure.ai.openai"] * 2
 
 
-def test_a_renamed_tool_argument_keeps_the_answer_and_the_tool_span(
-    run_spans: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """pydantic-ai's private tool-span method no longer takes ``serialize_result``."""
+def _rename_serialize_result(monkeypatch: pytest.MonkeyPatch, to_text: Any = None) -> None:
+    """pydantic-ai's private tool-span method no longer takes ``serialize_result``. ``to_text``
+    replaces the serializer pydantic-ai passes."""
     from pydantic_ai.capabilities.instrumentation import Instrumentation
 
     installed = Instrumentation._run_tool_span.__struct_original__
@@ -1878,12 +1877,66 @@ def test_a_renamed_tool_argument_keeps_the_answer_and_the_tool_span(
     wrapped = struct_pai._contained_tool_span(newer)
 
     def call(self: Any, *, serialize_result: Any, **kwargs: Any) -> Any:
-        return wrapped(self, to_text=serialize_result, **kwargs)
+        return wrapped(self, to_text=to_text or serialize_result, **kwargs)
 
     monkeypatch.setattr(Instrumentation, "_run_tool_span", call)
 
+
+def test_a_renamed_tool_argument_keeps_the_answer_and_the_tool_span(
+    run_spans: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rename_serialize_result(monkeypatch)
+
     assert _weather_agent().run_sync("Weather in Paris?").output == "Rainy in Paris."
     assert _one(run_spans, "execute_tool get_weather").status.status_code != StatusCode.ERROR
+
+
+@pytest.mark.parametrize("mode", [ContentCaptureMode.SPAN_ONLY, ContentCaptureMode.EVENT_ONLY])
+@pytest.mark.parametrize("error", [ValueError, SystemExit])
+def test_a_renamed_serializer_that_raises_costs_only_the_result_on_the_span(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: ContentCaptureMode,
+    error: type[BaseException],
+) -> None:
+    """A tool and an output function each run once and give their result. Their spans have the
+    arguments, no result and no error, and the next run is the same."""
+    make_sdk(mode)
+    unwritten: list[Any] = []
+    calls: list[str] = []
+
+    def to_text(value: Any) -> str:
+        unwritten.append(value)
+        raise error("cannot print")
+
+    def get_weather(city: str) -> dict[str, str]:
+        calls.append(city)
+        return {"weather": "rainy"}
+
+    def report(answer: str) -> dict[str, str]:
+        calls.append(answer)
+        return {"answer": answer}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart("get_weather", {"city": "Paris"}, tool_call_id="call_1")])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answer": "Rainy"}, tool_call_id="call_2")])
+
+    _rename_serialize_result(monkeypatch, to_text)
+    agent = Agent(FunctionModel(respond), name="weather", tools=[get_weather], output_type=report)
+
+    for runs in (1, 2):
+        assert agent.run_sync("Weather in Paris?").output == {"answer": "Rainy"}
+        assert calls == ["Paris", "Rainy"] * runs
+    assert unwritten == [{"weather": "rainy"}, {"answer": "Rainy"}] * 2
+
+    tools = _named(span_exporter, "execute_tool ")
+    assert len(tools) == 4
+    for span in (*tools, *_named(span_exporter, "invoke_agent ")):
+        assert span.status.status_code == StatusCode.UNSET
+        assert not {"error.type", "gen_ai.tool.call.result"} & set(span.attributes)
+    assert all("gen_ai.tool.call.arguments" in span.attributes for span in tools)
 
 
 @pytest.mark.asyncio

@@ -836,6 +836,15 @@ def _publish_and_invoke(aws: FakeAws) -> None:
     )
 
 
+def _assert_only_the_callers_context(aws: FakeAws) -> None:
+    """What ``_publish_and_invoke`` sent went out as the app wrote it."""
+    publish, batch, invoke = aws.requests
+    assert _traceparents(publish) == [CALLER_TRACEPARENT]
+    assert _traceparents(batch) == [CALLER_TRACEPARENT, None]
+    assert json.loads(invoke.body) == {"headers": {"traceparent": CALLER_TRACEPARENT}}
+    assert not [r for r in aws.requests if {"x-amzn-trace-id", "traceparent"} & set(r.headers)]
+
+
 def test_ddtrace_mode_writes_no_struct_context_into_messages_or_payloads(
     sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -873,10 +882,67 @@ def test_ddtrace_mode_stays_quiet_when_contrib_changes_the_extension_arguments(
     _flush(sdk)
 
     assert [s.attributes["rpc.method"] for s in captured.aws_spans()] == ["Publish", "PublishBatch", "Invoke"]
-    publish, batch, invoke = aws.requests
-    assert _traceparents(publish) == [CALLER_TRACEPARENT]
-    assert _traceparents(batch) == [CALLER_TRACEPARENT, None]
-    assert json.loads(invoke.body) == {"headers": {"traceparent": CALLER_TRACEPARENT}}
+    _assert_only_the_callers_context(aws)
+
+
+def test_ddtrace_mode_records_no_aws_calls_when_it_cannot_keep_them_quiet(
+    sdk: StructSDK,
+    captured: _Captured,
+    aws: FakeAws,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """contrib keeps its extensions where Struct doesn't look, and they still write context."""
+    from botocore.client import BaseClient
+    from botocore.endpoint import Endpoint
+    from opentelemetry.instrumentation.botocore.extensions.registry import ExtensionRegistry
+
+    class Moved(ExtensionRegistry):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            self._by_service = self.__dict__.pop("_extensions")
+
+        def has_extension(self, call_context: Any) -> bool:
+            return call_context.service in self._by_service
+
+        def get_extension(self, call_context: Any) -> Any:
+            return self._by_service[call_context.service]()(call_context)
+
+    def hooks() -> list[Any]:
+        return [BaseClient.__dict__["_make_api_call"], Endpoint.__dict__["prepare_request"]]
+
+    monkeypatch.setattr("opentelemetry.instrumentation.botocore.ExtensionRegistry", Moved)
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    caplog.set_level(logging.DEBUG)
+    before = hooks()
+    _init(sdk)
+
+    with trace.get_tracer("app").start_as_current_span("request"):
+        _publish_and_invoke(aws)
+    _flush(sdk)
+
+    assert captured.aws_spans() == []
+    _assert_only_the_callers_context(aws)
+    assert hooks() == before
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_ddtrace_mode_leaves_bedrocks_own_hook_on(
+    sdk: StructSDK,
+    captured: _Captured,
+    aws: FakeAws,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """It writes no context, and contrib's reading of the answer needs what it sets."""
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+
+    assert _converse(aws.endpoint) == fake_aws.COMPLETION
+    _flush(sdk)
+
+    assert sorted(r.event_name for r in captured.logs) == ["gen_ai.choice", "gen_ai.user.message"]
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 def test_without_ddtrace_contrib_still_propagates_into_messages_and_payloads(
