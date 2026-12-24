@@ -37,24 +37,19 @@ it('names no server or profile when the host app reports the CLI as connected', 
   expect(panel).not.toHaveTextContent(/profile|sign in|server/);
 });
 
-it('gives an agent this server, a check, and another name when local is taken', () => {
-  expect(openPanel({ server }).copied[0]).toBe(
-    `Target our Struct server \`${server}\` with CLI 7 and pass \`--profile local\` to every command, including help and guides: without it, the CLI uses Struct Cloud. Verify \`struct --profile local profile show\` reports that server before making changes. If it does not, sign in under another profile name with \`struct login --profile <name> --mode self-hosted --server ${server} --device\` and pass that name instead. Add a Struct observation to checkout. I want to see`
-  );
-});
-
-it('names this server in every command, so the CLI refuses a local saved for another one', () => {
+it('starts every command with this server, so the CLI refuses a local saved for another one', () => {
   const { panel, copied } = openPanel({ server });
   const cli = `struct --profile local --mode self-hosted --server ${server}`;
-  expect(copied[1].split('\n')).toEqual([
-    `${cli} observations guide`,
-    `${cli} observations draft --file draft.json --document observations.json`,
-    `${cli} observations preview <draft-id> --for 5m`,
-    `${cli} observations publish <draft-id>`,
+  expect(copied).toEqual([
+    `Use CLI 7. Start every Struct command, including sign-in (\`login --device\`), help and guides, with \`${cli}\`: without it, the CLI uses Struct Cloud. If the CLI reports a conflict, \`local\` is taken: use another name in every command. Add a Struct observation to checkout. I want to see`,
+    [
+      `${cli} observations guide`,
+      `${cli} observations draft --file draft.json --document observations.json`,
+      `${cli} observations preview <draft-id> --for 5m`,
+      `${cli} observations publish <draft-id>`,
+    ].join('\n'),
   ]);
-  expect(panel).toHaveTextContent(
-    `struct login --profile local --mode self-hosted --server ${server}`
-  );
+  expect(panel).toHaveTextContent(`publish observations: ${cli} login`);
   expect(panel).toHaveTextContent(
     'If the CLI reports a conflict, local is taken. Use another name in every command, sign-in included.'
   );

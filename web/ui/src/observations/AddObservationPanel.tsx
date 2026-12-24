@@ -3,14 +3,10 @@ import { cn } from '../cn';
 import { outlinedButton, raisedSurface } from '../redesign/classes';
 import { copyText } from '../redesign/copyText';
 import { Popover, PopoverContent, PopoverTrigger } from '../redesign/popover';
+import { CliConflictNote, selfHostedCli, selfHostedCliPrompt } from '../services/CliSetup';
 import { agentPrompt } from './listFilters';
 import { useObservations } from './source';
 import type { CodePick } from './listFilters';
-
-/** Naming the server in every command makes the CLI refuse a profile saved for another one. */
-function selfHostedCli(server: string) {
-  return `struct --profile local --mode self-hosted --server ${server}`;
-}
 
 function cliSteps(cli: string) {
   return [
@@ -19,11 +15,6 @@ function cliSteps(cli: string) {
     `${cli} observations preview <draft-id> --for 5m`,
     `${cli} observations publish <draft-id>`,
   ].join('\n');
-}
-
-/** What an agent must know first: a command that names no profile goes to Struct Cloud. */
-function agentTarget(server: string) {
-  return `Target our Struct server \`${server}\` with CLI 7 and pass \`--profile local\` to every command, including help and guides: without it, the CLI uses Struct Cloud. Verify \`struct --profile local profile show\` reports that server before making changes. If it does not, sign in under another profile name with \`struct login --profile <name> --mode self-hosted --server ${server} --device\` and pass that name instead.`;
 }
 
 function Way({ title, text, code }: { title: string; text?: ReactNode; code: string }) {
@@ -88,17 +79,20 @@ export function AddObservationPanel({
               ? 'With Struct connected to it. Paste this and finish the sentence.'
               : 'Use an agent with access to the signed-in Struct CLI. Paste this and finish the sentence.'
           }
-          code={setup === 'connected' ? prompt : `${agentTarget(setup.server)} ${prompt}`}
+          code={
+            setup === 'connected'
+              ? prompt
+              : `Use CLI 7. ${selfHostedCliPrompt(setup.server)} ${prompt}`
+          }
         />
         <Way
           title="The CLI"
           text={
             setup === 'connected' ? undefined : (
               <>
-                {`Use CLI 7. If needed, sign in first with a key that can publish observations: struct login --profile local --mode self-hosted --server ${setup.server}`}
+                {`Use CLI 7. If needed, sign in first with a key that can publish observations: ${selfHostedCli(setup.server)} login`}
                 <span className="mt-1 block">
-                  If the CLI reports a conflict, <code>local</code> is taken. Use another name in
-                  every command, sign-in included.
+                  <CliConflictNote />
                 </span>
               </>
             )

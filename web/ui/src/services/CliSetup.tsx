@@ -13,6 +13,26 @@ import {
   DialogTitle,
 } from '../redesign/dialog';
 
+/** How every command for a self-hosted server starts. The CLI refuses it if `local` is taken. */
+export function selfHostedCli(server: string) {
+  return `struct --profile local --mode self-hosted --server ${server}`;
+}
+
+/** The same rule for a coding agent, which also runs commands that no page lists. */
+export function selfHostedCliPrompt(server: string) {
+  return `Start every Struct command, including sign-in (\`login --device\`), help and guides, with \`${selfHostedCli(server)}\`: without it, the CLI uses Struct Cloud. If the CLI reports a conflict, \`local\` is taken: use another name in every command.`;
+}
+
+/** What to do after that refusal. */
+export function CliConflictNote() {
+  return (
+    <>
+      If the CLI reports a conflict, <code>local</code> is taken. Use another name in every command,
+      sign-in included.
+    </>
+  );
+}
+
 export function CliSetupButton({ onClick }: { onClick: () => void }) {
   return (
     <button type="button" className={cn(outlinedButton, 'h-7 px-3')} onClick={onClick}>
@@ -67,7 +87,7 @@ export function CliSetupDialog({
   }, [open, reset]);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="bg-sheet border-edge text-ink max-w-[600px] gap-5 p-6">
+      <DialogContent className="bg-sheet border-edge text-ink max-h-[85dvh] max-w-[600px] gap-5 overflow-y-auto p-6">
         <DialogHeader className="space-y-1.5 text-left">
           <div className="flex items-center gap-2">
             <Terminal className="text-ink-mid size-4 shrink-0" aria-hidden />
@@ -134,7 +154,7 @@ export function CliSetupDialog({
             </div>
             {commandNote ? <p className="text-ink-mid m-0 text-[12px]">{commandNote}</p> : null}
             {cliCommands ? (
-              <pre className="bg-shell border-edge text-ink m-0 overflow-x-auto rounded-[6px] border p-3 font-mono text-[12px] leading-relaxed">
+              <pre className="bg-shell border-edge text-ink m-0 whitespace-pre-wrap break-words rounded-[6px] border p-3 font-mono text-[12px] leading-relaxed">
                 <code>{cliCommands}</code>
               </pre>
             ) : (

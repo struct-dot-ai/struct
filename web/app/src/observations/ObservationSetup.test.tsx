@@ -100,9 +100,8 @@ it('narrows a populated list through Services and the full code point tree befor
 
   fireEvent.click(screen.getByRole('button', { name: 'Add observation' }));
   const panel = await screen.findByRole('dialog', { name: 'Add an observation' });
-  expect(panel).toHaveTextContent(
-    `struct login --profile local --mode self-hosted --server ${window.location.origin}`
-  );
+  const cli = `struct --profile local --mode self-hosted --server ${window.location.origin}`;
+  expect(panel).toHaveTextContent(`${cli} login`);
   expect(panel).toHaveTextContent('signed-in Struct CLI');
   expect(within(panel).queryByRole('link')).toBeNull();
   fireEvent.click(within(panel).getByRole('button', { name: 'Copy the prompt' }));
@@ -110,11 +109,10 @@ it('narrows a populated list through Services and the full code point tree befor
   expect(write).toHaveBeenNthCalledWith(
     1,
     expect.stringMatching(
-      /^Target our Struct server .* Add a Struct observation to checkout on auth\.tokens Tokens\.issue\. I want to see$/
+      /^Use CLI 7\. .* Add a Struct observation to checkout on auth\.tokens Tokens\.issue\. I want to see$/
     )
   );
-  expect(write.mock.calls[0][0]).toContain(`\`${window.location.origin}\` with CLI 7`);
-  const cli = `struct --profile local --mode self-hosted --server ${window.location.origin}`;
+  expect(write.mock.calls[0][0]).toContain(`with \`${cli}\``);
   expect(write).toHaveBeenNthCalledWith(
     2,
     [
@@ -136,7 +134,7 @@ it('offers setup on an empty catalog without treating an opaque origin as a serv
   expect(await screen.findByText('No observations yet')).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'Add observation' }));
   const panel = await screen.findByRole('dialog', { name: 'Add an observation' });
-  expect(panel).toHaveTextContent('struct login --profile local --mode self-hosted --server <url>');
+  expect(panel).toHaveTextContent('struct --profile local --mode self-hosted --server <url> login');
   expect(panel).toHaveTextContent('Add a Struct observation. I want to see');
 });
 

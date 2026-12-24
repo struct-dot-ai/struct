@@ -23,31 +23,25 @@ it('opens the shared CLI setup from an empty list without copying the key or sen
     'https://docs.struct.ai/self-hosting/quick-start'
   );
   expect(screen.getByRole('dialog')).toHaveTextContent(
-    `If profile show does not report ${window.location.origin}, replace local with another name in every command here, sign-in included.`
+    'If the CLI reports a conflict, local is taken. Use another name in every command, sign-in included.'
   );
+  const cli = `struct --profile local --mode self-hosted --server ${window.location.origin}`;
   fireEvent.click(dialog.getByRole('button', { name: 'Copy commands' }));
   expect(write).toHaveBeenCalledWith(
     [
       'npm install -g @struct-ai/cli@7',
-      `struct login --profile local --mode self-hosted --server ${window.location.origin} --device`,
-      'struct --profile local profile show',
-      'struct --profile local docs list',
-      'struct --profile local observations guide',
+      `${cli} login --device`,
+      `${cli} docs list`,
+      `${cli} observations guide`,
     ].join('\n')
   );
   fireEvent.click(dialog.getByRole('button', { name: 'Copy prompt' }));
   expect(write).toHaveBeenCalledTimes(2);
-  expect(write).toHaveBeenLastCalledWith(
-    expect.stringContaining('with CLI 7 (`npm install -g @struct-ai/cli@7`)')
+  const prompt = String(write.mock.lastCall?.[0]);
+  expect(prompt).toContain(
+    `with CLI 7 (\`npm install -g @struct-ai/cli@7\`). Start every Struct command, including sign-in (\`login --device\`), help and guides, with \`${cli}\`: without it, the CLI uses Struct Cloud. If the CLI reports a conflict, \`local\` is taken: use another name in every command.`
   );
-  expect(write).toHaveBeenLastCalledWith(
-    expect.stringContaining(
-      'pass `--profile local` to every command, including help and guides: without it, the CLI uses Struct Cloud'
-    )
-  );
-  expect(write).toHaveBeenLastCalledWith(
-    expect.stringContaining('sign in under another profile name and pass that name instead')
-  );
+  expect(prompt.replaceAll(cli, '')).not.toContain('struct ');
   expect(write.mock.calls.flat().join('')).not.toContain('not-for-the-clipboard');
   fireEvent.click(dialog.getByRole('button', { name: 'Done' }));
   expect(screen.queryByRole('dialog')).toBeNull();

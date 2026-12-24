@@ -204,7 +204,7 @@ The duration is in milliseconds. A query that Struct cannot run answers `"ok": f
 
 ## Open the web app
 
-Open http://localhost:8080 in a browser. The first time, Struct asks for the administrator key
+Open http://127.0.0.1:8080 in a browser. The first time, Struct asks for the administrator key
 from step 3 to make the first admin account: enter it with your name, email address and a
 password. After that, sign in with your email address and password, and invite others from
 **Members** in the account menu (see [Accounts](accounts.md)). **Services** lists `checkout`;
@@ -217,7 +217,7 @@ use the HTTP requests above. For CLI 7, create a [scoped API key](keys.md#api-ke
 with `monitors:read` for this example. Use HTTPS for remote servers.
 
 ```bash
-struct login --profile local --mode self-hosted --server http://localhost:8080
+struct login --profile local --mode self-hosted --server http://127.0.0.1:8080
 struct --profile local profile show
 struct --profile local monitors list --json
 struct --profile local docs list
