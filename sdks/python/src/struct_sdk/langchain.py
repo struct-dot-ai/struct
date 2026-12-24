@@ -1026,7 +1026,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         from struct_sdk.core import suppress_genai_token
         enrich_token = None
         try:
-            enrich_token = suppress_genai_token()
+            enrich_token = suppress_genai_token(span)
         except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
             enrich_token = None
 

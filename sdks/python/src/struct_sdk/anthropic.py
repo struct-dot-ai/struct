@@ -56,6 +56,7 @@ from struct_sdk._genai_content import (
     truncate_parts,
 )
 from struct_sdk._operation_details import record_content
+from struct_sdk.core import reset_genai, suppress_genai_token
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK, _PendingToolCallQueue
@@ -485,14 +486,14 @@ class _StreamAccumulator:
         self.id: Optional[str] = None
         self.model: Optional[str] = None
         self.stop_reason: Optional[str] = None
-        self._usage: dict[str, int] = {}
+        self._usage: dict[str, Any] = {}
         self._blocks: dict[int, dict[str, Any]] = {}
 
     def _take_usage(self, usage: Any) -> None:
         for key in ("input_tokens", "output_tokens", "cache_read_input_tokens",
-                    "cache_creation_input_tokens"):
+                    "cache_creation_input_tokens", "output_tokens_details", "iterations"):
             value = getattr(usage, key, None)
-            if isinstance(value, int):
+            if value is not None:
                 self._usage[key] = value
 
     def add(self, event: Any) -> None:
@@ -876,6 +877,14 @@ async def _finish_stream_span_async(
         )
 
 
+def _own_request(span: trace.Span) -> Any:
+    """Name ``span`` as the owner of the request that a stream manager sends on enter, without
+    making it the current span. Undo with ``reset_genai``."""
+    window: list[Any] = []
+    _contain(lambda: window.append(suppress_genai_token(span)), "anthropic.stream.own_request")
+    return window[0] if window else None
+
+
 class _TracedStreamManager:
     """Wraps a sync Anthropic ``MessageStreamManager`` so the chat span ends
     exactly once when the customer's ``with`` block exits (the only guaranteed
@@ -900,11 +909,14 @@ class _TracedStreamManager:
         # Anthropic does request setup on enter, so __enter__ can raise
         # (auth/connection). If it does, __exit__ never runs — end the span here
         # or it leaks unexported. Re-raise so the customer still sees their error.
+        window = _own_request(self._struct_span)
         try:
             self._stream = self._inner.__enter__()
         except BaseException as e:
             self._finish_once((type(e), e, e.__traceback__))
             raise
+        finally:
+            _contain(lambda: reset_genai(window), "anthropic.stream.release_request")
         return self._stream
 
     def __exit__(self, *exc: Any) -> Any:
@@ -946,11 +958,14 @@ class _TracedAsyncStreamManager:
     async def __aenter__(self) -> Any:
         # See _TracedStreamManager.__enter__: a failed enter must still end the
         # span (it would otherwise leak unexported), then re-raise.
+        window = _own_request(self._struct_span)
         try:
             self._stream = await self._inner.__aenter__()
         except BaseException as e:
             await self._finish_once((type(e), e, e.__traceback__))
             raise
+        finally:
+            _contain(lambda: reset_genai(window), "anthropic.stream.release_request")
         return self._stream
 
     async def __aexit__(self, *exc: Any) -> Any:
@@ -1192,19 +1207,33 @@ def _record_pending_tool_calls(content_blocks: Any, into: Any = _AMBIENT) -> Non
 
 
 def _native_usage(response: Any) -> dict[str, int]:
-    """Messages usage for a framework that owns the call (a streamed response
-    has none here). Anthropic's ``input_tokens`` excludes the cache, so the
-    inclusive total adds it back, as ``_set_response_attrs`` does."""
+    """The call's tokens (a streamed response has none here). Anthropic's totals
+    cover only the attempt that answered, so where ``iterations`` lists the
+    attempts this adds them up. ``input_tokens`` excludes the cache, so the
+    inclusive total adds it back."""
     usage = getattr(response, "usage", None)
     if usage is None:
         return {}
-    cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-    cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
+
+    def read(source: Any, name: str) -> Any:
+        return source.get(name) if isinstance(source, dict) else getattr(source, name, None)
+
+    def total(name: str) -> int:
+        return sum(read(attempt, name) or 0 for attempt in attempts)
+
+    listed = read(usage, "iterations")
+    attempts = [
+        attempt for attempt in (listed if isinstance(listed, list) else ())
+        if read(attempt, "type") in ("message", "fallback_message")
+    ] or [usage]
+    cache_read, cache_creation = total("cache_read_input_tokens"), total("cache_creation_input_tokens")
+    thinking = read(read(usage, "output_tokens_details"), "thinking_tokens")
     return {
-        "input_tokens": (getattr(usage, "input_tokens", 0) or 0) + cache_read + cache_creation,
-        "output_tokens": getattr(usage, "output_tokens", 0) or 0,
+        "input_tokens": total("input_tokens") + cache_read + cache_creation,
+        "output_tokens": total("output_tokens"),
         "cache_read": cache_read,
         "cache_creation": cache_creation,
+        "reasoning": thinking if isinstance(thinking, int) else 0,
     }
 
 
@@ -1215,21 +1244,16 @@ def _set_response_attrs(
     if not hasattr(response, "usage"):
         return
 
-    usage = response.usage
-    input_tokens = getattr(usage, "input_tokens", 0) or 0
-    output_tokens = getattr(usage, "output_tokens", 0) or 0
-    cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-    cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
-
-    # Anthropic's input_tokens excludes cached tokens — add them back for true total
-    total_input = input_tokens + cache_read + cache_creation
-
-    span.set_attribute("gen_ai.usage.input_tokens", total_input)
-    span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
-    if cache_read:
-        span.set_attribute("gen_ai.usage.cache_read.input_tokens", cache_read)
-    if cache_creation:
-        span.set_attribute("gen_ai.usage.cache_creation.input_tokens", cache_creation)
+    usage = _native_usage(response)
+    span.set_attribute("gen_ai.usage.input_tokens", usage.get("input_tokens", 0))
+    span.set_attribute("gen_ai.usage.output_tokens", usage.get("output_tokens", 0))
+    for key, attribute in (
+        ("cache_read", "gen_ai.usage.cache_read.input_tokens"),
+        ("cache_creation", "gen_ai.usage.cache_creation.input_tokens"),
+        ("reasoning", "gen_ai.usage.reasoning.output_tokens"),
+    ):
+        if usage.get(key):
+            span.set_attribute(attribute, usage[key])
 
     if hasattr(response, "model"):
         span.set_attribute("gen_ai.response.model", response.model)

@@ -203,6 +203,43 @@ def _only(exporter: _Exporter) -> ReadableSpan:
     return spans[0]
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "streamed"])
+def test_tokens_include_a_declined_attempt_and_thinking(exporter: _Exporter, stream: bool) -> None:
+    """Anthropic's own totals leave out an attempt that a first model declined."""
+    attempt = {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    usage = {
+        "input_tokens": 11, "output_tokens": 7, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 0,
+        "output_tokens_details": {"thinking_tokens": 3},
+        "iterations": [
+            {**attempt, "type": "message", "model": "claude-first", "input_tokens": 5, "output_tokens": 0},
+            {**attempt, "type": "fallback_message", "model": "claude-second", "input_tokens": 11, "output_tokens": 7,
+             "cache_read_input_tokens": 300},
+            {**attempt, "type": "compaction", "input_tokens": 900, "output_tokens": 90},
+        ],
+    }
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-second", "content": [],
+               "stop_reason": "end_turn", "stop_sequence": None}
+    if stream:
+        start = {**message, "stop_reason": None, "usage": {"input_tokens": 11, "output_tokens": 1}}
+        body = b"".join((
+            _event("message_start", {"message": start}),
+            _event("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": usage}),
+            _event("message_stop", {}),
+        ))
+        answer = httpx.Response(200, headers=_SSE, content=body)
+    else:
+        answer = httpx.Response(200, json={**message, "usage": usage})
+    _sdk(exporter, ContentCaptureMode.NONE)
+    http = httpx.Client(transport=httpx.MockTransport(lambda request: answer))
+    ask = {**_KWARGS, "stream": stream, "max_tokens": 64}
+    result = anthropic.Anthropic(api_key="test-not-real", http_client=http).messages.create(**ask)
+    if stream:
+        list(result)
+    attributes = _only(exporter).attributes or {}
+    assert {key.removeprefix("gen_ai.usage."): value for key, value in attributes.items() if "usage" in key} == {
+        "input_tokens": 316, "output_tokens": 7, "cache_read.input_tokens": 300, "reasoning.output_tokens": 3}
+
+
 def _assert_full_response(span: ReadableSpan) -> None:
     a = span.attributes or {}
     assert span.kind == SpanKind.CLIENT
