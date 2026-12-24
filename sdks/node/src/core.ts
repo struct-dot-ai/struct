@@ -1146,8 +1146,8 @@ export class StructSDK {
     // Order matches the previous behavior (logger first, tracer second) so
     // any consumer that depended on relative ordering keeps working.
     const flushAll = async (): Promise<void> => {
-      const started = performance.now();
-      const flushHealth = () => this._healthLogs?.processor.flushWithin(timeout - (performance.now() - started));
+      const until = performance.now() + timeout;
+      const flushHealth = () => this._healthLogs?.processor.flushWithin(Math.max(0, until - performance.now()));
       const report = () => {
         const unsent = observations?.reportUnsent();
         void flushHealth();

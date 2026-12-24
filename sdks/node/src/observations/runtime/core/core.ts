@@ -10,7 +10,7 @@
  * appends one fixed-shape record; format 2 encoding and compression run in the batcher.
  * Only the main thread calls it, and never reentrantly.
  */
-import { append, blank, byteLength, hasOwn, indexOfItem, lowerCase, matches, put, safe, saved, SavedSet, toJson, utf8, viewLength } from '../primordials.js';
+import { append, blank, byteLength, hasOwn, lowerCase, matches, put, safe, saved, SavedSet, toJson, utf8, viewLength } from '../primordials.js';
 import { systemClocks, type Clocks } from '../freshness.js';
 import type { CutCredit } from '../delivery.js';
 import { Health } from '../health.js';
@@ -81,10 +81,7 @@ export const TERMINAL_ID_MAX = TERMINAL_TIMED - 1;
 /** Paired invocations between their start and end, as the CPython lifecycle bounds them. */
 export const MAX_INVOCATIONS = 1000;
 const MAX_START_STORAGE = 4 << 20;
-/**
- * The record queue's bound, in estimated retained record bytes. Nothing leaves it while one turn of
- * the event loop runs, so this is what one unbroken loop of captured calls can keep.
- */
+/** The record queue's bound, in estimated retained record bytes: all that one unbroken loop of captured calls can keep. */
 const QUEUE_BYTES = 8 << 20;
 /** Waiting bytes worth a batch however few the records: more than one batch holds. */
 const BATCH_READY_BYTES = 2 << 20;
@@ -242,6 +239,8 @@ interface Series {
 
 interface Instrument {
   entry: Entry;
+  /** How many metrics each Observation records into it. One that stops stays, at 0, until what it recorded is collected. */
+  shares: Record<string, number>;
   kind: number;
   name: string;
   unit: string;
@@ -1440,6 +1439,7 @@ export class Core {
           if (kept === undefined) late[action.key] = { key, instrument, series, ordinary: false };
         }
         this.addMeasurement(instrument, series, action, amount, at);
+        this.share(match ? instrument : late[action.key]!.instrument, 0, action.entry);
         this.ran++;
         used = true;
       }
@@ -1723,10 +1723,7 @@ export class Core {
     return rotated;
   }
 
-  /**
-   * The controller's tick: collects the metric interval every minute (now, with `force`), unless
-   * the last one's points still wait. True when it did.
-   */
+  /** The controller's tick: collects the metric interval every minute (now, with `force`), unless the last one's points wait. True when it did. */
   tick(force: boolean, at = now()): boolean {
     if (this.openSpans !== 0) this.clearCutPairs(at, true);
     const due = force || at - this.intervalStart >= COLLECTION_INTERVAL_NS;
@@ -1805,6 +1802,8 @@ export class Core {
         this.sequence += frames.length;
       }
     }
+    const kept = { ...this.instruments, ...this.retiredInstruments }, all = saved.keys(kept);
+    for (let k = 0; k < all.length; k++) this.share(kept[all[k]]!);
     this.intervalStart = at;
   }
 
@@ -1915,10 +1914,7 @@ export class Core {
     return true;
   }
 
-  /**
-   * The next uncompressed batch, and its `contents`: metric points first, then up to `limit` events
-   * and spans in order; or null.
-   */
+  /** The next uncompressed batch, and its `contents`: metric points first, then up to `limit` events and spans in order; or null. */
   drain(limit = this.batchRecords): Uint8Array | null {
     const header = this.header;
     if (header === undefined) return null;
@@ -2974,6 +2970,7 @@ export class Core {
     for (let i = 0; i < binding.metrics.length; i++) {
       const action = binding.metrics[i], instrument = action.instrument;
       if (instrument === null) continue;
+      this.share(instrument, -1, action.entry);
       action.instrument = null;
       let keep = false;
       if (terminal !== null) {
@@ -3003,13 +3000,13 @@ export class Core {
     this.retiredCount--;
   }
 
-  /** Points made from now on belong to the entry's Observation too. Any the package has dropped leave the list. */
-  private share(instrument: Instrument, entry: Entry): void {
-    const id = entry.observations[0], known = instrument.entry.observations;
-    if (indexOfItem(known, id) >= 0) return;
-    const observations = [id];
-    for (let i = 0; i < known.length; i++) if (this.config.byId?.[known[i]] !== undefined) append(observations, known[i]);
-    instrument.entry = { ...instrument.entry, observations };
+  /** Counts a metric of the entry's Observation in or out, and gives the points made from now on to all with a share. */
+  private share(instrument: Instrument, change = 0, entry?: Entry): void {
+    const shares = instrument.shares;
+    if (entry !== undefined) shares[entry.observations[0]] = (shares[entry.observations[0]] ?? 0) + change;
+    const ids = saved.keys(shares), collected = instrument.measured === 0 && !instrument.overflow?.touched && this.paidCut === undefined;
+    for (let i = 0; i < ids.length; i++) if (collected && shares[ids[i]] === 0) delete shares[ids[i]];
+    instrument.entry = { ...instrument.entry, observations: saved.keys(shares) };
   }
 
   private registerMetrics(reconcile = false): void {
@@ -3043,7 +3040,7 @@ export class Core {
               this.forgetRetired(key);
             }
             const funded = this.paidCut?.late[action.key];
-            instrument = { entry: funded?.instrument.entry ?? action.entry, kind: action.kind, name: action.name, unit: action.unit, owners: 0, drainingOwners: 0, series, count: 0, transient, measured: 0, overflow: null, attributes: action.entry.signature.length, masked: action.masked, plain: null, pending: { __proto__: null } as unknown as Record<string, number>, generation: funded?.instrument.generation ?? {}, retiredOwners: funded?.instrument.retiredOwners ?? 0, historicCount: 0, lostLateHistory: funded !== undefined };
+            instrument = { entry: funded?.instrument.entry ?? action.entry, kind: action.kind, name: action.name, unit: action.unit, owners: 0, drainingOwners: 0, series, count: 0, transient, measured: 0, overflow: null, attributes: action.entry.signature.length, masked: action.masked, plain: null, pending: { __proto__: null } as unknown as Record<string, number>, shares: { __proto__: null } as unknown as Record<string, number>, generation: funded?.instrument.generation ?? {}, retiredOwners: funded?.instrument.retiredOwners ?? 0, historicCount: 0, lostLateHistory: funded !== undefined };
           }
           this.instruments[action.key] = instrument;
           this.instrumentCount++;
@@ -3053,7 +3050,7 @@ export class Core {
           name.count++;
         }
         action.instrument = instrument;
-        this.share(instrument, action.entry);
+        this.share(instrument, 1, action.entry);
         if (binding.registered++ === 0) this.metricBindings++;
       }
       if (binding.registered < binding.metrics.length) {
@@ -3296,9 +3293,9 @@ function contentsOf(records: readonly BatchRecord[], taken: number): BatchConten
   let last: { entry: Entry; count: number } | undefined;
   for (let i = 0; i < taken; i++) {
     const entry = entryOf(records[i]);
-    if (last === undefined || last.entry !== entry) {
+    if (last?.entry !== entry) {
       last = known[entry.key];
-      if (last === undefined) append(out, (last = known[entry.key] = { entry, count: 0 }));
+      if (last?.entry !== entry) append(out, (last = known[entry.key] = { entry, count: 0 }));
     }
     last.count++;
   }

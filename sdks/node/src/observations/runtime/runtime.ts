@@ -71,8 +71,7 @@ export const MAX_FAULTS = 10;
  */
 export const MAX_OPEN_CALLS = 4096;
 const TICK_MS = 1_000;
-/** Batches of a metric cut one drain packs, and the most a cut may fill. */
-const MAX_BATCHES_PER_DRAIN = 32;
+const MAX_BATCHES_PER_TICK = 32;
 /** How long an Observation's health shows lost records after the last one, so someone checking later sees it. */
 const LOSS_SHOWN_MS = 5 * 60_000;
 /** Why records were lost that `shutdown()` had no time or no working connection for, as Python names it. */
@@ -710,7 +709,7 @@ export class ObservationsRuntime {
     // native capability.
     if (this.coreFailure === undefined) {
       try {
-        const core = new Core(this.options.traceContext, newEpoch() * TOKEN_SPAN, this.options.clocks, this.delivery, MAX_BATCHES_PER_DRAIN, this.health);
+        const core = new Core(this.options.traceContext, newEpoch() * TOKEN_SPAN, this.options.clocks, this.delivery, MAX_BATCHES_PER_TICK, this.health);
         core.onBatchReady = () => this.wake();
         const failure = core.configure({ resource: this.options.resource, schema_url: '', redaction: this.options.redaction, batch_records: BATCH_RECORDS });
         if (failure !== null) {
@@ -1610,7 +1609,7 @@ export class ObservationsRuntime {
       this.due = core.waiting > 0;
       let prepared = this.shouldSend(core) && this.sendOne(core) ? 1 : 0;
       if (ownsCut) {
-        while (prepared < MAX_BATCHES_PER_DRAIN && core.drainPaid()) prepared++;
+        while (prepared < MAX_BATCHES_PER_TICK && core.drainPaid()) prepared++;
         if (core.paidFrames > 0) this.continuation = startTimer(() => this.finishContinuation(core), 0);
       }
     } finally {
@@ -1672,7 +1671,7 @@ export class ObservationsRuntime {
     if (this.core !== core || this.stopped) return;
     this.inCore = true;
     try {
-      for (let i = 0; i < MAX_BATCHES_PER_DRAIN; i++) if (!core.drainPaid()) break;
+      for (let i = 0; i < MAX_BATCHES_PER_TICK; i++) if (!core.drainPaid()) break;
     } catch {
       core.cancelPaid();
       this.fault();
@@ -1870,14 +1869,14 @@ export class ObservationsRuntime {
     // Each round waits for the batches queued by then. The flush ends with the round that has the
     // last of what it covers, or when a request fails.
     const round = (): Promise<void> => {
-      let more = core !== undefined && this.core === core;
+      let more = core !== undefined && this.core === core && !this.stopped;
       try {
         if (more && this.drain(left === undefined)) left ??= core!.mark();
         more &&= left?.() !== true;
       } catch {
         this.fault();
       }
-      wait = this.delivery.flushWait();
+      wait = this.delivery.flushWait(more);
       return chain(wait.done, (sent) => (sent && more && !dropped ? round() : undefined));
     };
     const done = round();

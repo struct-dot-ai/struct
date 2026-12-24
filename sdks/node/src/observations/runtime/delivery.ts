@@ -257,7 +257,7 @@ export class Delivery {
       this.drop(slot, batch === null ? undefined : 'encode_failed');
       return;
     }
-    this.compress(batch, charge, contents, slot);
+    this.compress(batch, charge, sharedCompressions(), slot);
   }
 
   /**
@@ -274,11 +274,10 @@ export class Delivery {
     }
     this.admitted++;
     this.admittedBytes += size;
-    this.compress(batch, size, contents);
+    this.compress(batch, size, sharedCompressions(), undefined, contents);
   }
 
-  private compress(batch: Uint8Array, size: number, contents?: BatchContents, reserved?: Pending): void {
-    const shared = sharedCompressions();
+  private compress(batch: Uint8Array, size: number, shared: SharedCompressions, reserved?: Pending, contents = reserved?.contents): void {
     this.compressingBytes += size;
     shared.batches++;
     shared.bytes += size;
@@ -367,9 +366,10 @@ export class Delivery {
    * send it took over stops (a failure, or a server's `Retry-After`), or when its caller drops
    * it. Each caller's process hold and wait end exactly once, whichever comes first; other
    * callers' stay. Requests never hold the process themselves; these holds do. `done` tells
-   * whether there were batches to wait for and all of them were sent or dropped.
+   * whether there were batches to wait for and all of them were sent or dropped. For a caller with
+   * `more` to send, while an earlier runtime's compressions take the room, it is true after 10 ms.
    */
-  flushWait(): { done: Promise<boolean>; drop: () => void } {
+  flushWait(more = false): { done: Promise<boolean>; drop: () => void } {
     if (this.stopped) return { done: resolved(false), drop: () => undefined };
     this.flushing++;
     // Holds the process (not `unref`'d) until this caller's wait ends; saved timer functions.
@@ -382,7 +382,8 @@ export class Delivery {
     const watched: Pending[] = [];
     const jobs = this.compressed.items(), compressing: Compression[] = [];
     for (let i = 0; i < jobs.length; i++) if (!jobs[i].reserved) append(compressing, jobs[i]);
-    const any = this.queue.length + compressing.length > 0;
+    const crowded = more && this.admitted === 0 && !this.hasRoom();
+    const any = crowded || this.queue.length + compressing.length > 0;
     let compressLeft = compressing.length;
     let left = 0;
     let finished = false;
@@ -433,7 +434,8 @@ export class Delivery {
     this.flushers.add(finish);
     for (let i = 0; i < this.queue.length; i++) watch(this.queue[i]);
     for (let i = 0; i < compressing.length; i++) compressing[i].waiting.add(compressed);
-    if (compressLeft === 0) {
+    if (crowded) startTimer(finish, 10);
+    else if (compressLeft === 0) {
       followSend();
     } else {
       // Batches already queued go now, while the rest are still compressing.

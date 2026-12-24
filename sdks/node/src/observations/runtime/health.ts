@@ -175,10 +175,8 @@ export class Health {
     append(this.transitions, { key, condition, observationId: condition.observationId, reason, code: condition.code });
   }
 
-  /**
-   * Keeps a condition; the next `collect` sends it. Unchanged conditions keep their schedule. With
-   * `lastsMs`, it recovers by itself that long after its last report.
-   */
+  /** Keeps a condition; the next `collect` sends it. Unchanged conditions keep their schedule.
+   * With `lastsMs`, it recovers by itself that long after its last report. */
   report(key: string, code: string, reason?: string, observationId = '', lastsMs?: number): void {
     if (inSet(NO_CONDITION, code)) return;
     const coarse = BIND_REASONS[code] ?? reason ?? code;

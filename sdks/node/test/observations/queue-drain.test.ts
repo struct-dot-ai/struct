@@ -2,21 +2,27 @@
  * How the runtime empties the capture queue: enough events for a batch go without waiting for the
  * tick, a slow server gets fewer and larger batches, a flush ends only with all it started with
  * sent, and what can't be kept or delivered is counted record by record and reported on the
- * Observation that lost it, during shutdown too.
+ * Observation that lost it, as the app stops too.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 
-import { afterAll, afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 
 import { getObservationsState } from '../../src/global-state.js';
-import { StructSDK } from '../../src/index.js';
+import { supportsLoadTimeTransform } from '../../src/observations/load-hook.js';
 import type { Core } from '../../src/observations/runtime/core/core.js';
-import { Delivery } from '../../src/observations/runtime/delivery.js';
+import { BATCH_PATH, Delivery } from '../../src/observations/runtime/delivery.js';
 import { Health } from '../../src/observations/runtime/health.js';
 import { nodeHttp, type HttpResponse } from '../../src/observations/runtime/http.js';
-import { startObservations, type ObservationsRuntime } from '../../src/observations/runtime/index.js';
+import { startObservations } from '../../src/observations/runtime/index.js';
 import { RUNTIME_SYMBOL } from '../../src/observations/runtime/runtime.js';
 import { OtlpSink, decodeLogs, itemsOf } from '../helpers/otlp-sink.js';
 import { cleanupHarness, compile, decodeAll, ENVIRONMENT, fakeApi, healthLogger, SERVICE } from './runtime-harness.js';
@@ -29,6 +35,8 @@ vi.mock(import('../../src/observations/runtime/primordials.js'), async (original
     broken.gzip ? done(new Error('gzip failed'), Buffer.alloc(0)) : real.saved.gzip(data, done);
   return { ...real, saved: { ...real.saved, gzip: gzip as typeof real.saved.gzip } };
 });
+const packageDir = fileURLToPath(new URL('../..', import.meta.url));
+beforeAll(() => void execFileSync('npm', ['run', 'build'], { cwd: packageDir, stdio: 'pipe' }), 180_000);
 afterAll(cleanupHarness);
 
 const file = 'src/queue.ts';
@@ -44,8 +52,7 @@ const definition = (attributes: Record<string, unknown>) => ({
 });
 /** An event of a few bytes, and one of eight 4,096-character strings: 31 of those fill a batch, 254 the queue. */
 const SMALL = definition({});
-const texts = (count: number) => definition(Object.fromEntries(Array.from({ length: count }, (_, i) => ['text.' + i, field('text')])));
-const LARGE = texts(8);
+const LARGE = definition(Object.fromEntries(Array.from({ length: 8 }, (_, i) => ['text.' + i, field('text')])));
 const counters = (count: number, from = 0) => Array.from({ length: count }, (_, i) =>
   ({ type: 'counter', name: 'queue.m' + (from + i), unit: '1', attributes: { n: field('n') }, value: field('n') }));
 const paired = { target: SMALL.target, start: { at: SMALL.at }, end: { events: ['return', 'unwind'] } };
@@ -126,15 +133,26 @@ async function fixture(body: unknown = SMALL, receive: () => HttpResponse | Prom
     counters: () => Object.fromEntries(decodeAll(accepted[accepted.length - 1], records).counters.map((lost) =>
       [`${outputs[lost.encoding_id]} ${lost.reason}`, lost.count])),
     reports: () => health.records.map((record) => `${record.observationId} ${record.reason} ${record.code}`),
+    /** Ticks once five minutes have passed, when losses no longer show. */
+    later: () => {
+      const now = Date.now();
+      Reflect.set(runtime.health, 'now', () => now + 5 * 60_000 + 1_000);
+      runtime.tickNow();
+    },
   };
 }
 
 it('sends 512 waiting events without the tick, and leaves fewer to it', async () => {
-  const f = await fixture();
+  const request = new AsyncLocalStorage<string>();
+  const contexts: unknown[] = [];
+  const f = await fixture(SMALL, () => {
+    contexts.push(request.getStore());
+    return answer(202);
+  });
   f.capture(511);
   for (let i = 0; i < 20; i++) await turn();
   expect(f.delivery.queued.batches).toBe(0);
-  f.capture(1);
+  request.run('a request being served', () => f.capture(1));
   await until(() => f.accepted.length === 1);
   f.capture(3);
   for (let i = 0; i < 20; i++) await turn();
@@ -142,6 +160,8 @@ it('sends 512 waiting events without the tick, and leaves fewer to it', async ()
   f.runtime.tickNow();
   await until(() => f.accepted.length === 2);
   expect(f.batches()).toEqual([numbers(512), [512, 513, 514]]);
+  // Nothing starts in the async context of the call that filled the batch.
+  expect(contexts).toEqual([undefined, undefined]);
 });
 
 it('packs at most one batch a pass of the event loop, of at most 4,096 events', async () => {
@@ -160,30 +180,7 @@ it('packs at most one batch a pass of the event loop, of at most 4,096 events', 
   expect(inOrder(batches)).toEqual(numbers(9_000));
 });
 
-it('sends a slow server fewer, larger batches', async () => {
-  const waiting: ((response: HttpResponse) => void)[] = [];
-  const f = await fixture(SMALL, () => new Promise((resolve) => waiting.push(resolve)));
-  f.capture(512);
-  await until(() => waiting.length === 1);
-  f.capture(512);
-  await until(() => f.delivery.queued.batches === 2);
-  for (let i = 0; i < 4; i++) {
-    f.capture(512);
-    f.runtime.tickNow();
-    await turn();
-  }
-  expect(f.delivery.queued.batches).toBe(2);
-  for (let sent = 1; sent <= 3; sent++) {
-    await until(() => waiting.length === sent);
-    waiting[sent - 1](answer(202));
-  }
-  await until(() => f.accepted.length === 3);
-  const batches = f.batches();
-  expect(batches.map((batch) => batch.length)).toEqual([512, 512, 2_048]);
-  expect(batches.flat()).toEqual(numbers(3_072));
-});
-
-it('sends metric points at once while events wait for a slow server', async () => {
+it('sends a slow server fewer, larger batches, but metric points at once', async () => {
   const waiting: ((response: HttpResponse) => void)[] = [];
   const metric = { type: 'counter', name: 'queue.items', unit: '1', attributes: {}, value: field('n') };
   const f = await fixture({ ...SMALL, emit: { ...SMALL.emit, metrics: [metric] } }, () => new Promise((resolve) => waiting.push(resolve)));
@@ -192,32 +189,26 @@ it('sends metric points at once while events wait for a slow server', async () =
   f.capture(512);
   await until(() => f.delivery.queued.batches === 2);
   await compressed(f.delivery);
-  f.capture(100);
+  for (let i = 0; i < 4; i++) {
+    f.capture(512);
+    f.runtime.tickNow();
+    await turn();
+  }
+  expect(f.delivery.queued.batches).toBe(2);
   // The minute's collection, then the tick that finds its points waiting.
   f.core.tick(true);
   f.runtime.tickNow();
   expect(f.delivery.queued.batches).toBe(3);
-  expect(f.core.waiting).toBe(100);
+  expect(f.core.waiting).toBe(2_048);
   for (let sent = 1; sent <= 4; sent++) {
     await until(() => waiting.length === sent);
     waiting[sent - 1](answer(202));
   }
   await until(() => f.accepted.length === 4);
   const decoded = f.decoded();
-  expect(decoded.map((batch) => [batch.events.length, batch.metrics.length])).toEqual([[512, 0], [512, 0], [0, 1], [100, 0]]);
-  expect(decoded[2].metrics).toMatchObject([{ metric: 'queue.items', value: { sum: String((1_123 * 1_124) / 2) } }]);
-});
-
-it('starts nothing in the async context of the call that filled the batch', async () => {
-  const request = new AsyncLocalStorage<string>();
-  const seen: unknown[] = [];
-  const f = await fixture(SMALL, () => {
-    seen.push(request.getStore());
-    return answer(202);
-  });
-  request.run('a request being served', () => f.capture(512));
-  await until(() => f.accepted.length === 1);
-  expect(seen).toEqual([undefined]);
+  expect(decoded.map((batch) => [batch.events.length, batch.metrics.length])).toEqual([[512, 0], [512, 0], [0, 1], [2_048, 0]]);
+  expect(decoded[2].metrics).toMatchObject([{ metric: 'queue.items', value: { sum: String((3_071 * 3_072) / 2) } }]);
+  expect(f.batches().flat()).toEqual(numbers(3_072));
 });
 
 it('ends a flush once all that waited when it started has arrived, whatever is captured meanwhile', async () => {
@@ -245,17 +236,21 @@ it('flushes the current metric interval too when the one before is still going o
   expect(f.decoded().map((batch) => batch.metrics.length)).toEqual([10, 10]);
 });
 
-it('ends a flush at its deadline, whatever still waits for room', async () => {
-  const f = await fixture(SMALL, () => new Promise(() => undefined));
-  f.capture(512);
-  await until(() => f.delivery.queued.batches === 1);
-  const room = vi.spyOn(f.delivery, 'hasRoom').mockReturnValue(false);
+it('waits in a flush, up to its deadline, for room that an earlier runtime still takes', async () => {
+  const f = await fixture();
+  // Batches that a stopped runtime is still compressing count in the whole process until that ends.
+  const earlier = (getObservationsState().compressions ??= { batches: 0, bytes: 0 });
+  earlier.batches = 64;
+  closers.push(async () => void (earlier.batches = 0));
   f.capture(10);
-  const flushed = f.runtime.flushWithin(20);
-  room.mockRestore();
-  expect(await flushed).toBe(false);
+  expect(await f.runtime.flushWithin(20)).toBe(false);
   expect(f.delivery.flushersNow).toBe(0);
+  const flushed = f.runtime.forceFlush();
+  await new Promise((resolve) => setTimeout(resolve, 30));
   expect(f.core.waiting).toBe(10);
+  earlier.batches = 0;
+  await flushed;
+  expect(f.batches()).toEqual([numbers(10)]);
 });
 
 it('keeps events while the send queue is full, then counts and reports each one it cannot keep', async () => {
@@ -285,9 +280,7 @@ it('keeps events while the send queue is full, then counts and reports each one 
   expect(f.delivery.queued.batches).toBe(64);
 
   f.runtime.tickNow();
-  expect(f.health.records).toEqual([
-    expect.objectContaining({ key: 'lost:queue_full:queue', reason: 'capacity_rejected', code: 'queue_full', observationId: 'queue' }),
-  ]);
+  expect(f.reports()).toEqual(['queue capacity_rejected queue_full']);
   await f.runtime.pollNow();
   expect(f.api.requests.at(-1)?.headers['x-struct-delivery']).toContain(`refused=queue_full:${lost()}`);
 
@@ -302,11 +295,8 @@ it('keeps events while the send queue is full, then counts and reports each one 
   expect(new Set(arrived).size).toBe(arrived.length);
   expect(f.counters()).toEqual({ 'queue event queue_full': lost() });
 
-  // Five minutes after the last loss, the condition clears by itself.
-  const now = Date.now();
-  Reflect.set(f.runtime.health, 'now', () => now + 5 * 60_000 + 1_000);
-  f.runtime.tickNow();
-  expect(f.health.records.map((record) => record.reason)).toEqual(['capacity_rejected', 'recovered']);
+  f.later();
+  expect(f.reports()).toEqual(['queue capacity_rejected queue_full', 'queue recovered queue_full']);
 }, 60_000);
 
 it.each([
@@ -353,10 +343,34 @@ it.each([
   expect(f.counters()).toEqual({ [`queue event ${code}`]: 5, [`twin metric ${code}`]: 5, [`work span ${code}`]: 5, [`held metric ${code}`]: 1 });
   const each = (reason: string) => ['held', 'queue', 'twin', 'work'].map((observation) => `${observation} ${reason} ${code}`);
   expect(f.reports().sort()).toEqual(each('capacity_rejected'));
-  const now = Date.now();
-  Reflect.set(f.runtime.health, 'now', () => now + 5 * 60_000 + 1_000);
-  f.runtime.tickNow();
+  f.later();
   expect(f.reports().slice(4).sort()).toEqual(each('recovered'));
+});
+
+it('reports a lost metric point on each Observation that recorded into it, and on none that had stopped', async () => {
+  let status = 400;
+  const metric = { ...SMALL, emit: { metrics: counters(1) } };
+  const f = await fixture(metric, () => answer(status), { early: metric, 'early@2': held('queue.early'), late: metric, 'late@3': held('queue.late') });
+  const flush = async () => {
+    await f.runtime.forceFlush();
+    f.runtime.tickNow();
+  };
+  f.capture(1);
+  // `early` stops recording with a value not collected yet, `late` with none.
+  f.publish(2);
+  await f.runtime.pollNow();
+  await flush();
+  expect(f.reports().sort()).toEqual(['early', 'late', 'queue'].map((observation) => `${observation} capacity_rejected rejected`));
+  f.publish(3);
+  await f.runtime.pollNow();
+  f.later();
+  f.capture(1);
+  await flush();
+  expect(f.reports().slice(6)).toEqual(['queue capacity_rejected rejected']);
+  status = 202;
+  f.capture(1);
+  await flush();
+  expect(f.counters()).toEqual({ 'late metric rejected': 2 });
 });
 
 it('counts a batch refused after the capture core has stopped', async () => {
@@ -370,54 +384,59 @@ it('counts a batch refused after the capture core has stopped', async () => {
   expect(f.delivery.status.refused).toEqual({ rejected: 512 });
 });
 
-it.each<[string, string[], number, string[]]>([
-  ['refuses the last batch', ['400'], 0, ['capacity_rejected rejected']],
-  ['fails the last request but takes it again', ['503'], 0, ['capacity_rejected shutdown_abandoned', 'recovered shutdown_abandoned']],
-  ['never answers', [], 10_000, ['capacity_rejected shutdown_abandoned']],
-  ['answers just before the deadline', [], 3_400, ['capacity_rejected shutdown_abandoned', 'recovered shutdown_abandoned']],
-  ['accepts it all', [], 0, []],
-])('has reported what shutdown() lost by the time it returns, when Struct %s', async (_, actions, delay, reports) => {
-  vi.stubEnv('STRUCT_OBSERVATIONS', 'on');
+const abandoned = 'capacity_rejected shutdown_abandoned', recovered = 'recovered shutdown_abandoned';
+it.skipIf(!supportsLoadTimeTransform(process.versions.node)).each<[string, string[], number, string[]]>([
+  ['exits by itself and Struct accepts them', ['ok'], 0, []],
+  ['exits by itself and Struct refuses them', ['400'], 0, ['capacity_rejected rejected']],
+  ['exits by itself and Struct never answers', ['hang'], 0, [abandoned]],
+  ['calls shutdown() and Struct accepts them', ['ok'], 4_000, []],
+  ['calls shutdown() and Struct refuses them', ['400'], 4_000, ['capacity_rejected rejected']],
+  ['calls shutdown() and Struct takes them the second time', ['503', 'ok'], 4_000, [abandoned, recovered]],
+  ['calls shutdown() and Struct never answers', ['hang'], 4_000, [abandoned]],
+  ['calls shutdown() and Struct answers just in time', ['ok:3.4'], 4_000, [abandoned, recovered]],
+])('has sent the last events or reported their loss when an app %s', async (_, actions, timeout, reports) => {
   const records = compile([{ observation: 'queue', definition: SMALL }]);
   const api = await fakeApi();
   api.serve(records, [{ id: 'queue', definitions: [records[0].record.artifact.definition_id] }]);
-  const ingest = await OtlpSink.start({ actions });
-  ingest.delay('/v1/observations/batches', delay);
-  closers.push(() => api.close(), () => ingest.close(), async () => void vi.unstubAllEnvs());
-  const sdk = new StructSDK();
-  sdk.init({ ingestKey: 'sk-v1.synthetic.test', serviceName: SERVICE, environment: ENVIRONMENT, endpoint: ingest.endpoint, apiUrl: api.url, instrumentations: false });
-  const runtime = Reflect.get(sdk, '_observations') as ObservationsRuntime;
-  await runtime.ready;
-  const { take } = evaluate(guard(source, file).code, file) as { take(item: { n: number; text: string }): number };
-  await runtime.pollNow();
-  for (let n = 0; n < 10; n++) take({ n, text: '' });
-  if (delay > 0) sdk.getTracer().startSpan('checkout').end();
-  const started = performance.now();
-  await sdk.shutdown(4_000);
-  expect(performance.now() - started).toBeLessThan(4_300);
-  // Captured events that hold things up leave time for spans.
-  expect(ingest.to('/v1/traces')).toHaveLength(delay > 0 ? 1 : 0);
-  const logs = ingest.to('/v1/logs').flatMap((request) => itemsOf(decodeLogs(request.body)));
+  const ingest = await OtlpSink.start();
+  ingest.scripts.set(BATCH_PATH, [...actions]);
+  const app = mkdtempSync(join(tmpdir(), 'struct-exit-'));
+  closers.push(() => api.close(), () => ingest.close(), async () => rmSync(app, { recursive: true }));
+  mkdirSync(join(app, 'src'));
+  writeFileSync(join(app, 'package.json'), '{"name":"@acme/agent"}');
+  writeFileSync(join(app, file), source);
+  const { stdout } = await promisify(execFile)(process.execPath, ['--import', packageDir + 'dist/esm/start.js', '--input-type=module', '-e', `
+    import { struct } from '${packageDir}dist/esm/index.js';
+    import { take } from './${file}';
+    const { owner } = globalThis[Symbol.for('struct.observations.runtime/1')];
+    const alive = setInterval(() => {}, 1_000);
+    await owner.ready;
+    await owner.pollNow();
+    for (let n = 0; n < 10; n++) take({ n, text: '' });
+    struct.getTracer().startSpan('checkout').end();
+    const last = performance.now();
+    process.once('exit', () => console.log(performance.now() - last));
+    if (${timeout} > 0) await struct.shutdown(${timeout});
+    clearInterval(alive);
+  `], { cwd: app, env: { PATH: process.env.PATH, STRUCT_INGEST_KEY: 'sk-v1.synthetic.test', STRUCT_INGEST_URL: ingest.endpoint,
+    STRUCT_API_URL: api.url, OTEL_SERVICE_NAME: SERVICE, OTEL_RESOURCE_ATTRIBUTES: `deployment.environment.name=${ENVIRONMENT}` } });
+  // Exit has two seconds of its own. The half second more is for a busy machine.
+  expect(Number(stdout)).toBeLessThan((timeout || 2_000) + 500);
+  const batches = ingest.to(BATCH_PATH).map(({ body }) => decodeAll(gunzipSync(body), records).events.map((event) => Number(event.fields.n.int)));
+  expect(batches).toEqual(actions.map(() => numbers(10)));
+  expect(ingest.to('/v1/traces')).toHaveLength(1);
+  const logs = ingest.to('/v1/logs').flatMap(({ body }) => itemsOf(decodeLogs(body)));
   expect(logs.map(({ attributes }) => `${attributes['struct.observations.reason']} ${attributes['struct.observations.code']}`)).toEqual(reports);
 });
 
 it('never drops a batch it had room for, however little gzip saves', async () => {
-  const delivery = new Delivery({
-    endpoint: 'http://ingest.test', ingestKey: 'sk', userAgent: 'test',
-    send: () => new Promise(() => undefined),
-  });
-  try {
-    let offered = 0;
-    while (delivery.hasRoom()) {
-      delivery.offer(randomBytes(1 << 20));
-      offered++;
-    }
-    expect(offered).toBe(31);
-    await compressed(delivery);
-    expect(delivery.queued.batches).toBe(offered);
-    expect(delivery.queued.bytes).toBeGreaterThan(offered << 20);
-    expect(delivery.status.refused).toEqual({});
-  } finally {
-    delivery.stop();
-  }
+  const delivery = new Delivery({ endpoint: 'http://ingest.test', ingestKey: 'sk', userAgent: 'test', send: () => new Promise(() => undefined) });
+  closers.push(async () => delivery.stop());
+  let offered = 0;
+  for (; delivery.hasRoom(); offered++) delivery.offer(randomBytes(1 << 20));
+  expect(offered).toBe(31);
+  await compressed(delivery);
+  expect(delivery.queued.batches).toBe(offered);
+  expect(delivery.queued.bytes).toBeGreaterThan(offered << 20);
+  expect(delivery.status.refused).toEqual({});
 });
