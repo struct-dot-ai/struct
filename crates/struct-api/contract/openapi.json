@@ -16867,6 +16867,14 @@
               "stopped"
             ]
           },
+          "activationExpectation": {
+            "type": "string",
+            "enum": [
+              "current_code",
+              "awaiting_code"
+            ],
+            "description": "Author intent. `awaiting_code`: the first line of the baseline's description is `[awaiting-code]`, for code not deployed yet. Independent of `status`."
+          },
           "traceCount": {
             "type": "integer",
             "default": 0
@@ -16907,7 +16915,8 @@
         "required": [
           "observationId",
           "enabled",
-          "status"
+          "status",
+          "activationExpectation"
         ]
       },
       "ObservationVerificationSummary": {

@@ -110,14 +110,14 @@ test('without --json the key is the only stdout line, and the commands go to std
   assert.equal(text.stdout, `${SECRET}\n`);
   assert.doesNotMatch(text.stderr, new RegExp(SECRET));
   assert.match(text.stderr, /will not show it again/);
-  assert.match(text.stderr, /export STRUCT_INGEST_KEY=\$\(struct collector install/);
+  assert.match(text.stderr, /export STRUCT_INGEST_KEY=\$\(struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ collector install/);
   assert.ok(
     text.stderr.includes(
       `curl -fsSL ${INSTALLER} | sudo --preserve-env=STRUCT_INGEST_KEY bash -s -- --presets hosts`
     )
   );
   assert.match(text.stderr, /telemetry-only API key/);
-  assert.match(text.stderr, /struct keys api revoke key-1/);
+  assert.match(text.stderr, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ keys api revoke key-1/);
 });
 
 test('kubernetes: the chart gets the key on standard input, and service presets go to the cluster collector', async () => {
@@ -216,7 +216,7 @@ test('--key-file writes the key to a new owner-only file and the commands read t
   );
   assert.equal(quiet.code, 0);
   assert.doesNotMatch(quiet.stdout + quiet.stderr, new RegExp(SECRET));
-  assert.match(quiet.stderr, /struct keys api revoke key-1/);
+  assert.match(quiet.stderr, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ keys api revoke key-1/);
   assert.match(quiet.stdout, /--ingest-key-file /);
 });
 

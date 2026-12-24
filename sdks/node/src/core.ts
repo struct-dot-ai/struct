@@ -52,6 +52,7 @@ import {
   buildLogExporter,
   buildSpanExporter,
   normalizeExportIdentity,
+  sendAllAtShutdown,
 } from "./exporters.js";
 import {
   DEFAULT_FLUSH_TIMEOUT_MS,
@@ -788,7 +789,10 @@ export class StructSDK {
         const spanExporter = buildSpanExporter(target, this._internalLogger);
         const startup = peekNodeStart();
         if (startup?.sdk === this) startup.exporters.push(spanExporter);
-        const spanProcessor = new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS });
+        const spanProcessor = sendAllAtShutdown(
+          new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS }),
+          spanExporter
+        );
 
         this._spanFanout = new FanoutSpanProcessor();
         this._tracerProvider = new NodeTracerProvider({
@@ -1011,8 +1015,9 @@ export class StructSDK {
     const logExporter = buildLogExporter(target, this._internalLogger);
     const startup = peekNodeStart();
     if (startup?.sdk === this) startup.exporters.push(logExporter);
-    const logProcessor = new GatedLogRecordProcessor(
-      new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS })
+    const logProcessor = sendAllAtShutdown(
+      new GatedLogRecordProcessor(new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS })),
+      logExporter
     );
     const logFanout = new FanoutLogRecordProcessor();
     this._logFanout = logFanout;
@@ -1235,11 +1240,14 @@ export class StructSDK {
    */
   flush(timeoutMs?: number): Promise<void> {
     const timeout = flushTimeout(timeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS);
+    const began = Date.now();
     return flushStructComponents(timeout).then(
       (completed) => {
         if (completed) return;
         safe(
-          () => this._internalLogger.debug(`Struct SDK flush stopped waiting after ${timeout}ms (ingest may be slow)`),
+          () => this._internalLogger.debug(
+            `Struct SDK flush stopped waiting after ${Math.min(timeout, Date.now() - began)}ms (ingest may be slow)`
+          ),
           "flush.timeout_log",
           this._internalLogger
         );

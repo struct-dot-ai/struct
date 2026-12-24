@@ -56,7 +56,13 @@ OTEL_SERVICE_NAME=checkout-api \
 opentelemetry-instrument python app.py
 ```
 
-For a Django app, set `DJANGO_SETTINGS_MODULE` in the process environment before it starts, for example `DJANGO_SETTINGS_MODULE=mysite.settings opentelemetry-instrument python manage.py runserver`. An app that calls `django.conf.settings.configure()` before `struct.init()` needs no variable. Django's generated `manage.py` and `wsgi.py` set the variable only once the app runs, after a zero-code start or a `struct.init()` placed above that line. Struct then leaves Django untraced, so your settings stay in effect, and logs one warning on the `struct_sdk.auto` logger saying how to fix it.
+For a Django app, set `DJANGO_SETTINGS_MODULE` in the process environment before it starts, for example `DJANGO_SETTINGS_MODULE=mysite.settings opentelemetry-instrument python manage.py runserver`. Django's generated `manage.py`, `wsgi.py` and `asgi.py` set the variable only once they run, which is too late for a zero-code start. If you call `struct.init()` in one of those files, you can put it below the line that sets the variable instead. An app that calls `django.conf.settings.configure()` before `struct.init()` needs no variable.
+
+**Up to `struct-sdk` 0.5.34, starting Struct before the variable is set breaks the app.** Django runs on its default settings instead of yours. With Gunicorn or Uvicorn, every request returns a 500 error (`module 'django.conf.global_settings' has no attribute 'ROOT_URLCONF'`). `manage.py runserver` exits (`You must set settings.ALLOWED_HOSTS if DEBUG is False`). From 0.5.35, Struct leaves Django untraced instead, so your settings stay in effect.
+
+**If your app's requests don't show up in Struct, check this variable first.** Struct logs one warning about it on the `struct_sdk.auto` logger, but you see it only if your app sets up logging before Struct starts. A zero-code start runs before your app's code, so you won't see it there.
+
+`manage.py runserver` with auto-reload is the exception. From 0.5.35, it is traced without the variable, because the process that answers requests gets the variable from the one that started it. If that first process logs the warning, you can ignore it. `runserver --noreload` and production servers such as Gunicorn and Uvicorn still need the variable set before the app starts.
 
 By default the SDK covers your whole service. If your service already has its own OpenTelemetry setup, Struct adds its exporters to your tracer and logger providers and still instruments the supported AI libraries, but adds no full-app instrumentation, no logging bridge and no host metrics. Send host metrics through [Any OpenTelemetry SDK](/observability/instrumentation/opentelemetry) or [Your own collector](/observability/instrumentation/opentelemetry#your-own-opentelemetry-collector). Pass `auto_instrument=False` to send only AI agent calls. AI prompt and answer capture is off by default (`ContentCaptureMode.NONE`), including `pydantic-ai` message structure and tool definitions when Struct instruments `pydantic-ai`; opting in with `content_capture` (or `capture_content=True`) emits a one-time `UserWarning` per process. That setting does not filter your app's own log messages, which full-app mode sends.
 
@@ -174,6 +180,14 @@ struct.init(
 )
 ```
 
+## Anthropic calls that count twice
+
+**Up to `struct-sdk` 0.5.35, Anthropic calls count twice with `anthropic` 1.14.0 or later.** The package now records each call itself, next to Struct's record, so calls and their input, output and cache-read tokens show double. A later release will fix this. Apps that pass `auto_instrument=False` to `struct.init()` aren't affected.
+
+To correct a query, add `span.name != 'anthropic.messages.create'`. That also leaves out calls that Struct doesn't trace, such as `messages.parse()`.
+
+**Don't use this filter where Datadog traces Anthropic, or where Struct's AI tracing is [turned off](#disable-genai-auto-instrumentation).** Struct then gets at most the package's record of each call, so the filter would hide every Anthropic call.
+
 ## Running next to Datadog (ddtrace)
 
 Struct runs beside ddtrace. It leaves the libraries ddtrace traces to ddtrace, and it sends Struct no copy of what ddtrace already sends to Datadog through OpenTelemetry. With `DD_LOGS_OTEL_ENABLED=true` or `DD_METRICS_OTEL_ENABLED=true`, ddtrace exports your app's Python logs or OpenTelemetry metrics to the Datadog Agent, and from `struct-sdk` 0.5.31 Struct no longer uploads a second copy of them from your process. With ddtrace's defaults these settings are off and nothing changes: Struct sends your app's logs itself.
@@ -194,6 +208,13 @@ struct.init(
 
 When Struct leaves ddtrace's logs or metrics uncopied, it logs one INFO line on the `struct_sdk.auto` logger that names them and this setting.
 
+**FastAPI.** FastAPI 0.142 and later also sends OpenTelemetry spans of its own. With ddtrace's defaults they reach Struct, so Struct still records your web requests next to Datadog, and logs written during those requests link to FastAPI's spans instead of to Datadog's. With `DD_TRACE_OTEL_ENABLED=true`, FastAPI's spans go to Datadog instead. Struct then records none of those requests, and the logs link to Datadog's trace.
+
+**AI calls.** When Datadog traces your AI library, for example OpenAI, Struct records no spans for those calls. The Anthropic SDK 1.14 and later sends a span of its own for each call, with its model and token counts. With ddtrace's defaults that one still reaches Struct, and with `DD_TRACE_OTEL_ENABLED=true` it goes to Datadog instead. To have Struct record AI calls itself, choose one of these:
+
+- Turn off Datadog's tracing for that library, for example with `DD_TRACE_OPENAI_ENABLED=false`. Datadog then no longer records those calls.
+- Pass `auto_instrument=False` to `struct.init()`. Struct then sends only AI calls, and Datadog still records them too.
+
 **Use ddtrace 4.1 or later with ddtrace's OpenTelemetry settings.** If you turn on `DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` or `DD_METRICS_OTEL_ENABLED`, upgrade ddtrace to 4.1.0 or later. Earlier releases cause two different problems, depending on the setting:
 
 - With `DD_TRACE_OTEL_ENABLED`, Struct drops the `struct.tool()` spans inside `struct.agent()`. We saw this with ddtrace 3.9.4, 3.10.0, 3.19.9 and 4.0.4.
@@ -211,7 +232,11 @@ from struct_sdk import struct
 struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="checkout-api")
 ```
 
-In the other order, Struct can't see what ddtrace patches, so both trace the same libraries. Datadog then shows extra spans for each request (two more per Flask request, four more per Django request), and outgoing calls carry trace headers for two different traces, so Datadog's and Struct's traces no longer line up. With `ddtrace-run`, ddtrace always starts first.
+In the other order, Struct can't see what ddtrace patches, so both trace the same libraries. Datadog then shows extra spans for each request (two more per Flask request, four more per Django request), and outgoing calls carry trace headers for two different traces, so Datadog's and Struct's traces no longer line up. An app that calls `struct.init()` and starts under `ddtrace-run` already has the right order.
+
+**On the command line, put `opentelemetry-instrument` first.** To add Struct [without changing code](#configure-instrumentation) to an app you start with `ddtrace-run`, use `opentelemetry-instrument ddtrace-run python app.py`. In the other order, `ddtrace-run opentelemetry-instrument python app.py`, the app runs but ddtrace never starts, so Datadog gets no traces from it, and no error says so.
+
+**Up to `struct-sdk` 0.5.34, don't start Struct this way.** Even in the right order, both trace the same libraries, with the effects described above. Call `struct.init()` in your code instead, and start the app with `ddtrace-run python app.py`. From 0.5.35, Struct leaves those libraries to Datadog in this start too.
 
 ## Verify the result
 
