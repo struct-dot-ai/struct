@@ -19,6 +19,7 @@ from pathlib import Path
 from importlib.metadata import version
 from typing import Any, AsyncIterator, Sequence
 
+import anyio
 import pytest
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import ReadableSpan
@@ -402,9 +403,9 @@ _STDIO_SERVER = Path(__file__).with_name("mcp_stdio_server.py")
 _THEIR_TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
 
-async def _stdio_round_trip() -> list[dict[str, Any]]:
-    """Two calls to a real stdio MCP server process: one plain, one with the
-    caller's own ``traceparent``. Returns what the server received."""
+@contextlib.asynccontextmanager
+async def _stdio_session() -> AsyncIterator[Any]:
+    """A session with a real stdio MCP server process."""
     from mcp.client.stdio import StdioServerParameters
 
     params = StdioServerParameters(command=sys.executable, args=[str(_STDIO_SERVER)])
@@ -412,20 +413,24 @@ async def _stdio_round_trip() -> list[dict[str, Any]]:
         from mcp.client.client import Client
 
         async with Client(params) as client:
-            results = [
-                await client.session.call_tool("echo_meta", {}),
-                await client.session.call_tool("echo_meta", {}, meta={"traceparent": _THEIR_TRACEPARENT}),
-            ]
+            yield client.session
     else:
         from mcp import ClientSession
         from mcp.client.stdio import stdio_client
 
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
-            results = [
-                await session.call_tool("echo_meta", {}),
-                await session.call_tool("echo_meta", {}, meta={"traceparent": _THEIR_TRACEPARENT}),
-            ]
+            yield session
+
+
+async def _stdio_round_trip() -> list[dict[str, Any]]:
+    """Two calls to a real stdio MCP server process: one plain, one with the
+    caller's own ``traceparent``. Returns what the server received."""
+    async with _stdio_session() as session:
+        results = [
+            await session.call_tool("echo_meta", {}),
+            await session.call_tool("echo_meta", {}, meta={"traceparent": _THEIR_TRACEPARENT}),
+        ]
     return [json.loads(r.content[0].text) for r in results]
 
 
@@ -835,6 +840,44 @@ async def test_timeout_ends_its_span_once(
     spans = [s for s in span_exporter.get_finished_spans() if s.name == "tools/call slow"]
     assert len(spans) == 1
     assert spans[0].status.status_code == StatusCode.ERROR
+    assert _loud_records(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_tool", [False, True], ids=["own-span", "struct-tool"])
+@pytest.mark.parametrize("connect", ["in-process", "stdio"])
+async def test_a_call_after_one_that_timed_out_has_its_own_request_id(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    weather: _Weather,
+    caplog: pytest.LogCaptureFixture,
+    connect: str,
+    in_tool: bool,
+) -> None:
+    """The timeout strikes in the calling task, once the server has the request."""
+    from tests.mcp_stdio_server import server
+
+    timed_out: list[Any] = []
+
+    async def expire(_progress: float, _total: Any, request_id: Any) -> None:
+        timed_out.append(request_id)
+        deadline.deadline = anyio.current_time()
+
+    caplog.set_level(logging.DEBUG)
+    sdk = make_sdk()
+    weather.server = server
+    async with weather.session() if connect == "in-process" else _stdio_session() as session:
+        async with sdk.tool(name="report") if in_tool else contextlib.nullcontext():
+            with pytest.raises(TimeoutError), anyio.fail_after(30) as deadline:
+                await session.call_tool("wait", {}, progress_callback=expire)
+            assert struct_mcp._call.get() is None
+            answer = await session.call_tool("echo_meta", {})
+
+    ids = {s.name: s.attributes.get("jsonrpc.request.id") for s in _tool_spans(span_exporter)}
+    received = json.loads(answer.content[0].text)["request_id"]
+    assert ids == {"execute_tool report" if in_tool else "tools/call wait": timed_out[0], "tools/call echo_meta": received}
+    assert len(_tool_spans(span_exporter)) == 2
+    assert timed_out[0] != received
     assert _loud_records(caplog) == []
 
 
