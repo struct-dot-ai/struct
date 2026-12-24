@@ -189,7 +189,13 @@ export async function validateObservations(file: string): Promise<void> {
       { ...validated }
     );
   }
-  result(validated, `Valid SIL: ${validated.observationCount} observation(s). Nothing published.`);
+  result(
+    validated,
+    [
+      `Valid SIL: ${validated.observationCount} observation(s). Nothing published.`,
+      findingsText(validated.diagnostics ?? []),
+    ].filter(Boolean).join('\n')
+  );
 }
 
 export async function draftObservations(options: DraftOptions): Promise<void> {

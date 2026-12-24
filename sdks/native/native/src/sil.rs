@@ -73,6 +73,7 @@ pub struct Requirements {
     runtime: &'static str,
     points: Vec<String>,
     read_roots: Vec<String>,
+    capabilities: Vec<String>,
 }
 
 /// A definition that passed every stage, with its identity worked out.
@@ -107,6 +108,7 @@ impl CompiledDefinition {
             runtime: self.0.runtime.as_str(),
             points: self.0.requirements.points.clone(),
             read_roots: self.0.requirements.read_roots.clone(),
+            capabilities: self.0.requirements.capabilities.clone(),
         }
     }
 

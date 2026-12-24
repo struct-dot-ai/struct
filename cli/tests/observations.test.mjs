@@ -88,6 +88,17 @@ test('validate sends exact SIL text including duplicate keys and numeric spellin
   assert.equal(calls.length, 1);
 });
 
+test('validate prints compatibility warnings without refusing a valid document', async () => {
+  const diagnostic = { code: 'index_step_requires_sdk', stage: 'semantic', message: 'Older SDKs may skip this Observation.' };
+  routes({ [`POST ${prefix}/validate`]: () => ({
+    body: { valid: true, compiler, observationCount: 1, diagnostics: [diagnostic] },
+  }) });
+  const output = await run(['validate', '--file', '-'], { stdin: '{}', json: false });
+  assert.equal(output.code, 0, output.stderr);
+  assert.match(output.stdout, /Valid SIL: 1 observation/);
+  assert.match(output.stdout, /index_step_requires_sdk: Older SDKs may skip this Observation/);
+});
+
 test('draft accepts a separate raw document and returns a bounded summary, not all definitions', async () => {
   const input = join(home, 'draft.json');
   await writeFile(input, JSON.stringify({ serviceName: 'checkout', environment: 'local', target: { kind: 'baseline' }, expectedTargetRevision: 0, operations: [{ kind: 'addObservation', observationId: 'job' }] }));

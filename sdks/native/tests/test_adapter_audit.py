@@ -34,7 +34,8 @@ AUDITED_NAMES = frozenset(
     PyFloat_Type PyFrameObject PyFrame_GetCode PyFrame_GetGenerator PyFrame_GetLineNumber
     PyFrame_Type PyFunctionObject PyFunction_AddWatcher PyFunction_GetClosure
     PyFunction_GetCode PyFunction_GetGlobals PyFunction_Type PyHeapTypeObject
-    PyImport_GetModuleDict PyList_Type PyLong_AsLongLongAndOverflow PyLong_AsNativeBytes
+    PyImport_GetModuleDict PyList_GET_ITEM PyList_GET_SIZE PyList_Type
+    PyLong_AsLongLongAndOverflow PyLong_AsNativeBytes
     PyLong_AsUnsignedLong PyLong_AsUnsignedLongLong PyLong_Type PyMemberDef PyMemberDescrObject
     PyMemberDescr_Type PyMethodDescrObject PyMethodDescr_Type PyMethod_Function PyMethod_Type
     PyModule_Check PyModule_GetDict PyModule_Type PyObject PyObject_GenericGetAttr

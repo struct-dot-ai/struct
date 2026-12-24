@@ -132,6 +132,8 @@ mod _native {
     const SIL_NORMALIZATION_VERSION: &str = sil_core::NORMALIZATION_VERSION;
     #[pymodule_export]
     const SIL_ARTIFACT_FORMAT: &str = sil_core::ARTIFACT_FORMAT;
+    #[pymodule_export]
+    const SIL_INDEX_STEP: bool = true;
 
     /// The crate version compiled into this module.
     #[pyfunction]

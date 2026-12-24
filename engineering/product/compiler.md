@@ -41,6 +41,11 @@ A rule may read `result['total']` at `return`. At `enter` no result exists, and 
 escaped without returning one. Reading `exception.type` on a normal return is equally invalid. Check
 every branch of a conditional read, even a branch the author expects never to run.
 
+In Python and Node, a position such as `[0]` counts as one path step and is distinct from
+the key `['0']`. Preserve it as an integer in the saved read and require `read:index-step`
+even when only a condition uses the position. Older SDKs can skip the affected Observation
+without losing other Observations in the same package.
+
 See `each_root_is_available_only_where_it_exists` and `checks_every_branch_of_a_conditional_read`.
 
 Verified by: [semantic.rs](../../crates/sil-core/src/semantic.rs)

@@ -344,7 +344,9 @@ mod tests {
     fn preserves_shared_read_grammar_diagnostics() {
         for (read, code) in [
             ("args.retries_2", Code::NamedBindingRequired),
-            ("args[0]", Code::LiteralStringKeyRequired),
+            ("args[0]", Code::NamedBindingRequired),
+            ("args[-1]", Code::LiteralStringKeyRequired),
+            ("args['retries_2'][0]", Code::UnsupportedOnRuntime),
         ] {
             let capture = CAPTURE.replace("args['retries_2']", read);
             let problem = check(&definition(TARGET, AT, &capture, EMIT)).unwrap_err();

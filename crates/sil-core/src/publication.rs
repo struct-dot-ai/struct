@@ -115,6 +115,13 @@ fn validate_stored_definition(artifact: &Value) -> Result<CompiledDefinition, Ve
     let mut authored = normalized.clone();
     restore_definition(&mut authored)?;
     let compiled = compile_definition(&authored, runtime)?;
+    let capabilities = root
+        .get("requirements")
+        .and_then(object)
+        .and_then(|r| r.get("capabilities"));
+    if capabilities != compiled.requirements.capability_list().as_ref() {
+        return Err(invalid("stored capabilities do not match the definition"));
+    }
     if compiled.definition() != Some(normalized)
         || text(root.get("content_digest")) != Some(compiled.content_digest.as_str())
     {
@@ -217,15 +224,20 @@ fn restore_reads(value: &mut Value) -> Result<(), Vec<Diagnostic>> {
                 let Value::Array(pair) = step else {
                     return Err(invalid("invalid normalized read step"));
                 };
-                let [Value::String(kind), Value::String(name)] = pair.as_slice() else {
+                let [Value::String(kind), operand] = pair.as_slice() else {
                     return Err(invalid("invalid normalized read step"));
                 };
-                match kind.as_str() {
-                    "stored" => {
+                match (kind.as_str(), operand) {
+                    ("index", Value::Int(index)) => {
+                        path.push('[');
+                        path.push_str(&index.to_string());
+                        path.push(']');
+                    }
+                    ("stored", Value::String(name)) => {
                         path.push('.');
                         path.push_str(name);
                     }
-                    "key" => {
+                    ("key", Value::String(name)) => {
                         let quote = if name.contains('\'') { '"' } else { '\'' };
                         path.push('[');
                         path.push(quote);

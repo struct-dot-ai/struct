@@ -367,12 +367,14 @@ impl Observations {
 
     pub async fn validate(&self, document: &str) -> Result<ValidateSilDocumentResponse, Failure> {
         let bytes = document_bytes(document)?;
-        let outcome = self.bounded(move || compiler::validate(&bytes)).await?;
+        let outcome = self
+            .bounded(move || compiler::validate_with_warnings(&bytes))
+            .await?;
         Ok(match outcome {
-            Ok(count) => ValidateSilDocumentResponse {
+            Ok((count, diagnostics)) => ValidateSilDocumentResponse {
                 valid: true,
                 observation_count: Some(count as u64),
-                diagnostics: Vec::new(),
+                diagnostics,
                 compiler: compiler::identity(),
             },
             Err(diagnostics) => ValidateSilDocumentResponse {
@@ -392,6 +394,7 @@ impl Observations {
             return Ok(CompiledDocument {
                 identity: compiler::identity(),
                 observations: Vec::new(),
+                warnings: Vec::new(),
             });
         };
         let bytes = document_bytes(document)?;
@@ -573,10 +576,12 @@ impl Observations {
             request.completion.as_ref(),
             &request.dependencies,
         );
+        let mut findings = projected.findings;
+        findings.extend_from_slice(&compiled.warnings);
         let validation = DraftValidation {
             compiler: compiled.identity.clone(),
             validated_against_revision: state.head_revision,
-            findings: projected.findings,
+            findings,
         };
         // Stored with the scope's archive version it was validated against, which publishing and
         // previewing it check; the draft's answer shows the validation without it.

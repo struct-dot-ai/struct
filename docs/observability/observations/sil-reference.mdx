@@ -69,6 +69,15 @@ Validate any SIL document before drafting with `struct observations validate --f
 
 A `read` is a safe path, never an arbitrary expression (no function calls, operators, or whitespace outside quoted keys). At most **4 path steps** after the root (under `args`, `locals` and `start`, the first key names the binding and does not count).
 
+To read the first item, use `result[0]`. You can continue the path, as in `args['rows'][0].id`. Each position counts as one step. Use decimal digits from `0` to `2147483647` without leading zeros. Negative positions, slices and expressions are invalid. `['0']` is still a string key, not a position.
+
+Positions work on built-in Python lists and tuples, not subclasses, maps or iterators. Out-of-range positions are missing values. The compiler accepts Node.js position reads, but Node runtime support is pending. Use positions only with an SDK that implements and advertises `read:index-step`.
+
+The `index_step_requires_sdk` warning at validation and drafting is a reminder to check support, not a check of your running SDKs. Older releases handle positions differently:
+
+- Python SDK 0.5.34 with native 0.2.5 reports `invalid_plan` in health and skips the Observation if it selects an indexed version, even when another version could work.
+- Node SDK 0.5.5 tries the next version and reports `unsupported_capability` if no version works.
+
 | Read | Available at | Value |
 | --- | --- | --- |
 | `args['name']`, `args['name'].attr`, `args['name']['key']` | Any point | Parameter by exact signature name. On Node, `args['this']` reads the receiver (`this`) on non-arrow functions and methods; see [What a Node Observation can target and read](/observability/instrumentation/typescript#what-a-node-observation-can-target-and-read) for async promise return caveats |
