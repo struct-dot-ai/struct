@@ -855,6 +855,30 @@ def test_ddtrace_mode_writes_no_struct_context_into_messages_or_payloads(
     assert json.loads(invoke.body) == {"headers": {"traceparent": CALLER_TRACEPARENT}}
 
 
+def test_ddtrace_mode_stays_quiet_when_contrib_changes_the_extension_arguments(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opentelemetry.instrumentation.botocore.extensions.registry import ExtensionRegistry
+
+    installed = ExtensionRegistry.get_extension
+    monkeypatch.setattr(ExtensionRegistry, "get_extension", lambda self, new, context: installed(self, context))
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+    registry = BotocoreInstrumentor().extension_registry
+    quiet = registry.get_extension
+    monkeypatch.setattr(registry, "get_extension", lambda call_context: quiet("new", call_context))
+
+    with trace.get_tracer("app").start_as_current_span("request"):
+        _publish_and_invoke(aws)
+    _flush(sdk)
+
+    assert [s.attributes["rpc.method"] for s in captured.aws_spans()] == ["Publish", "PublishBatch", "Invoke"]
+    publish, batch, invoke = aws.requests
+    assert _traceparents(publish) == [CALLER_TRACEPARENT]
+    assert _traceparents(batch) == [CALLER_TRACEPARENT, None]
+    assert json.loads(invoke.body) == {"headers": {"traceparent": CALLER_TRACEPARENT}}
+
+
 def test_without_ddtrace_contrib_still_propagates_into_messages_and_payloads(
     sdk: StructSDK, captured: _Captured, aws: FakeAws
 ) -> None:

@@ -595,10 +595,14 @@ def _quiet_aws_instrumentor(instrumentor: Any) -> None:
     registry = instrumentor.extension_registry
     get_extension = registry.get_extension
 
-    def quiet_get_extension(call_context: Any) -> Any:
-        extension = get_extension(call_context)
-        if call_context.service in _AWS_MESSAGE_PROPAGATING_SERVICES:
-            extension.before_service_call = _skip_before_service_call
+    def quiet_get_extension(*args: Any, **kwargs: Any) -> Any:
+        extension = get_extension(*args, **kwargs)
+
+        def quiet() -> None:
+            if extension._call_context.service in _AWS_MESSAGE_PROPAGATING_SERVICES:
+                extension.before_service_call = _skip_before_service_call
+
+        _contain_logged(quiet, site="auto.aws.quiet_extension")
         return extension
 
     registry.get_extension = quiet_get_extension

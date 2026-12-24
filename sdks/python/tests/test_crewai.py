@@ -497,6 +497,49 @@ def test_a_crew_run_is_an_agent_tree(make_sdk: Any, span_exporter: _InMemorySpan
     _assert_clean()
 
 
+@pytest.mark.parametrize(
+    ("newer", "arguments", "agent_spans"),
+    [
+        (lambda emit: lambda self, source, event, new: emit(self, source, event), lambda *call: (call, {"new": 1}), 2),
+        (
+            lambda emit: lambda self, *, sender, payload: emit(self, sender, payload),
+            lambda *call: ((), dict(zip(("sender", "payload"), call))),
+            0,
+        ),
+    ],
+    ids=["one_added", "renamed_keywords"],
+)
+def test_changed_emit_arguments_never_stop_a_crew(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    newer: Any,
+    arguments: Any,
+    agent_spans: int,
+) -> None:
+    """Only a renamed keyword costs the crew its spans, and never its answer."""
+    from crewai.events.event_bus import CrewAIEventsBus
+
+    with monkeypatch.context() as release:
+        release.setattr(CrewAIEventsBus, "emit", newer(CrewAIEventsBus.emit))
+        make_sdk()
+        wrapped = CrewAIEventsBus.emit
+
+        def emit(self: Any, source: Any, event: Any) -> Any:
+            args, kwargs = arguments(source, event)
+            return wrapped(self, *args, **kwargs)
+
+        release.setattr(CrewAIEventsBus, "emit", emit)
+        try:
+            result = _crew(_OpenAI().llm()).kickoff()
+        finally:
+            struct_crewai.unpatch()
+
+    assert "Rainy in Paris." in str(result)
+    assert len(_spans(span_exporter, "invoke_agent")) == agent_spans
+    _assert_clean()
+
+
 def test_a_crew_inside_struct_agent_nests_and_takes_the_session(
     make_sdk: Any, span_exporter: _InMemorySpanExporter
 ) -> None:

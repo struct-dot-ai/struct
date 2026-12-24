@@ -233,9 +233,14 @@ def patch(sdk: StructSDK) -> None:
     _tracer = sdk.get_tracer(_TRACER_NAME)
 
     @functools.wraps(original)
-    def emit(self: Any, source: Any, event: Any) -> Any:
-        result = original(self, source, event)
-        _contain(lambda: _observe(source, event), "crewai.observe")
+    def emit(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original(self, *args, **kwargs)
+
+        def observe() -> None:
+            call = dict(zip(("source", "event"), args), **kwargs)
+            _observe(call["source"], call["event"])
+
+        _contain(observe, "crewai.observe")
         return result
 
     _replace(CrewAIEventsBus, "emit", emit, original)

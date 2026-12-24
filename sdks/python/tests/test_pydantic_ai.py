@@ -1718,25 +1718,30 @@ _WAYS_TO_RUN: dict[str, Any] = {
 
 
 @pytest.fixture(params=["struct_traces", "the_app_traces"])
-def new_run_end_argument(
-    request: pytest.FixtureRequest, make_sdk: Any, span_exporter: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
-) -> _InMemorySpanExporter:
-    """pydantic-ai calls its private run-end method with an argument Struct has never seen, as
-    it did from 2.77.0, on Struct's settings or on the app's own. Returns where the run's spans go."""
+def run_spans(request: pytest.FixtureRequest, make_sdk: Any, span_exporter: _InMemorySpanExporter) -> _InMemorySpanExporter:
+    """Where a run's spans go, on Struct's settings or on the app's own."""
     from opentelemetry.sdk.trace import TracerProvider
-    from pydantic_ai.capabilities.instrumentation import Instrumentation
     from pydantic_ai.models.instrumented import InstrumentationSettings
 
     make_sdk()
-    installed = Instrumentation._run_span_end_attributes.__struct_original__
-    wrapped = struct_pai._contained_run_end_attributes(lambda self, new, *args: installed(self, *args))
-    monkeypatch.setattr(Instrumentation, "_run_span_end_attributes", lambda self, *args: wrapped(self, "new", *args))
     if request.param == "struct_traces":
         return span_exporter
     own, provider = _InMemorySpanExporter(), TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(own))
     Agent.instrument_all(InstrumentationSettings(tracer_provider=provider))
     return own
+
+
+@pytest.fixture()
+def new_run_end_argument(run_spans: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch) -> _InMemorySpanExporter:
+    """pydantic-ai calls its private run-end method with an argument Struct has never seen, as
+    it did from 2.77.0. Returns where the run's spans go."""
+    from pydantic_ai.capabilities.instrumentation import Instrumentation
+
+    installed = Instrumentation._run_span_end_attributes.__struct_original__
+    wrapped = struct_pai._contained_run_end_attributes(lambda self, new, *args: installed(self, *args))
+    monkeypatch.setattr(Instrumentation, "_run_span_end_attributes", lambda self, *args: wrapped(self, "new", *args))
+    return run_spans
 
 
 @pytest.mark.parametrize("way", _WAYS_TO_RUN)
@@ -1837,6 +1842,48 @@ async def test_a_failing_run_end_method_costs_closing_attributes_and_nothing_els
     await _weather_agent().run("Weather in Paris?", metadata=metadata)
     _, after = _named(span_exporter, "invoke_agent assistant")
     assert {*totals, "metadata"} <= set(after.attributes)
+
+
+def test_changed_provider_arguments_keep_the_answer_and_the_platform(
+    run_spans: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pydantic-ai's private provider function has an argument added and the others renamed."""
+    import pydantic_ai._instrumentation as instrumentation
+
+    installed = instrumentation.provider_attributes.__struct_original__
+    wrapped = struct_pai._platform_provider_attributes(lambda name, new, url: installed(name, url))
+    monkeypatch.setattr(
+        instrumentation, "provider_attributes", lambda system, base_url=None: wrapped(system, "new", base_url)
+    )
+    monkeypatch.setattr(FunctionModel, "system", "openai")
+    monkeypatch.setattr(FunctionModel, "base_url", "https://struct-test.openai.azure.com/openai/v1/")
+
+    assert _weather_agent().run_sync("Weather in Paris?").output == "Rainy in Paris."
+
+    chats = _named(run_spans, "chat ")
+    assert [chat.attributes["gen_ai.provider.name"] for chat in chats] == ["azure.ai.openai"] * 2
+
+
+def test_a_renamed_tool_argument_keeps_the_answer_and_the_tool_span(
+    run_spans: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pydantic-ai's private tool-span method no longer takes ``serialize_result``."""
+    from pydantic_ai.capabilities.instrumentation import Instrumentation
+
+    installed = Instrumentation._run_tool_span.__struct_original__
+
+    async def newer(self: Any, *, to_text: Any, **kwargs: Any) -> Any:
+        return await installed(self, serialize_result=to_text, **kwargs)
+
+    wrapped = struct_pai._contained_tool_span(newer)
+
+    def call(self: Any, *, serialize_result: Any, **kwargs: Any) -> Any:
+        return wrapped(self, to_text=serialize_result, **kwargs)
+
+    monkeypatch.setattr(Instrumentation, "_run_tool_span", call)
+
+    assert _weather_agent().run_sync("Weather in Paris?").output == "Rainy in Paris."
+    assert _one(run_spans, "execute_tool get_weather").status.status_code != StatusCode.ERROR
 
 
 @pytest.mark.asyncio

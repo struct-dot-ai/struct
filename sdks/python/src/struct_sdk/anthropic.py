@@ -395,10 +395,10 @@ def _close_hook(original: Any) -> Any:
     stream, so cleanup the host defers (an ExitStack callback) keeps it alive."""
     if inspect.iscoroutinefunction(original):
         @functools.wraps(original)
-        async def aclose(self: Any) -> Any:
+        async def aclose(self: Any, *args: Any, **kwargs: Any) -> Any:
             telemetry = _attached_telemetry(self)
             try:
-                result = await original(self)
+                result = await original(self, *args, **kwargs)
             except BaseException as e:
                 if telemetry is not None:
                     telemetry.end((type(e), e, None))
@@ -409,10 +409,10 @@ def _close_hook(original: Any) -> Any:
         hooked: Any = aclose
     else:
         @functools.wraps(original)
-        def close(self: Any) -> Any:
+        def close(self: Any, *args: Any, **kwargs: Any) -> Any:
             telemetry = _attached_telemetry(self)
             try:
-                result = original(self)
+                result = original(self, *args, **kwargs)
             except BaseException as e:
                 if telemetry is not None:
                     telemetry.end((type(e), e, None))
