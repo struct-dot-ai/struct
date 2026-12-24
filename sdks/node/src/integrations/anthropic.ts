@@ -478,8 +478,20 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     const liveCtx = ctx;
     const storeSnapshot = snapshotStore();
 
-    // The counts Anthropic has reported so far, recorded however the stream ends.
+    // What Anthropic has reported so far, recorded however the stream ends.
     const usage: AnthropicUsage = {};
+    let fallbackModel: string | undefined;
+    const readEvent = (event: {
+      message?: { usage?: AnthropicUsage };
+      usage?: AnthropicUsage;
+      content_block?: { type?: string; to?: { model?: string } };
+    }): void => {
+      updateUsage(usage, event?.message?.usage ?? event?.usage);
+      // Another model takes over here. message_start named the one that declined.
+      if (event?.content_block?.type === "fallback") {
+        fallbackModel = event.content_block.to?.model ?? fallbackModel;
+      }
+    };
     let finalized = false;
     const finalize = (result: ResponseMessage | undefined, err: unknown) => {
       if (finalized) return;
@@ -505,7 +517,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 setChatResponseAttrs(
                   liveSpan,
                   sdk,
-                  { ...result, usage: result.usage && { ...result.usage, ...usage } },
+                  {
+                    ...result,
+                    model: fallbackModel ?? result.model,
+                    usage: result.usage && { ...result.usage, ...usage },
+                  },
                   logger,
                   streamProvider
                 )
@@ -616,11 +632,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         ee.on("streamEvent", (event: unknown, snapshot: unknown) => {
           soFar = snapshot as ResponseMessage;
           safe(
-            () => {
-              const e = event as { message?: ResponseMessage; usage?: AnthropicUsage };
-              updateUsage(usage, e.message?.usage ?? e.usage);
-            },
-            "anthropic.stream.read_usage",
+            () => readEvent(event as Parameters<typeof readEvent>[0]),
+            "anthropic.stream.read_event",
             internalLogger
           );
         });
@@ -919,10 +932,10 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         };
         usage?: AnthropicUsage;
       };
+      readEvent(e);
       if (e?.type === "message_start" && e.message) {
         acc.id = e.message.id;
         acc.model = e.message.model;
-        updateUsage(usage, e.message.usage);
       } else if (e?.type === "content_block_start" && typeof e.index === "number") {
         // Assemble content blocks so the synthesized response carries
         // `content` — without it, setChatResponseAttrs's `if (response.content)`
@@ -944,8 +957,6 @@ export function wrapStream(original: StreamMethod): StreamMethod {
           blocks[e.index] = { type: "text", text: cb.text ?? "" };
         } else if (cb?.type) {
           blocks[e.index] = { type: cb.type };
-          // Another model takes over here. message_start named the one that declined.
-          if (cb.type === "fallback") acc.model = cb.to?.model ?? acc.model;
         }
       } else if (e?.type === "content_block_delta" && typeof e.index === "number") {
         const blocks = (acc.blocks ??= {}) as Record<number, RawBlock>;
@@ -975,7 +986,6 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         }
       } else if (e?.type === "message_delta") {
         if (e.delta?.stop_reason) acc.stopReason = e.delta.stop_reason;
-        updateUsage(usage, e.usage);
       }
     }
 

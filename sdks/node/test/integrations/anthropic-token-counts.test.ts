@@ -224,7 +224,7 @@ describe.each(Object.entries(streams))("Anthropic token counts — %s", (_form, 
 });
 
 describe("Anthropic token counts — a model that declines partway through a stream", () => {
-  it("names the model that answered and counts both", async () => {
+  it.each(Object.entries(streams))("%s names the model that answered and counts both", async (_form, open) => {
     const { spanExporter } = await setupBoth();
     const takeover = { type: "fallback", from: { model: "claude-x" }, to: { model: "claude-fallback" } };
     const events = [
@@ -235,7 +235,7 @@ describe("Anthropic token counts — a model that declines partway through a str
       { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: fallback },
       { type: "message_stop" },
     ];
-    for await (const _ of await streams["create({ stream: true })"](clientFor(events)));
+    for await (const _ of await open(clientFor(events)));
     const [span] = findSpans(spanExporter, "chat claude-x");
     expect(getAttr(span, "gen_ai.response.model")).toBe("claude-fallback");
     expect(counts(span)).toEqual({ input: 5 + 2 + 11, output: 7 });
