@@ -561,6 +561,210 @@ def test_app_logs_exported_with_trace_context(sdk: StructSDK, captured: _Capture
     assert record.severity_text == "INFO"
 
 
+class _FakeDdtraceSpan:
+    def __init__(self, trace_id: int, span_id: int) -> None:
+        self.trace_id, self.span_id = trace_id, span_id
+
+
+def _fake_ddtrace_tracer(monkeypatch: pytest.MonkeyPatch, current: Any, enabled: bool = True) -> None:
+    """ddtrace's global tracer, as `ddtrace.trace.tracer`, with `current` as its current span
+    (or a function that raises)."""
+    _fake_ddtrace(monkeypatch, set())
+    module = types.ModuleType("ddtrace.trace")
+    module.tracer = types.SimpleNamespace(  # type: ignore[attr-defined]
+        enabled=enabled,
+        current_span=current if callable(current) else lambda: current,
+        current_trace_context=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "ddtrace.trace", module)
+
+
+# A 128-bit ddtrace trace id, as ddtrace generates by default, and its current span's id.
+_DD_TRACE_ID = 0x6B20DAE600000000A7DB7471379BCDE3
+_DD_SPAN_ID = 0x90FAE540317F426A
+
+
+@pytest.mark.parametrize("handler", ["root bridge", "get_logging_handler"])
+def test_app_logs_in_a_request_ddtrace_owns_carry_ddtraces_ids(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    handler: str,
+) -> None:
+    # Struct left the framework to ddtrace, so no OpenTelemetry span is current.
+    _fake_ddtrace_tracer(monkeypatch, _FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID))
+    caplog.set_level(logging.DEBUG)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+    if handler == "get_logging_handler":
+        app_logger.propagate = False
+        app_logger.addHandler(sdk.get_logging_handler())
+    try:
+        app_logger.info("payment declined")
+        with trace.get_tracer("host.app").start_as_current_span("charge") as span:
+            app_logger.info("charge retried")
+    finally:
+        app_logger.handlers.clear()
+        app_logger.propagate = True
+    _flush(sdk)
+
+    records = {r.body: r for r in captured.log_records()}
+    declined = records["payment declined"]
+    assert (declined.trace_id, declined.span_id, int(declined.trace_flags)) == (_DD_TRACE_ID, _DD_SPAN_ID, 1)
+    # A current OpenTelemetry span still wins.
+    retried = records["charge retried"]
+    assert (retried.trace_id, retried.span_id) == (
+        span.get_span_context().trace_id, span.get_span_context().span_id,
+    )
+    assert trace.get_current_span() is trace.INVALID_SPAN
+    assert _warnings_or_worse(caplog) == []
+
+
+def test_app_logs_in_a_context_ddtrace_continued_carry_its_ids(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A request continued from another service before ddtrace starts a local span.
+    _fake_ddtrace_tracer(monkeypatch, None)
+    sys.modules["ddtrace.trace"].tracer.current_trace_context = lambda: _FakeDdtraceSpan(  # type: ignore[attr-defined]
+        _DD_TRACE_ID, _DD_SPAN_ID
+    )
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+
+    app_logger.info("payment declined")
+    _flush(sdk)
+
+    record = next(r for r in captured.log_records() if r.body == "payment declined")
+    assert (record.trace_id, record.span_id) == (_DD_TRACE_ID, _DD_SPAN_ID)
+
+
+@pytest.mark.parametrize("handler", ["root bridge", "get_logging_handler"])
+def test_a_translation_failing_inside_ddtraces_context_restores_the_callers_context(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    handler: str,
+) -> None:
+    from opentelemetry import baggage
+
+    current: list[Any] = [_FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID)]
+    _fake_ddtrace_tracer(monkeypatch, lambda: current[0])
+    caplog.set_level(logging.DEBUG)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+    if handler == "get_logging_handler":
+        struct_handler = sdk.get_logging_handler()
+        app_logger.propagate = False
+        app_logger.addHandler(struct_handler)
+    else:
+        assert sdk._full_app is not None
+        struct_handler = sdk._full_app.log_handler
+    inner = struct_handler._inner  # type: ignore[union-attr]
+    translate = inner.emit
+    seen: list[Any] = []
+
+    def fails_once_attached(record: logging.LogRecord) -> None:
+        seen.append(trace.get_current_span().get_span_context().span_id)
+        if len(seen) == 1:
+            raise RuntimeError("translation failed")
+        translate(record)
+
+    monkeypatch.setattr(inner, "emit", fails_once_attached)
+    token = context.attach(baggage.set_baggage("tenant", "acme"))
+    try:
+        before = context.get_current()
+        app_logger.info("payment declined")
+        assert context.get_current() is before
+        assert baggage.get_baggage("tenant") == "acme"
+        current[0] = _FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID + 1)
+        app_logger.info("charge retried")
+    finally:
+        context.detach(token)
+        app_logger.handlers.clear()
+        app_logger.propagate = True
+    _flush(sdk)
+
+    assert seen == [_DD_SPAN_ID, _DD_SPAN_ID + 1]
+    records = {r.body: r for r in captured.log_records()}
+    assert "payment declined" not in records
+    assert (records["charge retried"].trace_id, records["charge retried"].span_id) == (_DD_TRACE_ID, _DD_SPAN_ID + 1)
+    assert _warnings_or_worse(caplog) == []
+
+
+@pytest.mark.parametrize("handler", ["root bridge", "get_logging_handler"])
+def test_a_failing_ddtrace_read_with_a_failing_debug_handler_still_exports_the_record(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, handler: str
+) -> None:
+    from opentelemetry import baggage
+
+    reads: list[Any] = ["raises", _FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID)]
+
+    def current_span() -> Any:
+        span = reads.pop(0)
+        if span == "raises":
+            raise RuntimeError("ddtrace read failed")
+        return span
+
+    _fake_ddtrace_tracer(monkeypatch, current_span)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+    if handler == "get_logging_handler":
+        app_logger.propagate = False
+        app_logger.addHandler(sdk.get_logging_handler())
+    # Struct's own DEBUG diagnostics go to a handler that fails.
+    sdk_logger = logging.getLogger("struct_sdk")
+    level = sdk_logger.level
+    raising = _RaisingHandler(logging.DEBUG)
+    sdk_logger.addHandler(raising)
+    sdk_logger.setLevel(logging.DEBUG)
+    token = context.attach(baggage.set_baggage("tenant", "acme"))
+    try:
+        before = context.get_current()
+        app_logger.info("payment declined")
+        app_logger.info("charge retried")
+        assert context.get_current() is before
+        assert baggage.get_baggage("tenant") == "acme"
+    finally:
+        context.detach(token)
+        sdk_logger.removeHandler(raising)
+        sdk_logger.setLevel(level)
+        app_logger.handlers.clear()
+        app_logger.propagate = True
+    _flush(sdk)
+
+    assert [
+        (r.body, r.trace_id, r.span_id)
+        for r in captured.log_records()
+        if r.body in ("payment declined", "charge retried")
+    ] == [("payment declined", 0, 0), ("charge retried", _DD_TRACE_ID, _DD_SPAN_ID)]
+
+
+@pytest.mark.parametrize(
+    "current, enabled",
+    [(None, True), (_FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID), False), ("raises", True)],
+    ids=["no ddtrace span", "ddtrace tracer disabled", "ddtrace read fails"],
+)
+def test_app_logs_without_a_ddtrace_request_carry_no_ids(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    current: Any, enabled: bool,
+) -> None:
+    def broken() -> Any:
+        raise RuntimeError("broken")
+
+    _fake_ddtrace_tracer(monkeypatch, broken if current == "raises" else current, enabled=enabled)
+    caplog.set_level(logging.DEBUG)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+
+    app_logger.info("payment declined")
+    _flush(sdk)
+
+    record = next(r for r in captured.log_records() if r.body == "payment declined")
+    assert (record.trace_id, record.span_id) == (0, 0)
+    assert _warnings_or_worse(caplog) == []
+
+
 def test_owned_bridge_queues_scalar_logs_without_rebuilding_them(
     sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1800,6 +2004,28 @@ def test_struct_exports_never_carry_the_hosts_otlp_headers(
     assert "orders" in receiver.metric_names
 
 
+@pytest.mark.parametrize("host_compression", ["none", "deflate", "gzip"])
+def test_struct_sends_logs_gzipped_and_other_signals_plain_whatever_the_hosts_otlp_compression(
+    sdk: StructSDK, real_otlp_export: None, monkeypatch: pytest.MonkeyPatch, host_compression: str
+) -> None:
+    receiver = _OtlpReceiver()
+    for name in ("", "TRACES_", "LOGS_", "METRICS_"):
+        monkeypatch.setenv(f"OTEL_EXPORTER_OTLP_{name}COMPRESSION", host_compression)
+    try:
+        sdk.init(ingest_key="pk-test", service_name="checkout-api", endpoint=receiver.endpoint)
+        with trace.get_tracer("host.app").start_as_current_span("charge"):
+            logging.getLogger("tests.app").warning("card declined", extra={"order_id": "ord-1"})
+        metrics.get_meter("host.app").create_counter("orders").add(1)
+        _flush(sdk)
+    finally:
+        receiver.server.shutdown()
+
+    encodings = {(path, headers.get("content-encoding")) for path, headers, _ in receiver.requests}
+    assert encodings == {("/v1/traces", None), ("/v1/logs", "gzip"), ("/v1/metrics", None)}
+    assert all(status == 200 for _, _, status in receiver.requests)
+    assert "card declined" in [lr.body.string_value for lr in receiver.logs]
+
+
 @pytest.mark.parametrize("compression", ["gzip", "deflate", "none"])
 def test_log_export_uses_its_configured_compression(
     real_otlp_export: None, monkeypatch: pytest.MonkeyPatch, compression: str
@@ -1848,8 +2074,8 @@ def test_log_export_uses_its_configured_compression(
 
 class _OtlpReceiver:
     """Local OTLP/HTTP endpoint that decodes what Struct's exporters send and,
-    like struct-ingest, answers 415 without a protobuf Content-Type. Struct
-    never compresses, so any Content-Encoding is refused too."""
+    like struct-ingest, answers 415 without a protobuf Content-Type. It reads
+    gzip bodies and refuses any other Content-Encoding."""
 
     def __init__(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2854,6 +3080,195 @@ def test_ddtrace_imported_without_patching_changes_nothing(
     _init(sdk)
 
     assert RequestsInstrumentor().is_instrumented_by_opentelemetry
+
+
+def _ddtrace_bootstrapping(monkeypatch: pytest.MonkeyPatch, patched: set[str]) -> Any:
+    """ddtrace-run's bootstrap while it imports the next sitecustomize (opentelemetry-instrument's,
+    which starts Struct): nothing is patched yet and the bootstrap module has no ``loaded``.
+    The returned function is ddtrace's post-preload step: it patches, then runs what was registered."""
+    _fake_ddtrace(monkeypatch, patched)
+    patched_now: set[str] = set()
+    sys.modules["ddtrace._monkey"]._get_patched_modules = lambda: set(patched_now)  # type: ignore[attr-defined]
+    bootstrap = types.ModuleType("ddtrace.bootstrap.sitecustomize")
+    preload = types.ModuleType("ddtrace.bootstrap.preload")
+    post_preload: list[Any] = []
+    preload.register_post_preload = post_preload.append  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ddtrace.bootstrap.sitecustomize", bootstrap)
+    monkeypatch.setitem(sys.modules, "ddtrace.bootstrap.preload", preload)
+
+    def finish_bootstrap() -> None:
+        patched_now.update(patched)
+        bootstrap.loaded = True  # type: ignore[attr-defined]
+        for run in post_preload:
+            run()
+
+    return finish_bootstrap
+
+
+def test_a_start_inside_ddtrace_run_bootstrap_leaves_what_ddtrace_patches_after_it(
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from opentelemetry.instrumentation.starlette import StarletteInstrumentor
+
+    # `opentelemetry-instrument ddtrace-run app` starts Struct before ddtrace patches anything.
+    finish_bootstrap = _ddtrace_bootstrapping(monkeypatch, {"requests", "fastapi", "openai"})
+    monkeypatch.setattr(_auto, "_genai_installed", lambda name: name == "openai")
+    caplog.set_level(logging.DEBUG)
+    import openai  # noqa: F401 — imported by the app, so an owned GenAI patch would apply at once
+
+    _init(sdk)
+
+    assert trace.get_tracer_provider() is sdk._tracer_provider
+    assert not StarletteInstrumentor().is_instrumented_by_opentelemetry
+    assert "openai" not in _patched_integrations
+
+    finish_bootstrap()
+
+    assert not RequestsInstrumentor().is_instrumented_by_opentelemetry
+    assert not FastAPIInstrumentor().is_instrumented_by_opentelemetry
+    assert StarletteInstrumentor().is_instrumented_by_opentelemetry
+    assert "openai" not in _patched_integrations
+    notes = [r.getMessage() for r in caplog.records if r.name == "struct_sdk.auto" and r.levelno == logging.INFO]
+    assert [n for n in notes if "left" in n and "ddtrace" in n] == [
+        "Struct left fastapi, requests, urllib3 to Datadog ddtrace, which instruments them or the "
+        "clients above them, to avoid duplicate spans and conflicting trace headers."
+    ]
+    assert [r.getMessage() for r in _warnings_or_worse(caplog)] == [
+        "Struct left openai to Datadog ddtrace: in full-app mode Struct records no model spans for them. "
+        "Pass auto_instrument=False to keep Struct's AI spans alongside ddtrace."
+    ]
+
+
+def test_an_unowned_ai_library_imported_before_init_inside_ddtrace_run_bootstrap_is_patched_after_it(
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    import struct_sdk.openai as struct_openai
+
+    from ._loopback import LoopbackServer
+
+    # ddtrace will patch requests, not openai; the app imported openai before Struct started.
+    finish_bootstrap = _ddtrace_bootstrapping(monkeypatch, {"requests"})
+    caplog.set_level(logging.DEBUG)
+    import openai
+
+    struct_openai.unpatch()  # an earlier test's SDK may have wrapped it
+
+    later: list[str] = []
+    _init(sdk)
+    sys.modules["ddtrace.bootstrap.preload"].register_post_preload(lambda: later.append("ddtrace's next step"))  # type: ignore[attr-defined]
+    create = lambda: openai.resources.chat.completions.Completions.create  # noqa: E731
+    assert "openai" not in _patched_integrations
+    assert not getattr(create(), "__struct_wrapped__", False)
+
+    finish_bootstrap()
+
+    assert "openai" in _patched_integrations
+    assert getattr(create(), "__struct_wrapped__", False)
+    assert not getattr(getattr(create(), "__wrapped__", None), "__struct_wrapped__", False)
+    assert later == ["ddtrace's next step"]
+    assert sdk._tracer_provider is not None
+    exporter = InMemorySpanExporter()
+    sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    reply = json.dumps(
+        {
+            "id": "chatcmpl-synthetic", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        }
+    ).encode()
+    server = LoopbackServer(answer=reply)
+    try:
+        client = openai.OpenAI(base_url=server.url, api_key="sk-test", max_retries=0)
+        with sdk._tracer_provider.get_tracer("tests.app").start_as_current_span("app.work") as app_span:
+            response = client.chat.completions.create(
+                model="gpt-4o-mini", messages=[{"role": "user", "content": "synthetic ping"}]
+            )
+    finally:
+        server.close()
+        struct_openai.unpatch()
+
+    assert response.choices[0].message.content == "pong"
+    [chat] = [s for s in exporter.get_finished_spans() if s.name != "app.work"]
+    assert chat.name == "chat gpt-4o-mini"
+    assert chat.parent is not None and chat.parent.span_id == app_span.get_span_context().span_id
+    attributes = dict(chat.attributes or {})
+    assert attributes["gen_ai.provider.name"] == "openai"
+    assert not {"gen_ai.input.messages", "gen_ai.output.messages"} & set(attributes)
+    assert _warnings_or_worse(caplog) == []
+
+
+def test_ai_only_mode_inside_ddtrace_run_bootstrap_patches_at_init(
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ddtrace_bootstrapping(monkeypatch, {"openai"})
+    import openai  # noqa: F401
+
+    _init(sdk, auto_instrument=False)
+
+    assert "openai" in _patched_integrations
+
+
+def test_shutting_down_inside_ddtrace_run_bootstrap_leaves_nothing_patched_after_it(
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from opentelemetry.instrumentation.starlette import StarletteInstrumentor
+
+    # A sitecustomize starts Struct and shuts it down; then a library ddtrace does not own is
+    # imported, all before ddtrace's post-preload step.
+    finish_bootstrap = _ddtrace_bootstrapping(monkeypatch, {"requests"})
+    caplog.set_level(logging.DEBUG)
+    later: list[str] = []
+    _init(sdk)
+    sys.modules["ddtrace.bootstrap.preload"].register_post_preload(lambda: later.append("ddtrace's next step"))  # type: ignore[attr-defined]
+    sdk.shutdown()
+    import anthropic  # noqa: F401 — loaded, so a GenAI patch would apply at once
+
+    finish_bootstrap()
+
+    assert "anthropic" not in _patched_integrations
+    assert not StarletteInstrumentor().is_instrumented_by_opentelemetry
+    assert later == ["ddtrace's next step"]
+    assert _warnings_or_worse(caplog) == []
+
+
+class _RaisingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise RuntimeError("the app's log handler failed")
+
+
+@pytest.mark.parametrize("error", [RuntimeError, SystemExit, KeyboardInterrupt])
+@pytest.mark.parametrize("log_handler_fails", [False, True], ids=["logs", "log-handler-fails"])
+def test_a_failure_after_ddtrace_run_bootstrap_stays_out_of_ddtrace(
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    error: type[BaseException], log_handler_fails: bool,
+) -> None:
+    # ddtrace runs the post-preload steps inside its bootstrap: an exception there would make it
+    # log "error configuring Datadog tracing" and skip the steps after Struct's.
+    finish_bootstrap = _ddtrace_bootstrapping(monkeypatch, {"requests"})
+    later: list[str] = []
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise error("broken")
+
+    monkeypatch.setattr(_auto, "_instrument_libraries", broken)
+    monkeypatch.setattr(StructSDK, "_patch_genai", broken)
+    caplog.set_level(logging.DEBUG)
+
+    _init(sdk)
+    sys.modules["ddtrace.bootstrap.preload"].register_post_preload(lambda: later.append("ddtrace's next step"))  # type: ignore[attr-defined]
+    raising = _RaisingHandler()
+    if log_handler_fails:
+        logging.getLogger("struct_sdk").addHandler(raising)
+    try:
+        finish_bootstrap()
+    finally:
+        logging.getLogger("struct_sdk").removeHandler(raising)
+
+    assert later == ["ddtrace's next step"]
+    assert _warnings_or_worse(caplog) == []
 
 
 def _ddtrace_set_up_otel(monkeypatch: pytest.MonkeyPatch, logs: bool, metrics_: bool) -> tuple[LoggerProvider, Any]:

@@ -114,7 +114,9 @@ returned signal filters and add a resource filter like `resource.container_app` 
 - Health: query `log.event_name = 'struct.observations.health'` in scope. Read `reason` (for example
   `target_pending` or `incompatible`), `code` and `observation_id` under `struct.observations`.
   Take the latest `process_sequence` per `stream_id` and `condition_key`. A `recovered` report
-  clears the condition. Exercise the function and read its output to confirm delivery.
+  clears the condition. Verify and preview status include `detailCode` and `detail` when a
+  `struct.observations.health.detail` record matches all three values. Exercise the function
+  and read its output to confirm delivery.
 
 ## When it is refused
 

@@ -1,8 +1,11 @@
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import type { ClientRequest } from "node:http";
 import { trace } from "@opentelemetry/api";
 import type { LogRecord } from "@opentelemetry/api-logs";
 import { LoggerProvider } from "@opentelemetry/sdk-logs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { StructSDK, structLogRecordProcessor } from "../src/index.js";
+import { Health, type HealthLogger } from "../src/observations/runtime/health.js";
 import { decodeLogs, itemsOf, OtlpSink } from "./helpers/otlp-sink.js";
 
 const settings = { ingestKey: "local", instrumentations: false, observations: false, consoleCapture: true } as const;
@@ -130,6 +133,47 @@ it("uses only the selected logger's text and field filters, without taking its l
   } finally {
     await loggerProvider.shutdown();
   }
+});
+
+it("keeps lines printed by health sends, retries, flushes and cutoffs out of the app's logs", async () => {
+  const printed = vi.fn();
+  console.info = printed;
+  const emit = vi.fn();
+  open({ getLogger: () => ({ emit, enabled: () => true }) });
+  const sender = new StructSDK();
+  instances.push(sender);
+  sender.init({ ...settings, consoleCapture: false, endpoint: sink.endpoint });
+  const health = new Health(() => (sender as unknown as { _healthLogger(): HealthLogger })._healthLogger());
+  let stage = "send";
+  const requested = (message: unknown) => {
+    const at = stage;
+    console.info(at);
+    (message as { request: ClientRequest }).request.once("error", () => console.info(at + " cut off"));
+  };
+  subscribe("http.client.request.start", requested);
+  try {
+    sink.setThen("503:1");
+    health.report("configuration", "http_503", "configuration_unavailable");
+    health.collect();
+    await sink.waitFor("/v1/logs");
+    stage = "retry";
+    sink.setThen("ok");
+    await sink.waitFor("/v1/logs", 2);
+    await sender.flush();
+    stage = "flush";
+    sink.setThen("hang");
+    health.recover("configuration");
+    health.collect();
+    await sender.flush(100);
+    await sink.waitFor("/v1/logs", 3);
+    await sender.shutdown(50);
+    await vi.waitFor(() => expect(printed).toHaveBeenCalledWith("flush cut off"));
+    console.info("app line");
+  } finally {
+    unsubscribe("http.client.request.start", requested);
+  }
+  expect(printed.mock.calls.flat()).toEqual(["send", "retry", "flush", "flush cut off", "app line"]);
+  expect(emit.mock.calls.map(([record]) => record.body)).toEqual(["app line"]);
 });
 
 it("does not invent a log route when only a tracer is supplied", async () => {

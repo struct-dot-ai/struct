@@ -145,7 +145,7 @@ pub(crate) async fn admit(
 
 /// Whether an update changes nothing but the groups the monitor sends to: every field it sends is
 /// `notificationGroupIds` or `deliveryConfigs`, and its delivery configs are none (a direct
-/// delivery is more).
+/// delivery is more). `expectedUpdatedAt` changes nothing; it only refuses a stale update.
 pub(crate) fn changes_only_groups(update: &UpdateMonitor) -> bool {
     let UpdateMonitor {
         name,
@@ -166,6 +166,7 @@ pub(crate) fn changes_only_groups(update: &UpdateMonitor) -> bool {
         no_data_behavior,
         no_data_threshold_seconds,
         group_expiry_seconds,
+        expected_updated_at: _,
     } = update;
     name.is_none()
         && description.is_none()

@@ -1,12 +1,13 @@
-//! A preview's counts so far, per output and per process, and the SDK health that says a process
-//! could not install it, read from ClickHouse.
+//! A preview's counts so far, per output and per process, each process's coverage from its call
+//! counts, and the SDK health that says a process could not install it, read from ClickHouse.
 //!
 //! Two reads run at once, as the hosted service sends them, in the telemetry reader's read scope
 //! (struct-ql's `ReadScope::single` of the reader's database, for one installation's tables): the
 //! preview's counter points in `metrics_sum`, and the SDK health records in `logs`. Each is the
 //! hosted statement with the scope's database where it names `default`, with no setting that names
 //! a share of the tables (a reader whose scope has a share sends its setting with every read), and
-//! with the same parameters and `max_execution_time`.
+//! with the same parameters and `max_execution_time`, and `readonly` 2, which the hosted client
+//! sends with a read that sets none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration as StdDuration;
@@ -16,13 +17,15 @@ use serde::Serialize;
 use struct_ql::scope::ReadScope;
 use struct_ql::{ParamValue, ReadRequest, Row, RowValue, SettingValue};
 
+use super::drafts::PREVIEW_OBSERVATION_PREFIX;
 use super::encoding::python_strip;
 use super::error::{Failure, ObservationError};
 use super::preview::{
-    parse_preview_id, preview_observation_id, LATE_DATA_GRACE, OBSERVATION_ATTRIBUTE,
-    OUTPUT_ATTRIBUTE, PREVIEW_ID_ATTRIBUTE, PREVIEW_METRIC, STOP_PICKUP,
+    parse_preview_id, preview_member, preview_observation_id, LATE_DATA_GRACE,
+    OBSERVATION_ATTRIBUTE, OUTPUT_ATTRIBUTE, PREVIEW_ID_ATTRIBUTE, PREVIEW_METRIC, STOP_PICKUP,
 };
 use super::service::Observations;
+use super::verify::{HealthDetail, DETAIL_EVENT};
 use crate::error::ApiError;
 use crate::store::telemetry::Telemetry;
 use crate::time::{serialize_datetime, serialize_optional_datetime, Clock};
@@ -42,7 +45,7 @@ const RESOLVED_HEALTH_REASONS: [&str; 3] = ["recovered", "stopped", "expired"];
 pub const TRUNCATED_NOTE: &str =
     "A preview read exceeded 10,000 rows: counts or health may be partial, and the result \
      cannot become final. Preview fewer Observations or a narrower target.";
-pub const NOTES: [&str; 4] = [
+pub const NOTES: [&str; 5] = [
     "Counts are an upper bound: a counter fires when the hook and its when conditions match, even where the real \
      output would be dropped (missing required fields, unavailable metric values or attributes, negative counter or \
      histogram values). A counter copy cannot detect output capability problems.",
@@ -50,7 +53,11 @@ pub const NOTES: [&str; 4] = [
      exported points depend on series per 60-second collection, which preview does not read.",
     "Each process's rate is its matches over publication to its latest collection, capped at the end: a process that \
      installed late reads low, one that missed endOverlay reads high.",
-    "Processes that installed the preview but saw no match send nothing, so the installed count is unknown.",
+    "A process's coverage is counted when it matched, reported_zero when its call counts arrived but no matches did, \
+     and unknown otherwise. Processes that never ran a previewed hook send nothing and are not listed, nor are those \
+     whose call counter the compiler refused and saw no match.",
+    "A reported_zero process may have matched: its match points may have been lost while its call points arrived, \
+     or its counting copy may have failed to install while its call counter did (see unavailable).",
 ];
 
 // ── Answers ──
@@ -67,7 +74,7 @@ pub struct ObservationPreviewRate {
     pub processes: i64,
 }
 
-/// One process's counts.
+/// One process's counts and coverage.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObservationPreviewProcess {
@@ -78,6 +85,21 @@ pub struct ObservationPreviewProcess {
     pub window_seconds: f64,
     #[serde(serialize_with = "serialize_datetime")]
     pub last_collection_at: DateTime<Utc>,
+    /// Calls of previewed hooks the process counted, whatever their conditions said.
+    pub calls: i64,
+    /// `counted` with matches, `reported_zero` with calls and no matches, else `unknown`.
+    pub coverage: &'static str,
+}
+
+/// How many listed processes are in each coverage state, and how many SDK streams' health records
+/// say a preview Observation could not install.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservationPreviewCoverage {
+    pub counted: usize,
+    pub reported_zero: usize,
+    pub unknown: usize,
+    pub unavailable: usize,
 }
 
 /// A process reported that a preview Observation could not install: unavailable, never zero.
@@ -88,6 +110,8 @@ pub struct ObservationPreviewUnavailable {
     pub observation_id: Option<String>,
     pub reason: String,
     pub code: Option<String>,
+    #[serde(flatten)]
+    pub detail: Option<HealthDetail>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +135,7 @@ pub struct ObservationPreviewStatus {
     pub processes_reporting: usize,
     pub outputs: Vec<ObservationPreviewRate>,
     pub processes: Vec<ObservationPreviewProcess>,
+    pub coverage: ObservationPreviewCoverage,
     pub unavailable: Vec<ObservationPreviewUnavailable>,
     pub notes: Vec<&'static str>,
 }
@@ -126,7 +151,7 @@ fn telemetry_unavailable() -> ObservationError {
 // ── The reads ──
 
 /// The counter points of one preview in one service, per process and output, read from `scope`'s
-/// `metrics_sum`.
+/// `metrics_sum`. A call counter's points come back under its call Observation's reserved ID.
 pub fn counts_sql(scope: &ReadScope) -> String {
     let table = scope.table("metrics_sum");
     format!(
@@ -153,7 +178,7 @@ pub fn health_sql(scope: &ReadScope) -> String {
     let table = scope.table("logs");
     format!(
         "\nSELECT toString(Timestamp) AS timestamp, EventName AS event, LogAttributes AS attributes\n\
-         FROM {table}\nWHERE EventName IN ('{CONDITION_EVENT}', '{REPRESENTATIVE_EVENT}')\n  \
+         FROM {table}\nWHERE EventName IN ('{CONDITION_EVENT}', '{REPRESENTATIVE_EVENT}', '{DETAIL_EVENT}')\n  \
          AND ServiceName = {{service:String}}\n  AND (\n      \
          ResourceAttributes['deployment.environment.name'] = {{environment:String}}\n      OR (\n          \
          ScopeName = 'struct-sdk.observations'\n          \
@@ -164,6 +189,7 @@ pub fn health_sql(scope: &ReadScope) -> String {
          AND Timestamp >= fromUnixTimestamp64Milli({{start_ms:Int64}})\n  \
          AND Timestamp <= fromUnixTimestamp64Milli({{cutoff_ms:Int64}})\n  AND (\n    \
          startsWith(LogAttributes['struct.observations.observation_id'], {{prefix:String}})\n    \
+         OR (EventName = '{DETAIL_EVENT}' AND startsWith(LogAttributes['struct.observations.condition_key'], concat('binding:', {{prefix:String}})))\n    \
          OR (EventName = '{CONDITION_EVENT}' AND LogAttributes['struct.observations.observation_id'] = '')\n  )\n\
          ORDER BY Timestamp DESC\nLIMIT {}\n",
         MAX_ROWS + 1
@@ -205,10 +231,14 @@ async fn read_both(
     };
     let reader = telemetry.reader.as_ref();
     let scope = telemetry.scope();
-    let settings = vec![(
-        "max_execution_time".to_owned(),
-        SettingValue::Int(QUERY_SECONDS),
-    )];
+    let settings = vec![
+        (
+            "max_execution_time".to_owned(),
+            SettingValue::Int(QUERY_SECONDS),
+        ),
+        // ClickHouse stops a read whose connection closes only when the read is read-only.
+        ("readonly".to_owned(), SettingValue::Int(2)),
+    ];
     let counts = ReadRequest {
         sql: counts_sql(scope),
         parameters: parameters.clone(),
@@ -399,24 +429,36 @@ fn fold_active_health_issues(
 
 /// The preview Observations an active condition names: directly, or as a whole-slice
 /// condition's representatives at the condition's latest process sequence. A whole-slice
-/// condition naming none of them is listed with no Observation: it may hold one unnamed.
+/// condition naming none of them is listed with no Observation: it may hold one unnamed. A call
+/// counter is listed as its source Observation, whose hook it shares.
 fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavailable> {
     let mut representatives: HashMap<(String, String, i128), Vec<String>> = HashMap::new();
-    for row in rows.iter().filter(|row| row.event == REPRESENTATIVE_EVENT) {
+    let mut details = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| matches!(row.event.as_str(), REPRESENTATIVE_EVENT | DETAIL_EVENT))
+    {
         let get = |key: &str| row.attributes.get(key).cloned().unwrap_or_default();
-        let observation_id = get("struct.observations.observation_id");
         let Some(sequence) = python_int(&get("struct.observations.process_sequence")) else {
             continue;
         };
+        let key = (
+            get("struct.observations.stream_id"),
+            get("struct.observations.condition_key"),
+            sequence,
+        );
+        if row.event == DETAIL_EVENT {
+            if let Some(detail) = HealthDetail::read(get) {
+                details.insert(key, detail);
+            }
+            continue;
+        }
+        let observation_id = get("struct.observations.observation_id");
         if observation_id.starts_with(prefix) {
             representatives
-                .entry((
-                    get("struct.observations.stream_id"),
-                    get("struct.observations.condition_key"),
-                    sequence,
-                ))
+                .entry(key)
                 .or_default()
-                .push(observation_id);
+                .push(preview_member(&observation_id, prefix));
         }
     }
     let conditions: Vec<&HealthRow> = rows
@@ -424,16 +466,29 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
         .filter(|row| row.event == CONDITION_EVENT)
         .collect();
     let (process_issues, by_observation) = fold_active_health_issues(&conditions);
-    let mut found: BTreeSet<(String, String, String, Option<String>)> = BTreeSet::new();
+    let mut found = BTreeMap::new();
+    let mut add = |id: String, issue: &HealthIssue| {
+        let detail = details.get(&(
+            issue.stream_id.clone(),
+            issue.condition_key.clone(),
+            issue.process_sequence,
+        ));
+        let entry = found
+            .entry((
+                id,
+                issue.stream_id.clone(),
+                issue.reason.clone(),
+                issue.code.clone(),
+            ))
+            .or_insert(None);
+        if entry.is_none() {
+            *entry = detail.cloned();
+        }
+    };
     for (observation_id, issues) in &by_observation {
         if observation_id.starts_with(prefix) {
             for issue in issues {
-                found.insert((
-                    observation_id.clone(),
-                    issue.stream_id.clone(),
-                    issue.reason.clone(),
-                    issue.code.clone(),
-                ));
+                add(preview_member(observation_id, prefix), issue);
             }
         }
     }
@@ -448,12 +503,7 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
             _ => vec![String::new()],
         };
         for observation_id in named {
-            found.insert((
-                observation_id,
-                issue.stream_id.clone(),
-                issue.reason.clone(),
-                issue.code.clone(),
-            ));
+            add(observation_id, issue);
         }
     }
     // Ordered by Observation, stream and reason, as the hosted service orders them; then by code,
@@ -461,7 +511,7 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
     found
         .into_iter()
         .map(
-            |(observation_id, stream_id, reason, code)| ObservationPreviewUnavailable {
+            |((observation_id, stream_id, reason, code), detail)| ObservationPreviewUnavailable {
                 stream_id,
                 observation_id: Some(
                     observation_id
@@ -472,6 +522,7 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
                 .filter(|id| !id.is_empty()),
                 reason,
                 code,
+                detail,
             },
         )
         .collect()
@@ -507,9 +558,22 @@ struct Process {
     service_name: String,
     instance_id: String,
     matches: i64,
+    calls: i64,
     last: DateTime<Utc>,
     started: DateTime<Utc>,
     rows: Vec<(String, String, i64)>,
+}
+
+/// A process's coverage: `counted` with matches, `reported_zero` when its call points arrived and
+/// no matches did, else `unknown`.
+fn coverage(matches: i64, calls: i64) -> &'static str {
+    if matches > 0 {
+        "counted"
+    } else if calls > 0 {
+        "reported_zero"
+    } else {
+        "unknown"
+    }
 }
 
 fn unreadable_rows(what: &str) -> Failure {
@@ -589,6 +653,7 @@ impl Observations {
                     service_name: key.0.clone(),
                     instance_id: key.1.clone(),
                     matches: 0,
+                    calls: 0,
                     last,
                     started,
                     rows: Vec::new(),
@@ -598,10 +663,15 @@ impl Observations {
             let process = &mut processes[at];
             process.last = process.last.max(last);
             process.started = process.started.max(started);
-            process.matches += matches;
-            process
-                .rows
-                .push((text(row, "observation_id"), text(row, "output"), matches));
+            let observation_id = text(row, "observation_id");
+            if observation_id.starts_with(PREVIEW_OBSERVATION_PREFIX) {
+                process.calls += matches;
+            } else {
+                process.matches += matches;
+                process
+                    .rows
+                    .push((observation_id, text(row, "output"), matches));
+            }
         }
         let mut outputs: BTreeMap<(String, String), (i64, f64, i64)> = BTreeMap::new();
         let mut views = Vec::new();
@@ -615,6 +685,8 @@ impl Observations {
                 matches_per_second: process.matches as f64 / window,
                 window_seconds: window,
                 last_collection_at: process.last,
+                calls: process.calls,
+                coverage: coverage(process.matches, process.calls),
             });
             for (observation_id, output, matches) in &process.rows {
                 let total = outputs
@@ -645,6 +717,18 @@ impl Observations {
             (a.service_name.as_str(), a.instance_id.as_str())
                 .cmp(&(b.service_name.as_str(), b.instance_id.as_str()))
         });
+        let unavailable = unavailable(&health, &prefix);
+        let count = |state: &str| views.iter().filter(|view| view.coverage == state).count();
+        let coverage = ObservationPreviewCoverage {
+            counted: count("counted"),
+            reported_zero: count("reported_zero"),
+            unknown: count("unknown"),
+            unavailable: unavailable
+                .iter()
+                .map(|item| item.stream_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len(),
+        };
         Ok(ObservationPreviewStatus {
             preview_id: preview_id.to_owned(),
             draft_id,
@@ -677,7 +761,8 @@ impl Observations {
                 })
                 .collect(),
             processes: views,
-            unavailable: unavailable(&health, &prefix),
+            coverage,
+            unavailable,
             notes: if complete {
                 NOTES.to_vec()
             } else {
@@ -771,6 +856,7 @@ mod tests {
         let plain = ReadScope::single("previews");
         assert!(counts_sql(&plain).contains("\nFROM previews.metrics_sum\n"));
         assert!(health_sql(&plain).contains("\nFROM previews.logs\n"));
+        assert!(health_sql(&plain).contains("EventName = 'struct.observations.health.detail' AND startsWith(LogAttributes['struct.observations.condition_key'], concat('binding:', {prefix:String}))"));
         let quoted = ReadScope::single("struct-telemetry");
         assert!(counts_sql(&quoted).contains("\nFROM `struct-telemetry`.metrics_sum\n"));
         assert!(health_sql(&quoted).contains("\nFROM `struct-telemetry`.logs\n"));
@@ -787,7 +873,22 @@ mod tests {
     #[test]
     fn a_condition_names_a_preview_observation_directly_or_through_representatives() {
         let prefix = "observation_preview.d.1.";
+        let detail = |stream, key, sequence| {
+            health(
+                DETAIL_EVENT,
+                "",
+                &[
+                    ("struct.observations.stream_id", stream),
+                    ("struct.observations.condition_key", key),
+                    ("struct.observations.process_sequence", sequence),
+                    ("struct.observations.detail_code", "missing_argument"),
+                    ("struct.observations.detail", "No order_id argument"),
+                ],
+            )
+        };
         let rows = vec![
+            detail("s2", "k2", "7"),
+            detail("s1", "k1", "1"),
             // Directly, at sequence 2; the older sequence 1 is folded away.
             health(
                 CONDITION_EVENT,
@@ -886,6 +987,12 @@ mod tests {
             ]
         );
         assert_eq!(found[1].code.as_deref(), Some("c1"));
+        assert!(found[0].detail.is_none());
+        assert!(found[1].detail.is_none());
+        assert_eq!(
+            found[2].detail.as_ref().unwrap().detail,
+            "No order_id argument"
+        );
     }
 
     #[test]

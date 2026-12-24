@@ -413,6 +413,27 @@ describe.skipIf(!loadSupported)('combined Node startup', () => {
     }
   );
 
+  it.each(['--require', '--import'])('lets an idle app drain while a health retry waits with %s', async (flag) => {
+    const receiver = await OtlpSink.start({ then: '503:45' });
+    const app = run([flag, start, '-e', `
+      let idle;
+      process.stdin.once('end', () => { idle = Date.now(); }).resume();
+      process.once('beforeExit', () => process.stdout.write(String(Date.now() - idle)));
+    `], { ...localScope, STRUCT_OBSERVATIONS: 'on', STRUCT_API_URL: receiver.endpoint,
+      STRUCT_INGEST_URL: receiver.endpoint, STRUCT_INGEST_KEY: 'sk-v1.synthetic.test' });
+    try {
+      const [post] = await receiver.waitFor('/v1/logs');
+      expect(itemsOf(decodeLogs(post!.body))[0]?.eventName).toBe('struct.observations.health');
+      app.child.stdin?.end();
+      const ended = performance.now();
+      expect(Number((await app).stdout)).toBeLessThan(1200);
+      expect(performance.now() - ended).toBeLessThan(4000);
+      expect(receiver.to('/v1/logs')).toHaveLength(1);
+    } finally {
+      await receiver.close();
+    }
+  });
+
   it.each([
     { key: 'sk-v1.synthetic.test', message: 'STRUCT_API_URL' },
     { key: 'pk-unsigned-test', message: 'observations:read' },

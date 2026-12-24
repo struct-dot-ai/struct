@@ -10,11 +10,12 @@ The web app in `web/` is a single-page app for one Struct server: `web/ui` holds
 ([SERVER-9](server.md)); `pnpm dev` and `pnpm preview` in `web/app` serve it on `127.0.0.1` and
 proxy `/api` to `STRUCT_API_URL`, or to `http://127.0.0.1:8080`. Its pages are `/services`,
 `/services/:serviceName`, `/dashboards`, `/dashboards/:dashboardId`, `/explore`, `/monitors`,
-`/monitors/new`, `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/monitors/synthetics/new`,
+`/monitors/new`, `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/monitors/slos/new`,
+`/monitors/slos/:sloId`, `/monitors/slos/:sloId/edit`, `/monitors/synthetics/new`,
 `/monitors/synthetics/:checkId/edit`, `/observations`, `/observations/history`,
-`/observations/:scopeId/:observationId`, `/members`, `/device`, `/join`, `/reset-password`,
-`/scrape-endpoints` and `/scrape-endpoints/new`; `/explore/spans` opens Explore. It sends no
-telemetry.
+`/observations/:scopeId/:observationId`, `/members`, `/settings`, `/settings/scrape-endpoints/new`,
+`/device`, `/join` and `/reset-password`; `/explore/spans` opens Explore, and `/scrape-endpoints`
+and `/scrape-endpoints/new` open their Settings addresses. It sends no telemetry.
 
 ## WEB-1 — People sign in with an account; the administrator key only makes the first one
 
@@ -28,7 +29,8 @@ token, in the page's memory; nothing writes a key, password or token to `localSt
 dashboard when one is set and the person may read it, else goes on to `/services`. A refused
 sign-in shows the server's message; a page or JSON that is not Struct's says `The server at /api
 did not answer as a Struct server.`; no answer or a redirect says `Could not reach the Struct
-server. Try again.` The account menu names the person, else their email, never their id.
+server. Try again.` The account menu names the person, else their email, never their id. Its
+**Appearance** item picks Light, Dark or System, kept by this browser.
 
 Verified by: [App.test.tsx](../../web/app/src/App.test.tsx)
 
@@ -85,7 +87,10 @@ Verified by: [ServicePage.test.tsx](../../web/app/src/services/ServicePage.test.
 
 Monitors, their history and their forms, and the Observation catalog, history and details read and
 change through the same API routes the CLI uses, as the signed-in person. Controls their role may
-not use are not offered, and a route the server refuses shows its message.
+not use are not offered, and a route the server refuses shows its message. A person without the
+admin role sees an existing monitor's form read only, saying `You can see monitors but not change
+them.`, and the form reads no presets or notification groups for them; the new monitor form says
+`Only an admin can set up monitors.`
 
 See [ObservationsPage.test.tsx](../../web/app/src/observations/ObservationsPage.test.tsx) for the
 Observation pages.
@@ -101,7 +106,7 @@ access filters in the link, and pages with Next and Previous. A row opens its da
 deletes it. The viewer shows the dashboard's tabs, sections and panels over the time range and
 variables in the link, with auto refresh, version history and restore, Edit in Explore, and
 editing and arranging panels. Time charts mark monitor firings; deploy marks are not shown. An SLO
-panel links to no SLO page. Folders, the home dashboard, access changes and deletion use routes
+panel links to its SLO page (WEB-15). Folders, the home dashboard, access changes and deletion use routes
 that need the admin role; a person the server refuses lists dashboards without folders or the
 home mark, and a refused change shows the server's message. A list that fails before any rows
 were read shows its error with Try again; a refresh that fails keeps the rows read.
@@ -157,17 +162,23 @@ Accepting signs the person in.
 
 Verified by: [Accounts.test.tsx](../../web/app/src/accounts/Accounts.test.tsx)
 
-## WEB-13 — Scrape endpoints: admin role only, and tested before they are added
+## WEB-13 — Settings → Ingestion: scrape endpoints, admin role only, tested before they are added
 
-For a signed-in person with the admin role, the sidebar's Setup group opens `/scrape-endpoints`: the
-endpoints from `GET /api/metric-scrape-endpoints`, read again every minute, each with its preset,
+For a signed-in person with the admin role, the Settings gear in the sidebar's foot opens
+`/settings`, laid out as Struct's hosted Settings: tabs over a reading column, the open tab in the
+link's `?tab=`. Its Ingestion tab (`/settings?tab=ingestion`, which a link naming no tab also
+opens) holds the Scrape endpoints card from the shared `web/ui` ingestion pages, which the hosted
+app renders too. The card lists the endpoints from `GET /api/metric-scrape-endpoints`, read again
+every minute, each with its preset,
 its last scrape and its state (Off, No scrape yet, Failing with the last error, or OK with its
 sample count). An endpoint's name is the `service.name` of everything it scrapes, so each name links
 to `/services/:serviceName`. Turn on and Turn off send `PATCH` with `enabled`; Remove asks first,
-then sends `DELETE`. **Add endpoint** opens `/scrape-endpoints/new`, which reads the presets, asks
-only for what the chosen preset needs, and sends `POST /api/metric-scrape-endpoints/test` before
-`POST /api/metric-scrape-endpoints`: an endpoint whose test scrape failed is not added. A password
-or token goes only in those two requests and is never shown again.
+then sends `DELETE`. **Add endpoint** opens `/settings/scrape-endpoints/new`, which reads the
+presets, asks only for what the chosen preset needs, and sends
+`POST /api/metric-scrape-endpoints/test` before `POST /api/metric-scrape-endpoints`: an endpoint
+whose test scrape failed is not added. A password or token goes only in those two requests and is
+never shown again. Other roles see no Settings gear; `/settings` and its add page tell them that
+only an admin can manage ingestion, and read nothing.
 
 Verified by: [ScrapeEndpointsPage.test.tsx](../../web/app/src/scrape/ScrapeEndpointsPage.test.tsx)
 
@@ -187,3 +198,16 @@ allow networks of its own (`STRUCT_SYNTHETIC_ALLOWED_NETWORKS`). Turn off and De
 name the alert they turn off or delete.
 
 Verified by: [Synthetics.test.tsx](../../web/app/src/monitors/Synthetics.test.tsx)
+
+## WEB-15 — SLOs: the shared list, page and form
+
+The Monitors page's **SLOs** tab, between Monitors and Synthetics, and `/monitors/slos/:sloId`,
+`/monitors/slos/new` and `/monitors/slos/:sloId/edit` are the SLO pages in `web/ui` that Struct's
+hosted app also renders. They read `GET /api/slos`, `GET /api/slos/:sloId` and the burn monitors'
+health from `GET /api/monitors/`; the form also reads `GET /api/telemetry/services` and previews
+with `POST /api/slos/preview`. A person with the admin role may make, change, turn off, delete and
+silence an SLO with `POST /api/slos`, `PATCH` and `DELETE /api/slos/:sloId` and the burn monitors'
+silence routes. Anyone else reads SLOs, and an SLO's page says how many groups its alerts send to
+instead of naming them. The new monitor form's **SLO** choice opens the SLO form.
+
+Verified by: [Slos.test.tsx](../../web/app/src/slos/Slos.test.tsx)

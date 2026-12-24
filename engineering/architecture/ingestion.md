@@ -74,6 +74,29 @@ See `a_full_queue_answers_503_until_the_consumer_lets_go`.
 
 Verified by: [tests.rs](../../crates/struct-ingest/src/installation/tests.rs)
 
+## INTAKE-3 — Refuse batches at admission while the in-process queue is nearly full
+
+When the server runs the in-process queue, an Observation batch request is refused with a retryable 503
+before its body is read once the queue holds 90% of its bytes. A native (`SOC2`) batch admitted into a
+full queue would hold its in-flight permit, its body and its decoded batch for up to the one-second
+enqueue timeout and then get the same 503. The rule also refuses compact (`SOC1`) batches, although they
+are rebuilt into OTLP and forwarded without waiting on this queue: admission is decided before the body
+is read, when the format is not yet known, so one rule covers every batch request. OTLP requests do
+not wait on this queue and are admitted as before. For example,
+with room for one record, holding it refuses the next batch request, even one whose body is not a batch,
+while OTLP traces are still forwarded.
+
+These refusals have their own counter (`refused_queue_full`), apart from requests refused at the
+in-flight limit. Every 10 s totals interval in which any were refused, the server logs one warning,
+`Observation batches refused: the queue is full`, with that interval's count (`refused`) and the
+running total (`refused_total`). An interval without one logs nothing.
+
+See `a_nearly_full_queue_refuses_batches_before_their_bodies_are_read`,
+`batches_are_admitted_below_the_admission_share_and_refused_at_it` and
+`queue_refusals_are_logged_apart_once_per_interval_and_not_while_idle`.
+
+Verified by: [tests.rs](../../crates/struct-ingest/src/installation/tests.rs)
+
 ## INTAKE-2 — Bound the wait for a broker acknowledgement
 
 When brokers are configured, route OTLP and native batches through Kafka. The producer must end a send

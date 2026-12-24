@@ -19,6 +19,7 @@ import { SyntheticCheckPage, SyntheticsTab } from 'struct-web-ui/monitors/synthe
 import { monitorExploreHref } from 'struct-web-ui/explore';
 import { apiRequest, describeApiError, withParams } from '../api';
 import { useSession } from '../session';
+import { ServerSlos } from '../slos';
 import { NotificationsTab } from './notifications';
 import { firingPath, monitorPath, monitorReads } from './reads';
 import { Synthetics } from './synthetics';
@@ -117,17 +118,24 @@ function Monitors({ children }: { children: ReactNode }) {
   return <MonitorContext value={source}>{children}</MonitorContext>;
 }
 
-const [monitorsTab, ...laterTabs] = MONITOR_TABS;
-const tabs = [monitorsTab, { ...monitorTabs.synthetics, Content: SyntheticsTab }, ...laterTabs];
+const [monitorsTab, slosTab, ...laterTabs] = MONITOR_TABS;
+const tabs = [
+  monitorsTab,
+  slosTab,
+  { ...monitorTabs.synthetics, Content: SyntheticsTab },
+  ...laterTabs,
+];
 const adminTabs = [...tabs, { ...monitorTabs.notifications, Content: NotificationsTab }];
 
 export function MonitorsPage() {
   const { me } = useSession();
   return (
     <Monitors>
-      <Synthetics>
-        <List tabs={me.permission === 'admin' ? adminTabs : tabs} />
-      </Synthetics>
+      <ServerSlos>
+        <Synthetics>
+          <List tabs={me.permission === 'admin' ? adminTabs : tabs} />
+        </Synthetics>
+      </ServerSlos>
     </Monitors>
   );
 }

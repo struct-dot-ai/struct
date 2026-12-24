@@ -1,11 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { SessionContext } from '../session';
+import { AddScrapeEndpointPage, SettingsPage } from '../settings/SettingsPage';
 import { json, ME, stubServer, type SentRequest } from '../test/server';
-import { AddEndpointPage } from './AddEndpointPage';
-import { ScrapeEndpointsPage } from './ScrapeEndpointsPage';
 
 const recent = new Date(Date.now() - 30_000).toISOString();
 const endpoints = [
@@ -99,15 +98,15 @@ function answer(request: SentRequest) {
 
 function Location() {
   const location = useLocation();
-  return <output>{location.pathname}</output>;
+  return <output>{`${location.pathname}${location.search}`}</output>;
 }
 
-function visit(path: string) {
+function visit(path: string, me = ME) {
   render(
     <SessionContext
       value={{
         csrf: 'csrf-sample',
-        me: ME,
+        me,
         signOut: vi.fn(),
         signal: new AbortController().signal,
       }}
@@ -117,8 +116,8 @@ function visit(path: string) {
       >
         <MemoryRouter initialEntries={[path]}>
           <Routes>
-            <Route path="/scrape-endpoints" element={<ScrapeEndpointsPage />} />
-            <Route path="/scrape-endpoints/new" element={<AddEndpointPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/settings/scrape-endpoints/new" element={<AddScrapeEndpointPage />} />
           </Routes>
           <Location />
         </MemoryRouter>
@@ -135,9 +134,33 @@ function openMenu(name: string) {
 }
 
 describe('Scrape endpoints', () => {
+  it('are a card of Settings’ Ingestion tab, the tab a bare Settings link opens', async () => {
+    stubServer(answer);
+    visit('/settings');
+    expect(screen.getByRole('tab', { name: 'Ingestion' })).toHaveAttribute('aria-selected', 'true');
+    const card = screen.getByRole('region', { name: 'Scrape endpoints' });
+    expect(await within(card).findByRole('table', { name: 'Endpoints' })).toBeInTheDocument();
+    expect(within(card).getByRole('link', { name: 'Add endpoint' })).toHaveAttribute(
+      'href',
+      '/settings/scrape-endpoints/new'
+    );
+  });
+
+  it('are not offered to a role other than admin, and nothing is read for them', () => {
+    const sent = stubServer(answer);
+    visit('/settings?tab=ingestion', { ...ME, permission: 'configure' });
+    expect(screen.getByText('Only an admin can manage ingestion.')).toBeInTheDocument();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    cleanup();
+    visit('/settings/scrape-endpoints/new', { ...ME, permission: 'member' });
+    expect(screen.getByText('Only an admin can manage ingestion.')).toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: 'URL' })).not.toBeInTheDocument();
+    expect(sent).toEqual([]);
+  });
+
   it('lists each endpoint with its last scrape and links it to its service', async () => {
     stubServer(answer);
-    visit('/scrape-endpoints');
+    visit('/settings?tab=ingestion');
     const table = await screen.findByRole('table', { name: 'Endpoints' });
     const rows = within(table).getAllByRole('row').slice(1);
     expect(within(rows[0]).getByRole('link', { name: 'checkout-api' })).toHaveAttribute(
@@ -152,7 +175,7 @@ describe('Scrape endpoints', () => {
 
   it('turns an endpoint on, and removes one after asking', async () => {
     const sent = stubServer(answer);
-    visit('/scrape-endpoints');
+    visit('/settings?tab=ingestion');
     await screen.findByRole('table', { name: 'Endpoints' });
     openMenu('queue-exporter');
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Turn on' }));
@@ -173,7 +196,7 @@ describe('Scrape endpoints', () => {
 
   it('tests an endpoint before adding it, and adds only what passed', async () => {
     const sent = stubServer(answer);
-    visit('/scrape-endpoints/new');
+    visit('/settings/scrape-endpoints/new');
     fireEvent.change(await screen.findByRole('textbox', { name: 'URL' }), {
       target: { value: 'http://10.0.0.9:9100/metrics' },
     });
@@ -184,7 +207,7 @@ describe('Scrape endpoints', () => {
     expect(await screen.findByText('Read 42 samples of 2 metrics in 0.05 s.')).toBeVisible();
     expect(screen.getByText('http_requests_total')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Add endpoint' }));
-    await waitFor(() => expect(screen.getByText('/scrape-endpoints')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('/settings?tab=ingestion')).toBeInTheDocument());
     const posts = sent.filter(({ init }) => init.method === 'POST').map(({ url }) => url);
     expect(posts).toEqual(['/api/metric-scrape-endpoints/test', '/api/metric-scrape-endpoints']);
     for (const { init } of sent.filter(({ init }) => init.method === 'POST')) {
@@ -204,7 +227,7 @@ describe('Scrape endpoints', () => {
         ? json(200, { ...tested, ok: false, error: 'The endpoint answered 401.' })
         : answer(request)
     );
-    visit('/scrape-endpoints/new');
+    visit('/settings/scrape-endpoints/new');
     fireEvent.change(await screen.findByRole('textbox', { name: 'URL' }), {
       target: { value: 'https://orders.example.com/metrics' },
     });

@@ -136,6 +136,7 @@ mod tests {
             destination: Destination::Slack(Slack {
                 channel: "C0123456789".into(),
                 token: Secret::new("xoxb-not-a-real-token"),
+                signing_secret: None,
             }),
         };
         let printed = format!("{receiver:?}");

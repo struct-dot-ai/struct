@@ -145,6 +145,7 @@ pub enum Answer {
 
 /// Where a batch goes: the URL and Struct's headers (the key among them). Checked when built, so
 /// a request can always be assembled from it.
+#[derive(Clone)]
 pub struct Route {
     uri: Uri,
     headers: Vec<(HeaderName, HeaderValue)>,
@@ -305,30 +306,9 @@ impl Routing {
         // Always these roots, never `ureq`'s default (its bundled roots are not built in): an
         // `http://` endpoint behind an `https://` proxy still has a trust store to check against.
         tls = tls.root_certs(RootCerts::Specific(Arc::new(roots)));
-        // Only a CONNECT proxy: `ureq` opens a SOCKS proxy with its own transport, which gives each
-        // partial write its whole timeout again. Python turns compact off for one; a set
-        // naming one anyway (records queued before it) cannot be built, so nothing goes through it.
-        let proxy = match &self.proxy {
-            Some(url) => {
-                let proxy = ureq::Proxy::new(url).map_err(|_| ())?;
-                // A malformed port, as for Struct's URL: `ureq` would use 80 in its place.
-                if !explicit_port_is_valid(proxy.uri()) {
-                    return Err(());
-                }
-                if !matches!(
-                    proxy.protocol(),
-                    ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
-                ) {
-                    return Err(());
-                }
-                Some(proxy)
-            }
-            None => None,
-        };
         let config = ureq::Agent::config_builder()
             .tls_config(tls.build())
-            // Overrides whatever the environment held: the proxy is the one Python resolved.
-            .proxy(proxy)
+            .proxy(self.connect_proxy()?)
             .http_status_as_error(false)
             // No redirect is followed: a 3xx comes back as an answer, which `classify` refuses.
             .max_redirects(0)
@@ -349,13 +329,29 @@ impl Routing {
         Ok(ureq::Agent::with_parts(config, connector, BoundedResolver))
     }
 
-    /// A client whose server chains `trust`'s host judges (Ruby: with Net::HTTP's OpenSSL), not
-    /// trust roots: `ureq`'s chain with its TLS step replaced by `host_trust::Tls`. Only a set
-    /// without a proxy is built (Ruby sends through none).
+    fn connect_proxy(&self) -> Result<Option<ureq::Proxy>, ()> {
+        let Some(url) = &self.proxy else {
+            return Ok(None);
+        };
+        let proxy = ureq::Proxy::new(url).map_err(|_| ())?;
+        // Only a CONNECT proxy: `ureq` opens a SOCKS proxy with its own transport, which gives each
+        // partial write its whole timeout again. A malformed port would use the default.
+        if !matches!(
+            proxy.protocol(),
+            ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+        ) || !explicit_port_is_valid(proxy.uri())
+        {
+            return Err(());
+        }
+        Ok(Some(proxy))
+    }
+
+    /// A client whose server chains `trust`'s host judges (Ruby: with Net::HTTP's OpenSSL),
+    /// either directly or after CONNECT through a plain HTTP proxy.
     pub fn host_trusted_client(&self, trust: Arc<HostTrust>, user_agent: &str) -> Client {
         Client {
             agent: self.host_trusted_agent(trust, user_agent),
-            proxied: false,
+            proxied: self.proxy.is_some(),
         }
     }
 
@@ -364,7 +360,11 @@ impl Routing {
         trust: Arc<HostTrust>,
         user_agent: &str,
     ) -> Result<ureq::Agent, ()> {
-        if self.proxy.is_some() {
+        let proxy = self.connect_proxy()?;
+        if proxy
+            .as_ref()
+            .is_some_and(|p| p.protocol() != ureq::ProxyProtocol::Http)
+        {
             return Err(());
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -376,7 +376,7 @@ impl Routing {
                     .unversioned_rustls_crypto_provider(provider)
                     .build(),
             )
-            .proxy(None)
+            .proxy(proxy)
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(2)
@@ -386,7 +386,8 @@ impl Routing {
             .accept_encoding("identity")
             .build();
         let connector =
-            ().chain(Clamped(DeadlineTcp))
+            ().chain(ConnectProxyConnector::default())
+                .chain(Clamped(DeadlineTcp))
                 .chain(Bounded)
                 .chain(super::host_trust::Tls { config: tls, trust })
                 .chain(Written);
@@ -1662,6 +1663,23 @@ mod tests {
                 routing.client(Vec::new(), false, TEST_USER_AGENT).usable(),
                 "{proxy}"
             );
+        }
+    }
+
+    #[test]
+    fn host_trust_allows_only_plain_http_connect_proxies() {
+        for (url, allowed) in [
+            ("http://127.0.0.1:3128", true),
+            ("https://127.0.0.1:3128", false),
+            ("socks5://127.0.0.1:1080", false),
+            ("http://127.0.0.1:99999", false),
+        ] {
+            let routing = Routing {
+                proxy: Some(url.into()),
+                ..Routing::default()
+            };
+            let client = routing.host_trusted_client(Arc::default(), TEST_USER_AGENT);
+            assert_eq!(client.usable(), allowed, "{url}");
         }
     }
 

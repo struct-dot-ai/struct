@@ -1,6 +1,7 @@
 """Select CI jobs from the actual merge diff. Unclassified inputs run everything."""
 
 import os
+import re
 import subprocess
 
 ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "parity", "native", "web"})
@@ -14,22 +15,29 @@ WORKFLOW_JOBS = {
     ".github/workflows/native-wheels.yml": {"native"},
     ".github/workflows/sdk-rehearsal.yml": {"sdk"},
     ".github/workflows/sdk-integration.yml": {"parity"},
-    # Exercise package builds and notices without triggering a release.
-    ".github/workflows/release.yml": {"sdk", "native", "cli", "licenses"},
+    # No suite runs this workflow. The scope job lints it and runs its release tests;
+    # a manual Release dispatch rehearses the candidate.
+    ".github/workflows/release.yml": set(),
 }
 
 
-def scope(paths):
+def scope(paths, event="pull_request"):
     selected = set()
     for path in paths:
         if path in WORKFLOW_JOBS:
             selected.update(WORKFLOW_JOBS[path])
+            continue
+        # The scope job discovers these release test modules. People run the environment helper.
+        if re.fullmatch(r"\.github/scripts/test_release\w*\.py", path) or (
+            path == ".github/scripts/release_environments.sh"
+        ):
             continue
         # The scope job always checks engineering mappings, reviewer behavior,
         # repository links and the self-hosting navigation.
         if path.startswith(("engineering/", ".github/reviewer/")) or path in {
             "AGENTS.md", "SECURITY.md", ".github/REVIEW.md", ".github/VERIFYING.md",
             ".github/PR_REVIEW_POLICY.md", ".github/RELEASING.md", ".github/pull_request_template.md",
+            ".github/CODEOWNERS",
         }:
             continue
         if path.startswith("docs-tests/") or path in {"README.md", "CONTRIBUTING.md"}:
@@ -49,7 +57,16 @@ def scope(paths):
             selected.update(("rust", "cli"))
         elif path.startswith("cli/"):
             selected.add("cli")
-        elif path.startswith(("sdks/python/", "sdks/native/")):
+        elif path in {"sdks/python/README.md", "sdks/python/PYPI.md"}:
+            # Package metadata and license links; the native wheels never contain them.
+            selected.update(("licenses", "sdk"))
+        elif path.startswith("sdks/python/"):
+            # Parity tests this SDK with a compiled module on Linux. Main and merge groups
+            # also run its native platform checks, which a release requires.
+            selected.update(("licenses", "sdk", "parity"))
+            if event != "pull_request":
+                selected.add("native")
+        elif path.startswith("sdks/native/"):
             selected.update(("licenses", "sdk", "parity", "native"))
         elif path.startswith("sdks/node/"):
             selected.update(("licenses", "sdk", "parity"))
@@ -57,7 +74,9 @@ def scope(paths):
             return ALL
         elif path.startswith("crates/struct-api/"):
             selected.update(("rust", "stores", "licenses", "cli"))
-        elif path.startswith("crates/"):
+        elif path.startswith("crates/") or path == "Cargo.lock":
+            # sdks/native/native is its own workspace with its own lock, so the root lock
+            # reaches only the crates' suites.
             selected.update(("rust", "stores", "licenses"))
         elif path.startswith("image/"):
             selected.update(("stores", "licenses"))
@@ -72,8 +91,6 @@ def scope(paths):
 def native_families(paths, event):
     """Narrow only single-family PRs. Keep full coverage on main and merge groups."""
     if event == "pull_request" and paths:
-        if all(path.startswith("sdks/python/") for path in paths):
-            return {"python"}
         if all(path.startswith("sdks/native/ruby/") for path in paths):
             return {"ruby"}
     return {"python", "ruby"}
@@ -106,7 +123,7 @@ if __name__ == "__main__":
     paths = changes(os.environ.get("BASE"), head)
     workflows = paths is None or any(path.startswith(".github/workflows/") for path in paths)
     print(f"workflows={str(workflows).lower()}")
-    jobs = ALL if paths is None else scope(paths)
+    jobs = ALL if paths is None else scope(paths, event)
     for job in sorted(ALL):
         print(f"{job}={str(job in jobs).lower()}")
     families = native_families(paths, event)

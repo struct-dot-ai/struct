@@ -6,6 +6,7 @@ import { SeverityNumber, type LoggerProvider } from "@opentelemetry/api-logs";
 import type { LogRecordProcessor } from "@opentelemetry/sdk-logs";
 import type { PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
 import type { SpanProcessor } from "@opentelemetry/sdk-trace-base";
+import type { StructFlushable } from "./flush.js";
 import { getGlobalState, STRUCT_STATE_KEY, type StructGlobalState } from "./global-state.js";
 import { SDK_VERSION } from "./version.js";
 
@@ -49,10 +50,14 @@ export function diagnostic<T>(run: () => T): T {
   return inScope(true, run);
 }
 
-export function guardBatch<T extends SpanProcessor | LogRecordProcessor>(processor: T): T {
+export function guardBatch<
+  T extends (SpanProcessor | LogRecordProcessor) & Pick<StructFlushable, "flushWithin">,
+>(processor: T): T {
   const flush = processor.forceFlush.bind(processor);
+  const flushWithin = processor.flushWithin?.bind(processor);
   const stop = processor.shutdown.bind(processor);
   processor.forceFlush = () => diagnostic(flush);
+  if (flushWithin) processor.flushWithin = timeoutMs => diagnostic(() => flushWithin(timeoutMs));
   processor.shutdown = () => diagnostic(stop);
   if ("onEmit" in processor) {
     const emit = processor.onEmit.bind(processor);

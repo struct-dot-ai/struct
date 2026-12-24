@@ -9,6 +9,7 @@
     ".": "./src/index.ts",
     "./shell": "./src/shell/index.ts",
     "./auth": "./src/auth/index.ts",
+    "./ingestion": "./src/ingestion/index.ts",
     "./services": "./src/services/index.ts",
     "./fixtures": "./src/fixtures/index.ts",
     "./theme.css": "./src/theme.css",
@@ -97,7 +98,10 @@
     "./dashboards/dashboard-v1": "./src/dashboards/dashboard-v1.ts",
     "./dashboards/dashboard-height": "./src/dashboards/dashboard-height.ts",
     "./redesign/responsive": "./src/redesign/responsive.tsx",
-    "./redesign/useWideLayout": "./src/redesign/useWideLayout.ts"
+    "./redesign/useWideLayout": "./src/redesign/useWideLayout.ts",
+    "./settings": "./src/settings/index.ts",
+    "./settings/ThemePicker": "./src/settings/ThemePicker.tsx",
+    "./redesign/ErrorBoundary": "./src/redesign/ErrorBoundary.tsx"
   },
   "scripts": {
     "lint": "eslint . --max-warnings 0",

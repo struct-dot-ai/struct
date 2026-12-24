@@ -78,13 +78,34 @@ import { struct } from "@struct-ai/sdk";
 
 struct.init({
   ingestKey: process.env.STRUCT_INGEST_KEY,
-  serviceName: process.env.OTEL_SERVICE_NAME,
+  serviceName: "checkout-api",
   environment: "development",
   endpoint: process.env.STRUCT_INGEST_URL,
   observationRedactAttributes: ["password", "*.password"],
 });
 await struct.ready;
 ```
+
+**Upgrading an app that calls `init()` itself?** Check the service and environment
+your key can read. Omitting an option now lets OpenTelemetry settings supply it.
+The app can start reporting under a different name or receive different Observation
+rules. To keep a specific pair, pass both options as above. A denied request does not
+make the SDK try a different service or environment.
+
+For private spans, logs and Observations, each explicit `init()` option wins:
+
+| Option | If omitted | Default |
+| --- | --- | --- |
+| `serviceName` | `OTEL_SERVICE_NAME`, then `service.name` in `OTEL_RESOURCE_ATTRIBUTES` | `default-agent` |
+| `serviceVersion` | `service.version` in that list | `0.0.0` |
+| `environment` | `deployment.environment.name`, then `deployment.environment` in that list | `development` |
+
+Private telemetry includes both environment keys. An explicit environment sets
+both. If the list gives two different values and you omit the option, both survive
+and the current `.name` key selects the rules. No other list entries are copied
+to the private resource. Inferred values do not override your providers. The
+combined `start` preload still requires a configured service and environment;
+it passes its selected environment explicitly to `init()`.
 
 Already using OpenTelemetry? Keep your providers and use the
 [Struct exporters](#add-struct-to-your-existing-opentelemetry) in place of
@@ -231,7 +252,16 @@ struct.init({
   only if every destination of your logger provider may receive prompts and outputs.
 - Your setup flushes and shuts down your providers; `struct.flush()` and `struct.shutdown()`
   never touch them.
-- Observations health records still go only to Struct's private logger.
+- Observation health reports use their own private logger. While your app runs,
+  the SDK can retry a failed health batch for up to 60 seconds from its first
+  attempt. For example, a recovery can still arrive after a 15-second outage
+  without delaying ordinary logs. Ordinary Struct log exports keep their
+  ten-second retry window.
+- Health delivery is best effort. A full queue (512 records or 4 MiB), a
+  longer outage or process exit can lose a report. Retries can produce
+  duplicates or arrive after a newer report. For the same health stream and
+  condition, use the highest process sequence, not the last arrival. The SDK
+  does not extend the shutdown deadline to finish retries.
 
 ### Node Observation span parenting
 

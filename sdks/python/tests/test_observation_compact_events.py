@@ -218,6 +218,14 @@ def outcomes(native):
     return found
 
 
+def health_outcomes(native):
+    """Each health record's outcome from the health lane, which delivers apart from the event ring."""
+    found = {}
+    for (outcome, _), count in native.delivery_stats().get("health", {}).get("outcomes", {}).items():
+        found[outcome] = found.get(outcome, 0) + count
+    return found
+
+
 def drain(native, timeout):
     """The runtime shutdown's own drain of the native queue: no more records, delivery sends what
     it holds until the deadline, and the rest is abandoned."""
@@ -281,6 +289,8 @@ class Session:
         native = self.stats()
         assert native["outstanding_records"] == 0 and native["outstanding_bytes"] == 0, native
         assert native.get("queued_records", 0) == 0 and native.get("in_flight_batches", 0) == 0, native
+        assert native.get("health_queued_records", 0) == 0, native
+        assert native.get("health_in_flight_records", 0) == 0, native
         return native
 
     def outcomes(self):
@@ -547,6 +557,72 @@ def _conditions(session, key):
     ]
 
 
+@pytest.mark.parametrize("supported", [False, True])
+def test_refused_python_targets_send_only_fixed_details_to_capable_servers(start, app, supported):
+    from dataclasses import replace
+    from functools import lru_cache, wraps
+
+    psycopg2 = pytest.importorskip("psycopg2")
+    tracing = pytest.importorskip("opentelemetry.instrumentation.psycopg2").Psycopg2Instrumentor()
+
+    def decorate(function):
+        @wraps(function)
+        def private_wrapper(*args):
+            return function(*args)
+        return private_wrapper
+
+    app.private_cached = lru_cache()(app.run)
+    app.private_decorated = decorate(app.run)
+    app.private_alias = app.run
+    cases = [
+        ("psycopg2", "_connect", "builtin", "built-in C function"),
+        ("psycopg2", "connect", "function_wrapper", "FunctionWrapper"),
+        (app.__name__, "private_cached", "lru_cache", "functools.lru_cache"),
+        (app.__name__, "private_decorated", "nested_function", "inner function"),
+        (app.__name__, "private_alias", "ambiguous_declaration", "declaration"),
+    ]
+    assert _native.resolve_targets([("psycopg2", "connect")], 1_000_000)[0].state == "function"
+    original = psycopg2.connect
+    session = start()
+    client = session.owner.client
+    client._status = replace(client.status, supports_health_detail=supported)
+    tracing.instrument()
+    try:
+        assert psycopg2.connect is not original
+        for revision, (module, symbol, code, reason) in enumerate(cases, 1):
+            found, = _native.resolve_targets([(module, symbol)], 1_000_000)
+            assert reason in found.detail and found.detail.endswith("Watch the calling Python function instead.")
+            definition = {
+                "target": {"module": module, "symbol": symbol},
+                "at": {"event": "return"},
+                "emit": {"event": {"name": "example.finished"}},
+            }
+            artifact = json.loads(sil.compile_definition(json.dumps(definition).encode()).new_artifact().artifact_json)
+            session.install([artifact], revision=revision, observation_id=f"test-{revision}")
+            session.flush()
+            assert not session.owner._bindings
+            key = f"binding:test-{revision}:baseline"
+            reports = {
+                r["name"]: {k.removeprefix("struct.observations."): v[1] for k, v in r["attributes"].items()}
+                for _, r in session.records()
+                if r["attributes"].get("struct.observations.condition_key", (None, None))[1] == key
+            }
+            condition = reports["struct.observations.health"]
+            assert condition["reason"] == "incompatible"
+            assert condition["code"] == ("operation_ambiguous" if found.state == "ambiguous" else "unsupported_capability")
+            detail = reports.get("struct.observations.health.detail")
+            if not supported:
+                assert detail is None
+                continue
+            assert detail["stream_id"] == condition["stream_id"]
+            assert detail["process_sequence"] == condition["process_sequence"]
+            assert detail["detail_code"] == code
+            assert reason in detail["detail"] and "private_" not in detail["detail"]
+            assert detail["detail"].endswith("Watch the calling Python function instead.")
+    finally:
+        tracing.uninstrument()
+
+
 def test_an_encoding_may_arrive_or_leave_over_a_held_snapshot(start, app):
     """The block sits beside the immutable artifact: adding or dropping it never rejects the
     snapshot. Without it a standalone event is not installed, and its binding condition says why;
@@ -614,12 +690,13 @@ def test_removing_a_native_only_event_unregisters_its_layout_and_stops_capture(s
     assert session.owner._bindings == []
     assert app.run(2) == 2
     session.flush()
-    # Only the first call was captured; the rest the compact queue took are the removal's
-    # health records, which travel there too.
+    # Only the first call was captured. The removal's health records were delivered too, from the
+    # health lane, not the event ring.
     records = [r for _, r in session.records()]
     assert [r["attributes"]["value"][1] for r in records if r["name"] == "compact.point"] == [1]
     health = [r for r in records if r["name"].startswith("struct.observations.health")]
-    assert health and session.settled()["admitted"] == 1 + len(health)
+    native = session.settled()
+    assert health and (native["admitted"], native["health_admitted"]) == (1, len(health))
 
 
 def test_a_failed_slice_withdraws_its_native_only_layouts_and_a_later_pass_installs_them(
@@ -694,13 +771,15 @@ def test_a_replaced_encoding_keeps_its_room_until_its_queued_records_are_deliver
     assert set(held[fit:]) == {size * fit} and size * fit <= limit
     assert plans[fit - 1:] == [fit] * (total - fit + 1)
     native = session.stats()
-    # The queue holds the events that had a plan and the health condition the first refusal
-    # reported, which travels on the same queue.
-    assert (native["admitted"], native["queued_records"]) == (fit + 1, fit + 1)
+    # The ring holds the events that had a plan. The health condition the first refusal reported
+    # waits in the health lane.
+    assert (native["admitted"], native["queued_records"]) == (fit, fit)
+    assert native["health_admitted"] == 1
     assert session.owner.health._entries["events:work"].condition.code == "encoding_unavailable"
     session.flush()
     native = session.settled()
-    assert session.outcomes() == {"accepted": fit + 1} and native["encode_failed"] == 0
+    assert session.outcomes() == {"accepted": fit} and native["encode_failed"] == 0
+    assert health_outcomes(session.native) == {"accepted": 1}
     assert sorted(_points(session)) == list(range(fit))
     assert SIGNAL_LOGS not in session.routes()
     # Delivered: the retired plans are gone. The last binding has none, so nothing is held, and
@@ -1164,6 +1243,8 @@ class Receiver:
         self.otlp_log_posts = 0
         self.log_records = []
         self.batch_route_answer = None
+        # The answer to a batch that holds health records only, when set.
+        self.health_answer = None
         self.unknown_once = False
         self.fail_after_store_once = False
         self.unavailable = False
@@ -1203,6 +1284,7 @@ class Receiver:
         with self.lock:
             self.requests.append((path, headers.get("Content-Type"), headers.get("Content-Encoding")))
             unavailable, stall, answer = self.unavailable, self.stall, self.batch_route_answer
+            health_answer = self.health_answer
         if headers.get("x-struct-ingest-key") != INGEST_KEY:
             return (401,)
         if unavailable:
@@ -1216,6 +1298,11 @@ class Receiver:
             return (200,)
         if answer is not None:
             return answer
+        if health_answer is not None:
+            otlp, *_ = self.decode(gzip.decompress(body), list(self.known.values()))
+            names = [r["name"] for r in flat(ExportLogsServiceRequest.FromString(otlp))]
+            if names and all(name.startswith("struct.observations.health") for name in names):
+                return health_answer
         if headers.get("Content-Type") != "application/octet-stream" or headers.get("Content-Encoding") != "gzip":
             return (415,)
         if stall:
@@ -1413,6 +1500,59 @@ def test_a_receiver_without_the_batch_route_ends_event_capture_for_the_process(l
     # has taken a pass, so with that queue off it can't be sent: it is retained.
     entry = session.owner.health._entries["process:events_delivery"]
     assert entry.condition.code == "batch_route_missing"
+
+
+@pytest.mark.parametrize("status", [404, 405, 415])
+def test_a_health_batch_without_the_batch_route_ends_event_capture_while_data_is_held(live, app, status):
+    """The health sender meets the missing route first, while the data sender holds a batch the
+    receiver has not answered. Compact delivery stops for the process just as when a data batch
+    meets it: later events are refused and counted `compact_off`, and health is not sent another
+    way. The held batch still gets its own outcome, and shutdown leaves nothing queued."""
+    begin, receiver = live
+    session = begin()
+    session.install([one_int(app)])
+    receiver.stall = True
+    receiver.health_answer = (status,)
+    assert app.run(1) == 1
+    assert receiver.stalled.wait(10)
+    session.owner.health.report("binding:held", code="parameter_not_found", observation_id="held")
+    session.owner.tick()
+    until = time.monotonic() + 10
+    while session.native.compact_off_reason() != "route_missing":
+        assert time.monotonic() < until, "the health batch's answer did not stop compact delivery"
+        time.sleep(0.02)
+    for value in range(2, 6):
+        assert app.run(value) == value
+    session.owner.tick()
+    receiver.release.set()
+    assert receiver.late.wait(10)
+    session.flush()
+    session.instance.shutdown()
+    native = session.settled()
+    assert (native["admitted"], native["compact_off"]) == (1, 4)
+    assert session.outcomes() == {"accepted": 1, "compact_off": 4}
+    assert receiver.values() == [1]
+    lane = health_outcomes(session.native)
+    assert set(lane) == {"rejected"} and lane["rejected"] == native["health_admitted"]
+    assert receiver.otlp_log_posts == 0 and not receiver.log_records
+
+
+def test_a_health_batch_refused_after_accepted_data_is_the_latest_delivery_answer(live, app):
+    """The configuration request's delivery status counts the health sender's answers with the
+    data sender's: a health batch refused after data was accepted reports `latest=failure`."""
+    begin, receiver = live
+    session = begin()
+    session.install([one_int(app)])
+    assert app.run(1) == 1
+    session.flush()
+    assert session.outcomes() == {"accepted": 1}
+    receiver.health_answer = (400,)
+    session.owner.health.report("binding:held", code="parameter_not_found", observation_id="held")
+    session.owner.tick()
+    session.flush()
+    assert health_outcomes(session.native).get("rejected", 0) >= 1
+    header = session.owner._native_events.delivery_header()
+    assert "failure=http_400" in header and "latest=failure" in header, header
 
 
 def test_a_refused_batch_is_only_that_batch(live, app):

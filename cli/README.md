@@ -150,7 +150,7 @@ struct monitors list --json
 
 ## Build and verify
 
-Use Node.js 24 and npm in `cli/`. The build needs the synchronized `cloud.json` and `core.json` pair in [contracts/cli](../contracts/cli/README.md). Before synchronization, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. Cloud routing uses the [public endpoint inventory](../crates/struct-api/contract/endpoints.json) in this repository. Include that file in sparse checkouts, even when overriding the client contracts. No additional server checkout, service account or running server is needed.
+Use Node.js 24 and npm in `cli/`. The build needs `cloud.json`, proposed by the contract sync, and `core.json`, generated in this repository from the Rust contract, both in [contracts/cli](../contracts/cli/README.md). To build against other contracts, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. Cloud routing uses the [public endpoint inventory](../crates/struct-api/contract/endpoints.json) in this repository. Include that file in sparse checkouts, even when overriding the client contracts. No additional server checkout, service account or running server is needed.
 
 Offline guides come from the public docs tree (`../docs` when unified, otherwise `../external-docs` and `../docs/self-hosting`). Set `STRUCT_CLI_DOCS` to build against another reviewed public docs root. The public SIL reference supplies the worked examples. Generated files stay out of version control.
 

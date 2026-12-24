@@ -99,7 +99,7 @@ const MIN_MEMBER: usize = HEADER_LEN + 2 + TRAILER_LEN;
 /// `body` decoded whole when it is exactly one gzip member with a plain header, whose DEFLATE
 /// data ends exactly at the trailer and fills the size it states (1 to `limit`) with data
 /// matching its CRC-32; `None` otherwise.
-fn one_member(body: &[u8], limit: usize) -> Option<Vec<u8>> {
+pub(crate) fn one_member(body: &[u8], limit: usize) -> Option<Vec<u8>> {
     if body.len() < MIN_MEMBER || body[..4] != PLAIN_HEADER {
         return None;
     }

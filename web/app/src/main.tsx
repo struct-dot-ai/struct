@@ -1,4 +1,5 @@
 import { ThemeProvider } from 'next-themes';
+import { ErrorBoundary } from 'struct-web-ui/redesign/ErrorBoundary';
 import { installLeaveGuard } from 'struct-web-ui/redesign/useLeaveGuard';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -18,7 +19,9 @@ if (root) {
         enableSystem
         scriptProps={{ src: '/theme.js' }}
       >
-        <App />
+        <ErrorBoundary level="app">
+          <App />
+        </ErrorBoundary>
       </ThemeProvider>
     </StrictMode>
   );

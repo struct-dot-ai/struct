@@ -28,6 +28,14 @@ row per record the Observation consumer refused or batch it parked, written by t
 there is no queue to send dead letters to. The cloud's consumer sends them to a queue instead, so
 the cloud derives no table from this file.
 
+`migrations/0042_observation_tail_fields.sql` adds the tail columns to `observation_events` and
+`observation_spans`: `TailStates`, `TailInts`, `TailFloats`, `TailBools` and `TailStrs`, the values
+and states of an encoding's fields after its eighth, up to 121 fields in all. It changes no existing
+column, so rows written before it read empty arrays and nothing is rewritten. It also recreates
+`obs_events`, `obs_spans` and `span_metrics_1m_source` so that they read the new columns. The rollups'
+source reads each Observation span contribution's fields once, in one projection that its spans of
+one contribution and of several both read.
+
 The raw tables hold the columns the exporter of OpenTelemetry Collector contrib 0.165.0 inserts,
 plus Struct's own: `CaptureCompletion` and `IngestedAt` on spans, `IngestedAt`, `EventName` and
 `CaptureEventId` on logs, and `SeriesHash` on gauge, sum, histogram and exponential histogram

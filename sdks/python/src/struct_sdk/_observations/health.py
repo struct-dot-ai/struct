@@ -3,10 +3,11 @@
 The runtime reports conditions and calls collect on its controller thread. Each due condition
 leaves as one record of the codec's built-in condition definition (Observation ID, condition
 key, coarse reason, detailed code, process sequence, overflow count) and one record per
-representative Observation ID (condition key, process sequence, Observation ID).
+representative Observation ID (condition key, process sequence, Observation ID). Servers that
+advertise support also receive a separate, fixed explanation for refused Python targets.
 
 They go through the sink the runtime attaches, the native event owner's ``offer_health``, which
-queues them in the compact ring. The consumer adds the batch's stream ID, which names this SDK
+queues them in the compact queue's health lane, sent by a health-only sender. The consumer adds the batch's stream ID, which names this SDK
 start, and derives severity from the reason. Before the native sink first accepts a pass, a pass
 without a working sink goes through the SDK's OTel logs path with this reporter's own stream ID.
 No network, provider lifecycle, global provider mutation, or host logging occurs here.
@@ -19,7 +20,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from itertools import islice
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 from uuid import uuid4
 
 from opentelemetry import context
@@ -45,11 +46,13 @@ _BIND_REASONS = {
 }
 _NO_CONDITION = frozenset({"superseded_before_install", "no_offered_version", "superseded"})
 
-# The codec's two built-in health definitions: event names and fields, in order.
+# The codec's built-in health definitions: event names and fields, in order.
 CONDITION_EVENT = "struct.observations.health"
 CONDITION_FIELDS = ("observation_id", "condition_key", "reason", "code", "process_sequence", "overflow_count")
 ID_EVENT = "struct.observations.health.representative_id"
 ID_FIELDS = ("condition_key", "process_sequence", "observation_id")
+DETAIL_EVENT = "struct.observations.health.detail"
+DETAIL_FIELDS = ("condition_key", "process_sequence", "detail_code", "detail")
 PREFIX = "struct.observations."
 # Reasons the consumer marks INFO, as it derives a condition's severity; every other is WARN.
 _INFO_REASONS = frozenset({"recovered", "stopped", "expired"})
@@ -58,8 +61,14 @@ _INFO_REASONS = frozenset({"recovered", "stopped", "expired"})
 ConditionRecord = tuple[str, str, str, str, int, int]
 # A representative ID record's values: condition key, process sequence, Observation ID.
 IdRecord = tuple[str, int, str]
-# Where due records go: ``(admitted, refused)``, or None when nothing can take them.
-HealthSink = Callable[[list[ConditionRecord], list[IdRecord]], Optional[tuple[int, int]]]
+DetailRecord = tuple[str, int, str, str]
+
+
+class HealthSink(Protocol):
+    def __call__(
+        self, conditions: list[ConditionRecord], ids: list[IdRecord],
+        details: list[DetailRecord] = ..., /,
+    ) -> Optional[tuple[int, int]]: ...
 
 
 # How often an unchanged active condition is attempted again: a heartbeat, so a reader can tell a
@@ -99,12 +108,14 @@ class _Condition:
     reason: str
     code: str
     ids: tuple[str, ...]
+    detail: tuple[str, str] | None = None
     cleared: bool = False
 
     def charge(self) -> int:
         # Count owned objects conservatively, including the entry, dict slot and timing state.
         # Repeated strings may be shared, but are charged each time. This is not an RSS claim.
-        return 256 + sys.getsizeof(self.ids) + sum(sys.getsizeof(value) for value in (
+        detail_bytes = sys.getsizeof(self.detail) + sum(map(sys.getsizeof, self.detail)) if self.detail else 0
+        return 256 + detail_bytes + sys.getsizeof(self.ids) + sum(sys.getsizeof(value) for value in (
             self.key, self.observation_id, self.reason, self.code, *self.ids,
         ))
 
@@ -125,12 +136,18 @@ class _Transition:
     condition: _Condition
 
 
-def otel_records(conditions: Sequence[ConditionRecord], ids: Sequence[IdRecord], stream_id: str) -> list[LogRecord]:
+def otel_records(
+    conditions: Sequence[ConditionRecord], ids: Sequence[IdRecord], stream_id: str,
+    details: Sequence[DetailRecord] = (),
+) -> list[LogRecord]:
     """The records as the consumer rebuilds them from the native queue: event name, severity from
     the reason, the definition's fields, the stream ID and a fresh event ID, no body. Only for
     the OTel logs path, when no native queue runs."""
     built = []
-    for fields, event, rows in ((CONDITION_FIELDS, CONDITION_EVENT, conditions), (ID_FIELDS, ID_EVENT, ids)):
+    for fields, event, rows in (
+        (CONDITION_FIELDS, CONDITION_EVENT, conditions), (ID_FIELDS, ID_EVENT, ids),
+        (DETAIL_FIELDS, DETAIL_EVENT, details),
+    ):
         for row in rows:
             attributes: dict[str, Any] = {PREFIX + name: value for name, value in zip(fields, row)}
             attributes[PREFIX + "stream_id"] = stream_id
@@ -248,6 +265,7 @@ class ObservationHealth:
     def report(
         self, condition_key: str, *, code: str, reason: Optional[str] = None,
         observation_id: str = "", observation_ids: Sequence[str] = (),
+        detail: tuple[str, str] | None = None,
     ) -> None:
         """Retain a condition. ``observation_id`` names the one Observation it is about, empty
         for a condition of the process; ``observation_ids`` are up to 32 representatives of
@@ -265,7 +283,7 @@ class ObservationHealth:
                 return
             # Representatives are optional: an ID no record can carry is left out whole.
             ids = tuple(islice((value for value in observation_ids if not _unsendable(value)), self._limits.max_ids))
-            condition = _Condition(condition_key, observation_id, coarse, code, ids)
+            condition = _Condition(condition_key, observation_id, coarse, code, ids, detail)
             with self._lock:
                 previous = self._entries.get(condition_key)
                 if previous is not None and previous.condition == condition:
@@ -328,8 +346,10 @@ class ObservationHealth:
             return
         in_flight = 0
         try:
-            if self._client is not None:
-                self.record_config(self._client.status)
+            status = self._client.status if self._client is not None else None
+            if status is not None:
+                self.record_config(status)
+            details: list[DetailRecord] = []
             conditions: list[ConditionRecord] = []
             ids: list[IdRecord] = []
             with self._lock:
@@ -344,6 +364,9 @@ class ObservationHealth:
                     conditions.append((item.observation_id, item.key, "recovered" if item.cleared else item.reason,
                                        item.code, sequence, self._overflow))
                     ids.extend((item.key, sequence, identifier) for identifier in item.ids)
+                    if item.detail and not item.cleared and status and status.supports_health_detail:
+                        code, message = item.detail
+                        details.append((item.key, sequence, code, f"{message} Watch the calling Python function instead."))
 
                 # Changes in flight stay on the queue's byte charge until the sink returns.
                 transitions, self._transitions = self._transitions, []
@@ -365,7 +388,7 @@ class ObservationHealth:
                 # condition's latest state against the table's, its changes against the queue's.
                 self._emitting = tuple(due.values())
             if conditions:
-                self._emit(sink, conditions, ids)
+                self._emit(sink, conditions, ids, details)
         finally:
             with self._lock:
                 self._emitting = ()
@@ -384,13 +407,18 @@ class ObservationHealth:
         else:
             entry.due = now + self._limits.repeat_seconds
 
-    def _emit(self, sink: Optional[HealthSink], conditions: list[ConditionRecord], ids: list[IdRecord]) -> None:
-        records = len(conditions) + len(ids)
+    def _emit(
+        self, sink: Optional[HealthSink], conditions: list[ConditionRecord], ids: list[IdRecord],
+        details: list[DetailRecord],
+    ) -> None:
+        records = len(conditions) + len(ids) + len(details)
 
         def emit() -> None:
             token = context.attach(context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context()))
             try:
-                taken = sink(conditions, ids) if sink is not None else None
+                taken = None
+                if sink is not None:
+                    taken = sink(conditions, ids, details) if details else sink(conditions, ids)
                 if taken is not None:
                     self._native_ran = True
                 elif self._native_ran or self._logger is None:
@@ -401,7 +429,7 @@ class ObservationHealth:
                     # The native queue can't run in this process: the OTel logs path, in the
                     # consumer's shape, under this start's own stream ID.
                     with core._struct_export_scope():
-                        for record in otel_records(conditions, ids, self._stream_id):
+                        for record in otel_records(conditions, ids, self._stream_id, details):
                             self._logger.emit(record)
                     taken = (records, 0)
             except BaseException:

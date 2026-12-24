@@ -96,6 +96,143 @@ unapproved client gets `disabled` with reason `client_not_approved`. Both respon
 carry the same installation `scopeId` that a later published configuration will use. Inspect the
 descriptor kind before trying to fetch a package.
 
-See `runtime_descriptors_emit_the_configured_installation_scope_id`.
+`struct-sdk-rust` identifies the `rust` runtime but is not approved by the standard policy.
+If a program embedding the API supplies a rule for that client, versions follow SemVer, as for
+Node. For example, `1.0.0` is a release and `0.0.0-dev.12` requires private-build approval.
+Python's `0.dev12` and the abbreviated `1.0` are not valid Rust client versions.
+
+Before upgrading, check any explicit Rust rule. Its minimum, maximum, blocked versions and
+native module minimum previously used Python version syntax. Write each as a complete SemVer
+version, for example `2.0.0` instead of `2.0`. If any restriction is invalid, the whole Rust
+rule denies delivery, including private builds, until corrected. Configuration returns
+`disabled` and artifact downloads return HTTP 403, both with `client_not_approved`.
+
+See `runtime_descriptors_emit_the_configured_installation_scope_id`,
+`recognizing_the_rust_runtime_does_not_approve_the_client`, `an_explicit_rust_rule_uses_semver`,
+`an_invalid_rust_rule_withholds_configuration_and_downloads` and
+`only_approved_rust_polls_record_a_runtime_and_a_failed_write_is_retried`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+Verified by: [runtime.rs](../../crates/struct-api/src/observations/runtime.rs)
+Verified by: [observation_surroundings.rs](../../crates/struct-store/tests/observation_surroundings.rs)
+
+## OBS-9 — Say whether each process ran a preview's hooks
+
+A preview publishes two Observations for each previewed Observation. The counting copy counts
+matches. Beside it, a call counter counts every call of the same hook. The call counter keeps the
+version's target, point and captures, so it binds as the copy does. It drops the version's
+conditions; an Observation whose versions have rules gets no call counter (below). In a paired definition, it counts each operation the definition starts. The
+call counter uses the counting copy's own counter format, which a Go preview also accepts. Its
+`observation_preview.observation_id` is the label `observation_preview.calls.<source>`, and its ID is
+the usual preview ID for that label, `observation_preview.<draft>.<attempt>.observation_preview.calls.<source>`,
+as a Go preview requires. No source Observation ID starts with `observation_preview.`, so neither
+collides with a source's or a copy's. A health record naming a call counter is listed under its
+source Observation.
+Each call counter takes one more metric slot, and its captures count toward the copy's 8 MiB
+document limit. A preview of single-output Observations therefore fits about half as many as
+before; a multi-output one loses less.
+
+The preview leaves the call counter out, and the copy counts as before, when:
+
+- the copy has no outputs;
+- its ID would pass 255 characters. For draft `d` and attempt `1` it is 50 characters longer than
+  the source's ID: a 205-character source gets a call counter, a 206-character one does not;
+- a version has `on` rules. A rule can read an argument that decides which version an SDK
+  selects, and a call counter without the rule could select another version's hook than the copy;
+- a version's condition (`when`, `start.when` or an output's `when`) reads an argument or local
+  (`args['name']`, `locals['name']`) that none of its captures reads. An SDK installs a version
+  only on a function that has every argument and local the version reads, and otherwise selects
+  the next version, so a call counter without the condition could bind a function the copy skips;
+- the compiler refuses it, for example when its generated definition passes 32 KiB of compact
+  JSON: its label is 26 characters longer than the copy's, which can push an otherwise
+  identical definition over the limit.
+
+Without a call counter, a process's positive match counts still give `counted`, match points that
+total zero give `unknown`, and a process that sends no points is not listed.
+
+The status reads both counters in its one counts read and lists each process with `calls` and a
+`coverage` state:
+
+- `counted` when its match total is positive.
+- `reported_zero` when its match total is zero and its call total positive. The process ran a
+  previewed hook and matched nothing.
+- `unknown` otherwise, such as match points that total zero with no calls.
+
+The status's `coverage` summary counts listed processes in each state. Its `unavailable` field counts the
+SDK streams whose health records say a preview Observation could not install. Call points are never
+matches: per-output totals and the previews list's match totals leave them out. A process's last
+collection is its latest point of either kind, so call points collected after its last match points
+extend the window its match rates are averaged over: a delta counter sends no point for an interval
+with no match. A health record that names a call counter, directly or as a whole-slice condition's
+representative, is listed under the source Observation, once per stream, reason and code.
+
+A `reported_zero` can be false. A counts read past 10,000 grouped rows is cut there, and the cut
+can keep a process's call row while dropping its match row; such a read is never `complete` or
+`final` and says it is partial. Match points can be lost while call points arrive, and a counting
+copy can fail to install while its call counter installs. The health records list such a copy as
+unavailable. A process that never ran a previewed hook sends nothing and is not listed. A process
+whose call counter was left out and that saw no match is not listed either.
+
+The copy's builder and its tests are in
+[preview.rs](../../crates/struct-api/src/observations/preview.rs).
+
+See `each_process_takes_its_coverage_from_its_call_and_match_points`,
+`call_points_alone_make_a_status_counting_and_none_leave_it_no_data_yet`,
+`later_call_points_extend_the_match_rate_window`,
+`a_whole_slice_condition_whose_representative_is_a_call_counter_names_its_source`,
+`stored_call_and_match_points_give_each_process_its_coverage`,
+`each_observation_gets_a_call_counter_of_its_own_in_its_runtime_s_document`,
+`an_observation_with_rules_gets_no_call_counter_so_no_counter_can_select_another_hook`,
+`a_call_counter_past_the_id_limit_is_left_out_and_the_copy_still_counts`,
+`call_counters_count_toward_the_document_limit` and
+`every_valid_example_gets_a_call_counter_and_its_copy_compiles`.
+
+Verified by: [observation_preview_calls.rs](../../crates/struct-api/tests/observation_preview_calls.rs)
+
+## OBS-10 — Refuse an event or span wider than Struct stores
+
+Publication checks the definitions a draft offers. It refuses one with an event, span or span update
+output of more than 121 captured fields that the encoding format could otherwise express, counting a
+span name taken from a capture as one field, as the typed writer does, and leaving literal
+attributes out. It answers 422 `too_many_fields` and names the definition, the output and its field
+count, so the author learns at publication rather than from dead letters. The refused draft changes
+no scope, publication, membership or outbox row. The limit is the typed writer's
+(`struct_observations::typed::MAX_FIELDS`). An output of at most 121 fields keeps the same encoding,
+ID and package bytes as before.
+
+Two cases keep their earlier behavior. An output the encoding format can't express, such as one of
+more than 128 attributes or one with an attribute under a reserved name like `code.function.name`,
+is published without an encoding. The current Python and Node SDKs capture
+nothing for an output without an encoding, so such an output sends no records. Restoring an
+Observation offers no new definition, so it is not checked again.
+
+A definition published before this check with a wider output keeps its definition record and its
+other encodings, and loses only that output's encoding in later packages. Its stored encodings stay,
+so batches already sent still read. What the SDKs then do differs:
+
+- The Node SDK's core leaves the whole definition unbound, with its site dormant, and reports
+  `encoding_missing`, for an event, span or span update output alike. None of the definition's
+  records are sent, including those of its narrow outputs.
+- The Python SDK registers the definition's events apart from its spans, and all its events
+  together: they need an encoding each. When one event output has none, none of the definition's
+  events are captured, narrow ones included, and its binding reports `encoding_unavailable`. When
+  only a span or span update output has none, that output is not captured and the Observation
+  reports `spans_unavailable`; the events are still captured and sent.
+
+The Python SDK already refused a wide event before this check: an event's captured and literal
+attributes, its three code location attributes and the four the decoder adds must total at most 128.
+So it also captures none of a definition's events when one has more than 121 captured and literal
+attributes together, which publication accepts when at most 121 of them are captured.
+
+See `events_and_spans_of_up_to_121_fields_are_encoded_and_122_are_refused`.
+
+Verified by: [encoding.rs](../../crates/struct-api/src/observations/encoding.rs)
+
+See `an_event_of_more_fields_than_struct_stores_is_refused_at_publication` and
+`publication_counts_the_captured_fields_of_every_event_and_span_output`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
+See `publication_and_the_typed_writer_allow_the_same_fields`.
+
+Verified by: [observations.rs](../../crates/struct-server/src/observations.rs)

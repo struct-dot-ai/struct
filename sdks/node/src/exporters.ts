@@ -771,6 +771,14 @@ function sanitizeLogRecord(
   };
 }
 
+export function healthLogTransport(target: StructTarget, connections: ExportConnections) {
+  return httpConfiguration(target, "logs", connections);
+}
+
+export function encodeHealthLog(record: ReadableLogRecord): Uint8Array | undefined {
+  return ProtobufLogsSerializer.serializeRequest([sanitizeLogRecord(record, undefined, new Map())]);
+}
+
 function sanitizeResourceMetrics(
   metrics: ResourceMetrics,
   identity: StructExportIdentity | undefined

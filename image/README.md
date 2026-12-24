@@ -387,7 +387,7 @@ how helper processes end (`cargo test` from the repository root).
 ## Third-party software
 
 The image bundles ClickHouse, the OpenTelemetry collector, PostgreSQL and Debian's packages, and
-`struct-server` and the supervisor are built from Rust crates, some of which build C libraries for
-Kafka, each under its own licence: see
+`struct-server` and the supervisor are built from Rust crates, some of which build C libraries (for
+Kafka, and the server's memory allocator, mimalloc), each under its own licence: see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). `licenses/rust-crates.tsv` lists the crates;
 `rust-crates.sh` makes it, and the image's workflow fails when it is out of date.

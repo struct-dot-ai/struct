@@ -74,6 +74,21 @@ class DistTests(unittest.TestCase):
         (self.dist / LINUX).unlink()
         self.assertEqual(wheels.dist_problems(self.dist, VERSION), [f"missing {LINUX}"])
 
+    def test_a_skipped_platform_must_be_absent_and_known(self):
+        intel = "macosx_11_0_x86_64"
+        self.assertEqual(
+            wheels.dist_problems(self.dist, VERSION, (intel,)),
+            [f"unexpected struct_sdk_native-{VERSION}-{abi}-{abi}-{intel}.whl" for abi in ("cp312", "cp313", "cp314")],
+        )
+        for name in self.dist.glob(f"*-{intel}.whl"):
+            name.unlink()
+        self.assertEqual(len(list(self.dist.iterdir())), 16)
+        self.assertEqual(wheels.dist_problems(self.dist, VERSION, (intel,)), [])
+        self.assertEqual(len(wheels.dist_problems(self.dist, VERSION)), 3)
+        (self.dist / LINUX).unlink()
+        self.assertEqual(wheels.dist_problems(self.dist, VERSION, (intel,)), [f"missing {LINUX}"])
+        self.assertEqual(wheels.dist_problems(self.dist, VERSION, ("macosx_x86_64",)), ["unknown platform macosx_x86_64"])
+
     def test_an_sdist_fails_because_installers_would_try_a_rust_build(self):
         (self.dist / f"struct_sdk_native-{VERSION}.tar.gz").write_text("")
         self.assertEqual(
@@ -297,9 +312,12 @@ class PlatformTests(unittest.TestCase):
         installs = re.findall(r"- { runner: (\S+), python: '([^']+)', expect: (\w+) }", workflow)
         self.assertCountEqual(
             installs,
-            [(runner, version, "native") for runner in linux + mac for version in versions]
+            [(runner, version, "native") for runner in linux for version in versions]
             + [("ubuntu-latest", version, "fallback") for version in ("3.10", "3.14t", "3.15")],
         )
+        # Each Mac installs the wheels it built, on every supported interpreter.
+        self.assertCountEqual(re.findall(r"- { name: macos-[^,]+, runner: ([^,]+), arch:", workflow), mac)
+        self.assertIn(f"for version in {' '.join(versions)}; do", workflow)
         musl = re.findall(r"- { runner: (\S+), image: '([^']+)', expect: native }", workflow)
         images = ["alpine:3.22", *(f"python:{version}-alpine" for version in versions)]
         self.assertCountEqual(musl, [(runner, image) for runner in linux for image in images])

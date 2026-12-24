@@ -1,0 +1,23 @@
+---
+title: 'Migrate from Datadog'
+sidebarTitle: 'Overview'
+description: 'Move telemetry and alerts from Datadog to Struct one service at a time.'
+---
+
+Move your observability from Datadog to Struct one service at a time. Start with a temporary copy to compare the data. Turn off Datadog for a service only after Struct can collect its data and notify your team without it.
+
+## 1. List what the service needs
+
+Record the traces, logs, metrics, dashboards and alerts the service relies on. Note which queries and on-call destinations must keep working. Save the current Datadog settings so you can restore them.
+
+## 2. Compare a temporary copy
+
+If your Node.js or Python service uses the full Datadog Agent on Kubernetes, follow the [Kubernetes pilot](/observability/instrumentation/datadog-kubernetes-pilot). Keep Datadog tracing, receiving data and sending alerts. Check that Struct receives the required traces, logs and metrics, compare both destinations and rehearse rollback. Datadog Agent copy on Cloud Run is not supported.
+
+## 3. Verify collection without Datadog
+
+Removing the Datadog Agent stops the pilot copy. Choose a [supported way to send telemetry to Struct](/observability/instrumentation#choose-the-instrumentation-path) that fits your service. In a test environment, turn off the copy and any Datadog components you plan to remove. Exercise the service, then [verify that fresh data arrives in Struct](/observability/instrumentation#verify-instrumentation) for every required signal and that your dashboards show it.
+
+## 4. Move alerts before turning off Datadog
+
+Confirm the verified collection path is sending fresh data from the service. [Test Struct monitors](/observability/monitors/create) on that data and [verify that notifications reach your on-call team](/observability/monitors/results-and-delivery). Move alerting to Struct and turn off Datadog only for a service that passed these checks. Know who will restore Datadog collection and alerts if a signal or page goes missing. Keep Datadog for any signal or alert you haven't verified.

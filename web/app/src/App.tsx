@@ -1,6 +1,6 @@
 import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { toast } from 'sonner';
 import { AuthLayout } from 'struct-web-ui/auth';
 import { DevicePage } from './accounts/DevicePage';
@@ -16,15 +16,16 @@ import { DashboardPage, DashboardsPage, HomePage } from './dashboards/Dashboards
 import { ExplorePage, RecentSpansRedirect } from './explore/ExplorePage';
 import { MonitorFormPage } from './monitors/form';
 import { MonitorPage, MonitorsPage, SyntheticPage } from './monitors';
+import { SloFormPage, SloPage } from './slos';
 import {
   ObservationHistory,
   ObservationPage,
   ObservationsListPage,
 } from './observations/ObservationsPage';
-import { AddEndpointPage } from './scrape/AddEndpointPage';
-import { ScrapeEndpointsPage } from './scrape/ScrapeEndpointsPage';
+import { ADD_SCRAPE_HREF, SCRAPE_HREF } from './scrape/source';
 import { ServicesPage, ServicePage } from './services/ServicesPage';
 import { SessionContext, type Session } from './session';
+import { AddScrapeEndpointPage, SettingsPage } from './settings/SettingsPage';
 import { Shell } from './Shell';
 import { PageState } from './states';
 
@@ -181,6 +182,9 @@ function SignedInApp({ session, onSignOut }: { session: Session; onSignOut: () =
               <Route path="explore/spans" element={<RecentSpansRedirect />} />
               <Route path="monitors" element={<MonitorsPage />} />
               <Route path="monitors/new" element={<MonitorFormPage />} />
+              <Route path="monitors/slos/new" element={<SloFormPage />} />
+              <Route path="monitors/slos/:sloId/edit" element={<SloFormPage />} />
+              <Route path="monitors/slos/:sloId" element={<SloPage />} />
               <Route path="monitors/synthetics/new" element={<SyntheticPage />} />
               <Route path="monitors/synthetics/:checkId/edit" element={<SyntheticPage />} />
               <Route path="monitors/:monitorId/edit" element={<MonitorFormPage />} />
@@ -189,8 +193,13 @@ function SignedInApp({ session, onSignOut }: { session: Session; onSignOut: () =
               <Route path="observations/history" element={<ObservationHistory />} />
               <Route path="observations/:scopeId/:observationId" element={<ObservationPage />} />
               <Route path="members" element={<MembersPage />} />
-              <Route path="scrape-endpoints" element={<ScrapeEndpointsPage />} />
-              <Route path="scrape-endpoints/new" element={<AddEndpointPage />} />
+              <Route path="settings" element={<SettingsPage />} />
+              <Route path="settings/scrape-endpoints/new" element={<AddScrapeEndpointPage />} />
+              <Route path="scrape-endpoints" element={<Navigate to={SCRAPE_HREF} replace />} />
+              <Route
+                path="scrape-endpoints/new"
+                element={<Navigate to={ADD_SCRAPE_HREF} replace />}
+              />
               <Route path="*" element={<PageState title="There is no page here" />} />
             </Route>
           </Routes>

@@ -6,6 +6,11 @@ description: "Make the first admin with the administrator key, then invite peopl
 People sign in to Struct with an email address and a password. Applications, collectors and
 agents use [keys](keys.md) instead.
 
+Check `struct --version` first. The CLI examples require CLI 7 and use a
+[self-hosted profile](quick-start.md#optional-cli-access) named `local`. After signing in,
+check the server with `struct --profile local profile show`. CLI 6.1.0 has no profiles;
+use the web app or HTTP API instead.
+
 | Who | Signs in with | Can do |
 |---|---|---|
 | Admin | Email and password | Everything the administrator key can, including keys, people and notification groups |
@@ -63,8 +68,8 @@ In the web app, an admin opens **Members** from the account menu, chooses **Invi
 link. The page shows it once. Admins also change roles, revoke invitations and remove people there.
 
 The person opens the link and chooses a password. The link works for 7 days.
-`struct members invites list` shows pending invitations and `struct members invites revoke <id>`
-stops one at once.
+`struct --profile local members invites list` shows pending invitations and
+`struct --profile local members invites revoke <id>` stops one at once.
 
 The API routes are the same as Struct Cloud's:
 
@@ -136,7 +141,7 @@ CLI can do what an admin can, and a member's what a member can. The code works f
 The CLI keeps a token of its own, which ends:
 
 - after 30 days without use, or 90 days after sign-in;
-- at `struct logout`, which signs it out on the server;
+- at `struct --profile local logout`, which signs it out on the server;
 - when you are removed, or your password changes or is reset.
 
 Only a person signed in to the web app can approve a code, and only for themselves. Agents and
@@ -153,6 +158,25 @@ The device login follows RFC 8628, with the same paths as Struct Cloud:
 | `POST /api/oauth/device/approve` | `{"userCode", "approved"}`: approve or deny it for yourself. Signed-in people only |
 
 At most 100 codes wait for approval at once; another request gets `429` with `Retry-After`.
+
+## Saved queries
+
+A person signed in can save an Explore query under a name, for one tab: Logs, Traces or Metrics.
+A saved query is private unless its owner shares it with the team, which lets everyone list and
+open it. Struct keeps the query without its time range, so it runs over the range in view when it
+is opened. Keys can't reach these routes; they answer `401` to a key.
+
+| Route | What it does |
+|---|---|
+| `GET /api/explore/saved-queries?signal=logs` | One tab's saved queries you can see, by name: your own and the team's |
+| `POST /api/explore/saved-queries` | Save `{"name", "signal", "visibility", "document"}`. `visibility` is `private` (the default) or `team` |
+| `PATCH /api/explore/saved-queries/{query_id}` | Change your own query's name, visibility, or document and tab |
+| `DELETE /api/explore/saved-queries/{query_id}` | Delete your own query, or, as an admin, a team query |
+
+Only the person who saved a query can change it. Someone else's private query answers `404`, as if
+it didn't exist, also to an admin. A query that wouldn't run, or whose `signal` isn't the tab its
+document opens in, answers `422` with the code `invalid_saved_query`. An installation keeps at
+most 1,000 saved queries; a save past that answers `409` with the code `saved_queries_full`.
 
 ## What Struct keeps
 

@@ -18,10 +18,19 @@ it('opens the shared CLI setup from an empty list without copying the key or sen
   const dialog = within(
     await screen.findByRole('dialog', { name: 'Set up telemetry with the Struct CLI' })
   );
-  expect(dialog.queryByRole('link')).toBeNull();
+  expect(dialog.getByRole('link', { name: 'Quickstart docs' })).toHaveAttribute(
+    'href',
+    'https://docs.struct.ai/self-hosting/quick-start'
+  );
   fireEvent.click(dialog.getByRole('button', { name: 'Copy commands' }));
   expect(write).toHaveBeenCalledWith(
-    `struct docs list\nstruct login --server ${window.location.origin}\nstruct docs search telemetry\nstruct observations guide`
+    [
+      'npm install -g @struct-ai/cli@latest',
+      `struct login --profile local --mode self-hosted --server ${window.location.origin} --device`,
+      'struct --profile local profile show',
+      'struct --profile local docs list',
+      'struct --profile local observations guide',
+    ].join('\n')
   );
   fireEvent.click(dialog.getByRole('button', { name: 'Copy prompt' }));
   expect(write).toHaveBeenCalledTimes(2);

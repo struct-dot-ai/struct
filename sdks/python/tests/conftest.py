@@ -164,7 +164,7 @@ def _track_leakable_telemetry() -> Any:
 _FULL_APP_TEST_INSTRUMENTORS = (
     "requests", "fastapi", "starlette", "structlog", "system_metrics", "threading", "exceptions", "sqlite3",
     "grpc_client", "grpc_server", "grpc_aio_client", "grpc_aio_server",
-    "botocore", "aiobotocore", "urllib3", "aiohttp-client",
+    "botocore", "aiobotocore", "urllib3", "aiohttp-client", "psycopg2",
 )
 
 

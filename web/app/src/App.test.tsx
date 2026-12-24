@@ -94,7 +94,7 @@ describe('App', () => {
     expect(Array.from(notices, (link) => link.title).sort()).toEqual(['Geist Mono', 'Inter']);
   });
 
-  it.each(['/settings', '/agent', '/issues'])(
+  it.each(['/agent', '/issues'])(
     'has no destination or data reads for %s even for an admin',
     async (path) => {
       window.history.replaceState(null, '', path);
@@ -131,7 +131,7 @@ describe('App', () => {
     ]);
   });
 
-  it('keeps page search on a refused edit for a member, without fetching the monitor', async () => {
+  it('keeps page search on a read-only edit for a member, which only reads', async () => {
     window.history.replaceState(null, '', '/monitors/m1/edit');
     const member = { ...ME, role: 'member', permission: 'member' as const };
     const sent = stubServer(
@@ -140,17 +140,51 @@ describe('App', () => {
     );
     render(<App />);
     await signInAs();
-    expect(await screen.findByText('Only an admin can set up monitors.')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    await waitFor(() => expect(sent.map(({ url }) => url)).toContain('/api/monitors/m1'));
+    fireEvent.click(screen.getByRole('button', { name: 'Search workspace' }));
     const jumps = screen.getByRole('group', { name: 'Jump to' });
     expect(
       within(jumps)
         .getAllByRole('option')
         .map((item) => item.textContent)
     ).toEqual(['Services', 'Dashboards', 'Explore', 'Monitors', 'Observations']);
+    const seen = sent.filter(({ url }) => !url.startsWith('/api/auth/'));
+    expect(seen.every(({ init }) => (init.method ?? 'GET') === 'GET')).toBe(true);
+    expect(
+      seen.filter(({ url }) => /presets|notification-groups/.test(url)).map(({ url }) => url)
+    ).toEqual([]);
+  });
+
+  it('offers a member no Settings, and refuses its address without reading', async () => {
+    window.history.replaceState(null, '', '/settings?tab=ingestion');
+    const member = { ...ME, role: 'member', permission: 'member' as const };
+    const sent = stubServer(
+      accountServer(() => json(403, {}), { people: { [RILEY]: { me: member, role: 'member' } } })
+        .handler
+    );
+    render(<App />);
+    await signInAs();
+    expect(await screen.findByText('Only an admin can manage ingestion.')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Settings' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
     expect(sent.map(({ url }) => url).filter((url) => !url.startsWith('/api/auth/'))).toEqual([
       '/api/me',
     ]);
+  });
+
+  it('opens the old scrape endpoint addresses in Settings', async () => {
+    for (const [from, to] of [
+      ['/scrape-endpoints', '/settings?tab=ingestion'],
+      ['/scrape-endpoints/new', '/settings/scrape-endpoints/new'],
+    ]) {
+      window.history.replaceState(null, '', from);
+      stubServer(accountServer(reads).handler);
+      const { unmount } = render(<App />);
+      await signInAs();
+      expect(await screen.findByRole('link', { name: 'Settings', current: 'page' })).toBeVisible();
+      expect(`${window.location.pathname}${window.location.search}`).toBe(to);
+      unmount();
+    }
   });
 
   it('signs in with an email and a password, sends the session cookie and the CSRF token, and keeps no secret', async () => {
@@ -377,8 +411,12 @@ describe('App', () => {
       ['Explore', '/explore'],
       ['Monitors', '/monitors'],
       ['Observations', '/observations'],
-      ['Scrape endpoints', '/scrape-endpoints'],
+      ['', '/settings'],
     ]);
+    expect(within(pages).getByRole('link', { name: 'Settings' })).toHaveAttribute(
+      'href',
+      '/settings'
+    );
     fireEvent.keyDown(screen.getByRole('button', { name: 'Account' }), { key: 'Enter' });
     const menu = await screen.findByRole('menu');
     expect(menu).toHaveTextContent('Admin');
@@ -387,6 +425,27 @@ describe('App', () => {
     expect(window.location.pathname).toBe('/members');
     expect(await screen.findByText('(you)')).toBeInTheDocument();
     vi.restoreAllMocks();
+  });
+
+  it('opens Appearance from the account menu, between Members and Sign out', async () => {
+    stubServer(accountServer(reads).handler);
+    render(<App />);
+    await signInAs();
+    await screen.findByRole('heading', { name: 'Services' });
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Account' }), { key: 'Enter' });
+    const menu = await screen.findByRole('menu');
+    expect(
+      within(menu)
+        .getAllByRole('menuitem')
+        .map((item) => item.textContent)
+    ).toEqual(['Members', 'Appearance', 'Sign out']);
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Appearance' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Appearance' });
+    expect(
+      within(dialog)
+        .getAllByRole('radio')
+        .map((choice) => choice.textContent)
+    ).toEqual(['Light', 'Dark', 'System']);
   });
 
   it('opens Explore from the sidebar, keeps the old spans address, and the next person reads only their own spans', async () => {

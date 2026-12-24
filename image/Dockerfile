@@ -175,14 +175,15 @@ RUN --mount=type=cache,id=struct-image-pnpm-store,target=/pnpm-store,sharing=loc
 FROM ${DEBIAN_IMAGE} AS runtime
 # The libraries PostgreSQL's programs link (from Debian 12, the postgres image's own release),
 # tzdata (PostgreSQL reads the system's time zones), curl (the supervisor's checks of ClickHouse,
-# which may be external and on TLS) and the CA certificates for an external store over TLS.
+# which may be external and on TLS), the CA certificates for an external store over TLS and the
+# DejaVu fonts (the alert card's chart is drawn in DejaVu Sans Mono, STRUCT_SLACK_CHART_FONT).
 RUN set -eux; \
     mkdir -p /usr/share/struct/licenses; \
     dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' > /usr/share/struct/licenses/debian-base.tsv; \
     apt-get -o APT::Update::Error-Mode=any update; \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl tzdata \
+        ca-certificates curl fonts-dejavu-core tzdata \
         libgssapi-krb5-2 libicu72 libldap-2.5-0 libreadline8 libssl3 libxml2 libxslt1.1; \
     dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' > /usr/share/struct/licenses/debian-runtime.tsv; \
     rm -rf /var/lib/apt/lists/*

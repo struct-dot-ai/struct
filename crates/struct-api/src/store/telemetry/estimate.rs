@@ -201,18 +201,23 @@ fn summed(rows: Vec<Row>) -> Option<RowEstimate> {
 /// of its range after its first window), through the document's reader as the hosted walk asks: each
 /// `EXPLAIN ESTIMATE` under the document's budget, which ends at `deadline` and is `budget_seconds`
 /// long, its `max_execution_time` capped at the time left. Each statement's rows, summed over the
-/// tables it names; `None` for one that fails or runs out of the budget.
+/// tables it names; `None` for one that fails or runs out of the budget. Beside them, the
+/// nanoseconds ClickHouse said the estimates took, summed: `None` unless each said.
 pub async fn walk_estimates(
     reader: &dyn TelemetryReader,
     statements: Vec<ReadRequest>,
     deadline: Instant,
     budget_seconds: f64,
-) -> Vec<Option<i64>> {
+) -> (Vec<Option<i64>>, Option<u64>) {
     let mut out = Vec::with_capacity(statements.len());
+    let mut elapsed = Some(0u64);
     for statement in statements {
-        out.push(walk_estimate(reader, statement, deadline, budget_seconds).await);
+        let (rows, ns) = walk_estimate(reader, statement, deadline, budget_seconds).await;
+        out.push(rows);
+        elapsed = elapsed.zip(ns).map(|(total, ns)| total.saturating_add(ns));
     }
-    out
+    let any = !out.is_empty();
+    (out, elapsed.filter(|_| any))
 }
 
 async fn walk_estimate(
@@ -220,10 +225,10 @@ async fn walk_estimate(
     statement: ReadRequest,
     deadline: Instant,
     budget_seconds: f64,
-) -> Option<i64> {
+) -> (Option<i64>, Option<u64>) {
     let unavailable = |class: &str| {
         tracing::warn!("condition row estimate unavailable: {class}");
-        None
+        (None, None)
     };
     let left = deadline.saturating_duration_since(Instant::now());
     let Ok(settings) = deadline_settings(&statement.settings, left.as_secs_f64(), budget_seconds)
@@ -235,8 +240,11 @@ async fn walk_estimate(
         parameters: statement.parameters,
         settings,
     };
-    match tokio::time::timeout(left, reader.query(&request)).await {
-        Ok(Ok(rows)) => summed(rows).map(|estimate| estimate.rows),
+    match tokio::time::timeout(left, reader.query_summarized(&request)).await {
+        Ok(Ok((rows, said))) => (
+            summed(rows).map(|estimate| estimate.rows),
+            said.map(|summary| summary.elapsed_ns),
+        ),
         Ok(Err(failure)) => unavailable(&failure.error.type_name),
         Err(_) => unavailable("ConditionTimeBudgetError"),
     }
@@ -454,7 +462,7 @@ fn iso(at: Timestamp) -> String {
 }
 
 /// A number with Python's `{:,}` thousands separators.
-fn thousands(n: i64) -> String {
+pub(super) fn thousands(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

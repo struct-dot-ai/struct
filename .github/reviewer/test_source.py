@@ -5,23 +5,71 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 from unittest.mock import patch
 
 import run
-from source import StaleRevision, prepare_source
+from source import StaleRevision, matches_comparison, prepare_source
 from test_review import Service, command
 from test_verdict import finding, sample_result
 
 
 class GitReview(unittest.TestCase):
+    def test_pinned_counts_include_both_rename_paths(self):
+        row = dict(filename="new\tfile", previous_filename="old file", additions=0, deletions=0)
+        stats = b"0\t0\t\0old file\0new\tfile\0"
+        self.assertTrue(matches_comparison(stats, [row]))
+        self.assertFalse(matches_comparison(stats, [dict(row, previous_filename="other")]))
+        self.assertFalse(matches_comparison(stats, [dict(row, additions=1)]))
+        self.assertFalse(matches_comparison(stats[:-10], [row]))
+
     def test_delivery_is_serialized_and_requires_a_current_checkout(self):
         workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
         feedback = workflow.split("\n  feedback:\n", 1)[1].split("\n  finish:\n", 1)[0]
         self.assertIn("group: struct-review-feedback-${{ github.event.issue.number }}\n", feedback)
         self.assertIn("cancel-in-progress: false", feedback)
         self.assertEqual(feedback.count("if: steps.source.outputs.current == 'true'"), 4)
+
+    def test_queued_workflow_checks_main_before_collection(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
+        feedback = workflow.split("\n  feedback:\n", 1)[1].split("\n  finish:\n", 1)[0]
+        self.assertEqual(feedback.count("REVIEW_BASE: ${{ steps.base.outputs.sha }}"), 2)
+        self.assertIn("ref: ${{ steps.base.outputs.sha }}", feedback)
+        self.assertIn("if: steps.policy.outputs.current == 'true'", feedback)
+        policy = feedback.split("      - id: policy\n")[1].split("      - id: collect\n")[0]
+        script = textwrap.dedent(policy.split("        run: |\n")[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "result"
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            def check(event, expected):
+                output.write_text("")
+                subprocess.run(["bash", "-c", script], cwd=root, check=True,
+                               env=dict(os.environ, GITHUB_SHA=event, GITHUB_OUTPUT=str(output)))
+                self.assertEqual(output.read_text().strip(), expected)
+
+            git("init", "-q")
+            git("config", "user.name", "Reviewer")
+            git("config", "user.email", "reviewer@users.noreply.github.com")
+            git("commit", "--allow-empty", "-qm", "event")
+            event = git("rev-parse", "HEAD")
+            git("commit", "--allow-empty", "-qm", "unrelated merge")
+            check(event, "current=true")
+            advanced = git("rev-parse", "HEAD")
+            git("switch", "--detach", "-q", event)
+            check(advanced, "skip_code=workflow")
+            git("switch", "--detach", "-q", advanced)
+            path = root / ".github/workflows/struct-review.yml"
+            path.parent.mkdir(parents=True)
+            path.write_text("changed")
+            git("add", ".github")
+            git("commit", "-qm", "updated workflow")
+            check(event, "skip_code=workflow")
 
     def test_fetch_authentication_is_scoped_to_the_git_command(self):
         workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
@@ -109,7 +157,7 @@ class GitReview(unittest.TestCase):
                         self.assertEqual(approve, expected)
                         if not expected:
                             charged = {"code.py": 2000, "old.md": 1008}.get(name, 1001)
-                            self.assertIn(f"{charged:,} changed lines", fields["body"])
+                            self.assertIn(f"{charged} changed lines", fields["body"])
                         return dict(id=1, commit_id=head, state="APPROVED" if approve else "COMMENTED")
 
                     run.deliver(api, event, BOT, bundle, send, approvals=True)
@@ -172,13 +220,18 @@ class GitReview(unittest.TestCase):
             self.assertFalse(git("status", "--porcelain"))
 
             # Exercise all workflow stages with real Git objects and synthetic
-            # provider output. Only the delivery stage may request GitHub hunks.
+            # provider output. Keep the original hunks when the PR moves.
             api = Service()
             api.base = api.main = base
             api.pr["base"]["sha"] = base
             api.pr["head"]["sha"] = head
             api.pr["changed_files"] = 2
-            api.rows.pop("pulls/3/files")
+            api.rows["pulls/3/files"] = [
+                dict(filename=path, status="added", additions=50001, deletions=0,
+                     patch="@@ -0,0 +1,50001 @@\n" + "+contents\n" * 50000 + "+last line"),
+                dict(filename="engineering/product/task.md", status="removed",
+                     additions=0, deletions=6, patch=None),
+            ]
             event = directory / "event.json"
             event.write_text(json.dumps(command(head=head)))
             output = directory / "out"
@@ -205,12 +258,6 @@ class GitReview(unittest.TestCase):
                 (directory / "codex-output.json").write_text(json.dumps(result))
                 run.main("validate")
                 send.assert_not_called()
-                api.rows["pulls/3/files"] = [
-                    dict(filename=path, status="added", additions=50001, deletions=0,
-                         patch="@@ -0,0 +1,50001 @@\n" + "+contents\n" * 50000 + "+last line"),
-                    dict(filename="engineering/product/task.md", status="removed",
-                         additions=0, deletions=6, patch=None),
-                ]
                 send.return_value = dict(id=30, state="COMMENTED", commit_id=head)
                 os.environ["REVIEW_TOKEN"] = "synthetic"
                 original = api.pr["body"]
@@ -219,17 +266,37 @@ class GitReview(unittest.TestCase):
                     run.main("deliver")
                 api.pr["body"] = original
                 api.pr["head"]["sha"] = base
-                with self.assertRaises(run.Skip):
-                    run.main("deliver")
-                api.pr["head"]["sha"] = head
                 send.assert_not_called()
                 run.main("deliver")
+                stale = send.call_args.args[-1]
+                self.assertEqual((stale["event"], stale["commit_id"]), ("COMMENT", head))
+                self.assertFalse(stale["comments"])
+                self.assertIn("The PR head changed", stale["body"])
+                self.assertIn("L50001", stale["body"])
+                self.assertIn("I confirm P1.", stale["body"])
+                api.rows["pulls/3/reviews"].append(dict(
+                    send.return_value, body=stale["body"], user=dict(login="example[bot]", type="Bot"),
+                ))
+                api.pr["head"]["sha"] = head
+                with self.assertRaisesRegex(run.Skip, "already delivered"):
+                    run.main("deliver")
                 send.assert_called_once()
+
+                # Independently render an ordinary request with no prior reviews.
+                api.rows["pulls/3/reviews"].clear()
+                fresh = command(head=head)
+                fresh["comment"]["id"] += 1
+                event.write_text(json.dumps(fresh))
+                run.main("collect")
+                prepare_source(root, directory)
+                run.main("validate")
+                run.main("deliver")
+                self.assertEqual(send.call_count, 2)
                 fields = send.call_args.args[-1]
                 self.assertEqual((fields["event"], fields["commit_id"]), ("COMMENT", head))
                 self.assertEqual(fields["comments"][0]["line"], 50001)
                 self.assertIn("INFO", fields["comments"][0]["body"])
                 self.assertIn("I confirm P1.", fields["comments"][1]["body"])
-                self.assertIn("| Requirement |", fields["body"])
+                self.assertIn("| Behavior verified |", fields["body"])
                 self.assertIn("<details>", fields["body"])
                 self.assertIn("review_state=COMMENTED", output.read_text())

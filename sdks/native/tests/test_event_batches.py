@@ -283,7 +283,7 @@ def test_an_inherited_ring_is_never_touched_by_a_forked_child():
     events = _ring_events()
     # Records in the ring when it forks: an entry point that did not refuse on the generation
     # would read the mapping the child does not have (excluded from fork) and crash the child.
-    assert events.offer_health(_health(3), []) == (3, 0)
+    assert events._ring_health(_health(3), []) == (3, 0)
     assert events.stats()["admitted"] == 3
     child = os.fork()
     if child == 0:
@@ -294,6 +294,7 @@ def test_an_inherited_ring_is_never_touched_by_a_forked_child():
             events.retire()
             assert events.take(0.0) is None
             assert events.offer_health(_health(1), []) is None
+            assert events._ring_health(_health(1), []) is None
             events.close()
             del events
             status = 0
@@ -325,14 +326,14 @@ def test_a_child_forked_without_the_atfork_handlers_is_never_crashed_by_a_captur
     if clone is None:
         pytest.skip("no raw clone number for this machine")
     events = _ring_events()
-    assert events.offer_health(_health(3), []) == (3, 0)
+    assert events._ring_health(_health(3), []) == (3, 0)
     libc = ctypes.PyDLL(None)  # keeps the interpreter lock across the call
     libc.syscall.restype = ctypes.c_long
     zero = ctypes.c_long(0)
     child = libc.syscall(ctypes.c_long(clone), ctypes.c_long(signal.SIGCHLD), zero, zero, zero, zero)
     if child == 0:
         try:
-            events.offer_health(_health(200, start=3), [])
+            events._ring_health(_health(200, start=3), [])
         finally:
             os._exit(0)
     assert child > 0
@@ -576,7 +577,8 @@ def _log_records(otlp):
 def test_health_records_start_the_compact_ring_and_travel_under_the_built_ins():
     import gzip
 
-    # No binding has an encoding: the first health records start the compact ring.
+    # No binding has an encoding: the first health records start the compact ring. They wait in
+    # the health lane, apart from the ring's records, and leave in batches of their own.
     events = _events([["service.name", "api"]])
     taken = events.offer_health(
         [("", "capability", "incompatible", "unsupported_capability", 1, 0)],
@@ -587,7 +589,9 @@ def test_health_records_start_the_compact_ring_and_travel_under_the_built_ins():
     # Started: at least the quiet minimum. The keeper sizes it from the recent write rate, so a
     # tick right after these writes can raise it.
     assert events.stats()["ring_spare_target"] >= 1 << 20
-    batch = events.take(5.0)
+    assert events.stats()["admitted"] == 0 and events.stats()["health_admitted"] == 2
+    assert events.take(0.0) is None
+    batch = events.take_health(5.0)
     assert batch is not None and batch.count == 2
     # No definitions known: the consumer needs none for the built-ins.
     otlp, count, stream_id, _ = _native.decode_observation_batch(gzip.decompress(batch.body), [])
