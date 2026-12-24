@@ -392,6 +392,18 @@ def test_past_the_limit_the_oldest_waiting_call_is_two_records(
     assert records == [("struct-sdk-anthropic", False), (PACKAGE_SCOPE, True), ("struct-sdk-anthropic", True)]
 
 
+def test_spans_that_cannot_be_merged_are_two_records(backends: _Backends, monkeypatch: pytest.MonkeyPatch) -> None:
+    """As without the pairing. A later OpenTelemetry could change how a span is made."""
+    monkeypatch.setattr(_anthropic_spans, "ReadableSpan", None)
+    _client().messages.create(**CALL)
+    stream = _client().messages.create(stream=True, **CALL)
+    while next(stream).type != "message_stop":
+        pass
+    assert len(_calls(backends.struct())) == 3  # the flush sends the answered chat span
+    stream.close()
+    assert sorted(_scope(span) for span in _calls(backends.struct())) == [PACKAGE_SCOPE] * 2 + ["struct-sdk-anthropic"] * 2
+
+
 def test_shutdown_sends_a_call_whose_other_span_is_still_open(backends: _Backends) -> None:
     unread = _client().messages.with_raw_response.create(stream=True, **CALL)
     chat = trace.get_tracer("framework").start_span("chat", attributes={"gen_ai.operation.name": "chat"})

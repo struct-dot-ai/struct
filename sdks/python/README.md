@@ -494,7 +494,8 @@ out the calls that Struct doesn't trace.
 If you turned on the package's own recording of prompts and answers
 (`ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content`), set
 [`content_capture`](#content-capture) as well to see them in Struct. The
-`chat` span doesn't take them from the package's span.
+`chat` span doesn't take them from the package's span. A call Struct doesn't
+trace still arrives with them.
 
 #### MCP
 

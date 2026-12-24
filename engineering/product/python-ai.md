@@ -583,13 +583,15 @@ covers keeps the package's span. The application's other exporters receive both 
 
 The record waits until both spans have ended. A flush sends a call whose `chat` span already has the
 answer, and shutdown sends the rest. Past 8,192 open spans, send the oldest call's spans as two
-records, so that one that never ends cannot use up memory or hide tokens.
+records, so that one that never ends cannot use up memory or hide tokens. If two spans can't be
+merged, send both.
 
 See the tests `test_struct_receives_one_record_and_the_hosts_backend_both`,
 `test_every_form_of_call_is_one_record`,
 `test_the_record_has_the_packages_fields_but_not_its_content_or_web_request`,
 `test_a_call_struct_does_not_trace_keeps_the_packages_span`,
-`test_shutdown_sends_a_call_whose_other_span_is_still_open` and
-`test_past_the_limit_the_oldest_waiting_call_is_two_records`.
+`test_shutdown_sends_a_call_whose_other_span_is_still_open`,
+`test_past_the_limit_the_oldest_waiting_call_is_two_records` and
+`test_spans_that_cannot_be_merged_are_two_records`.
 
 Verified by: [test_anthropic_own_spans.py](../../sdks/python/tests/test_anthropic_own_spans.py)

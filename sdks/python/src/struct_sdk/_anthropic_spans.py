@@ -32,7 +32,8 @@ _WEB_REQUEST = frozenset({"http.request.method", "http.response.status_code", "h
 """Left to the HTTP client's own span: Struct counts web requests by these fields."""
 _COVERING_SPAN = otel_context.create_key("struct.covering_chat_span")
 _MAX_OPEN_SPANS = 8192
-"""A span that never ends would hold its call for good. Past this many, the oldest call is split."""
+"""A span that never ends would hold its call for good. Past this many, the oldest call is split. The
+send queue holds more than this, so a shutdown can queue every call that waits."""
 
 
 class _Call:
@@ -61,30 +62,45 @@ class _Call:
         for span, processor in ((self.chat, self._chat_processor), (self.package, self._package_processor)):
             _calls.pop(span.context.span_id, None)
             if processor is not None and self._is_second_end():
-                processor.queue(_copy(span, parent=parent) if parent else span)
+                processor.enqueue_call(_copy(span, parent=parent) if parent else span)
 
     def end_package(self, span: ReadableSpan, processor: Any) -> None:
         self.package, self._package_processor = span, processor
         if self._is_second_end():
-            self._chat_processor.queue(self._merged())
+            self._send()
 
     def end_chat(self, span: ReadableSpan, processor: Any) -> None:
         self.chat, self._chat_processor = span, processor
         if self._is_second_end():
-            processor.queue(self._merged())
+            self._send()
 
     def release(self, shutdown: bool) -> None:
         if self._chat_processor is not None:
             if (shutdown or _answered(self.chat)) and self._is_second_end():
-                self._chat_processor.queue(self._merged())
+                self._send()
         elif shutdown and self._package_processor is not None and self._is_second_end():
-            self._package_processor.queue(self.package)
+            self._package_processor.enqueue_call(self.package)
 
     def _is_second_end(self) -> bool:
         try:
             return self._ends.pop()
         except IndexError:
             return False
+
+    def _send(self) -> None:
+        """Queue the merged span or, if it can't be made, the two spans as they are."""
+        try:
+            merged = self._merged()
+        except Exception:
+            from struct_sdk.core import _suppressed
+
+            _suppressed("anthropic_spans.merge")
+            _calls.pop(self.package.context.span_id, None)
+            self._chat_processor.enqueue_call(self.chat)
+            if self._package_processor is not None:
+                self._package_processor.enqueue_call(self.package)
+        else:
+            self._chat_processor.enqueue_call(merged)
 
     def _merged(self) -> ReadableSpan:
         from struct_sdk._operation_details import CONTENT_KEYS

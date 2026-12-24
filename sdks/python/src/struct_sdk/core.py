@@ -1241,17 +1241,16 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
         finally:
             _in_struct_export.reset(token)
 
-    def queue(self, span: ReadableSpan) -> None:
-        super().on_end(span)
+    def enqueue_call(self, span: ReadableSpan) -> None:
+        with _struct_export_scope():
+            super().on_end(span)
 
     def force_flush(self, timeout_millis: Optional[int] = None) -> bool:
-        with _struct_export_scope():
-            _anthropic_spans.release(shutdown=False)
+        _anthropic_spans.release(shutdown=False)
         return super().force_flush(timeout_millis)
 
     def shutdown(self) -> None:
-        with _struct_export_scope():
-            _anthropic_spans.release(shutdown=True)
+        _anthropic_spans.release(shutdown=True)
         super().shutdown()
 
 
