@@ -203,9 +203,9 @@ OpenTelemetry exporters retry a `502` or `503` by themselves.
 
 ## Struct's SDKs
 
-Struct has its own SDKs for Python (`struct-sdk` 0.5.34 on PyPI) and TypeScript (`@struct-ai/sdk`
-0.5.5 on npm). They send traces, logs and metrics as OTLP over HTTP with the ingest key, so they can
-send to your Struct. Their default address is Struct's hosted service, so always give them yours:
+Struct has its own SDKs for Python (`struct-sdk` on PyPI) and TypeScript (`@struct-ai/sdk` on npm).
+They send traces, logs and metrics as OTLP over HTTP with the ingest key, so they can send to your
+Struct. Their default address is Struct's hosted service, so always give them yours:
 
 ```python
 import os
@@ -234,7 +234,7 @@ struct.init({
 ```
 
 The SDK sends telemetry to `endpoint` and reads its Observation configuration from `api_url` or
-`apiUrl`. [Observations](#observations) lists the releases that can load it and what else they need.
+`apiUrl`. [Observations](#observations) says which releases can load it and what else they need.
 
 ## Observations
 
@@ -255,8 +255,8 @@ How the pieces fit together:
 
 To load this server's Observations, an application needs:
 
-- **A release that can read them.** For Python, `struct-sdk` 0.5.32, 0.5.33 or 0.5.34. For Node.js,
-  `@struct-ai/sdk` 0.5.3 or 0.5.5. The releases just before these, `struct-sdk` 0.5.31 and
+- **A release that can read them.** `struct-sdk` 0.5.32 or later for Python, or `@struct-ai/sdk`
+  0.5.3 or later for Node.js. The releases just before these, `struct-sdk` 0.5.31 and
   `@struct-ai/sdk` 0.5.1, do not read `scope.scopeId`: they report `invalid_descriptor` and
   install no Observation. Their traces, logs and metrics are not affected.
 - **The API address.** Set `api_url` (Python) or `apiUrl` (Node.js) in `struct.init()`, or
