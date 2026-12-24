@@ -6,7 +6,8 @@ model calls and tokens by their labels, so only one of the two keeps those: the 
 package's token counts if that span ended first.
 
 A ``chat`` span can end before any token count is known, because the app reads a raw response later or a
-framework leaves a stream early. The package's span then keeps the labels instead.
+framework leaves a stream early. The package's span then keeps the labels instead. So does one that failed
+before a framework went on to its next model: the ``chat`` span has only the outcome.
 
 Nothing waits for the other span. If the app shuts down between the two, the open one goes out as it is.
 
@@ -35,6 +36,7 @@ _OPERATION = "gen_ai.operation.name"
 _PROVIDER = "gen_ai.provider.name"
 _MODEL = "gen_ai.request.model"
 _SESSION = "gen_ai.conversation.id"
+_RESPONSE_ID = "gen_ai.response.id"
 _USAGE = "gen_ai.usage."
 _COUNTED_BY = frozenset({_OPERATION, _PROVIDER, _MODEL, "gen_ai.response.model"})
 _CALL = "_struct_anthropic_call"
@@ -49,7 +51,10 @@ class _Call:
     already be held. ``dict.pop`` is atomic, so a package span's counts go out on one record only.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, chat: Any) -> None:
+        self.session = chat.attributes.get(_SESSION)
+        self.several_models = "," in str(chat.attributes.get(_MODEL))
+        self.failed_try = False
         self.chat: Optional[ReadableSpan] = None  # once it has ended
         self.packages: dict[int, ReadableSpan] = {}  # those that ended, until their counts are on a record
 
@@ -58,18 +63,24 @@ class _Call:
         packages = [span for key in list(self.packages) if (span := self.packages.pop(key, None)) is not None]
         if packages:
             return _counted_chat(chat, packages)
+        if self.failed_try:  # another model's answer, or the last failure again
+            return _uncounted(chat) if _failed(chat) else chat
         return chat if _counts(chat) else _uncounted(chat)
 
     def package_ended(self, package: ReadableSpan) -> ReadableSpan:
+        if self.several_models and _failed(package) and _RESPONSE_ID not in (package.attributes or {}):
+            self.failed_try = True
+            return self._counted(package)
         span_id = package.context.span_id
         self.packages[span_id] = package
         chat = self.chat
         if chat is None or self.packages.pop(span_id, None) is None or _counts(chat):
             return _uncounted(package)
-        attributes = {**(package.attributes or {}), **_package_counts(package)}
-        if _SESSION in (chat.attributes or {}):
-            attributes[_SESSION] = (chat.attributes or {})[_SESSION]
-        return _with(package, attributes)
+        return self._counted(package)
+
+    def _counted(self, package: ReadableSpan) -> ReadableSpan:
+        session = {_SESSION: self.session} if self.session else {}
+        return _with(package, {**(package.attributes or {}), **_package_counts(package), **session})
 
 
 _spans: "WeakValueDictionary[int, Any]" = WeakValueDictionary()
@@ -89,7 +100,7 @@ def started(span: Any) -> None:
     for owner in (otel_context.get_value(_GENAI_SUPPRESS_KEY), trace.get_current_span()):
         chat: Any = getattr(owner, "_span", owner)  # pydantic-ai's spans are wrapped
         if _covers(chat, span):
-            vars(span)[_CALL] = vars(chat).setdefault(_CALL, _Call())
+            vars(span)[_CALL] = vars(chat).setdefault(_CALL, _Call(chat))
             _spans[chat.context.span_id], _spans[span.context.span_id] = chat, span
             return
 
@@ -147,14 +158,14 @@ def _counted_chat(chat: ReadableSpan, packages: list[ReadableSpan]) -> ReadableS
         attributes[key] = max(sum(counts.get(key, 0) for counts in found), own if isinstance(own, int) else 0)
     last = packages[-1]
     answered = last.attributes or {}
-    if (
-        last.status.status_code is StatusCode.ERROR
-        and chat.status.status_code is not StatusCode.ERROR
-        and "gen_ai.response.id" in answered
-    ):
+    if _failed(last) and not _failed(chat) and _RESPONSE_ID in answered:
         # The server cut the stream short, which the app does not see.
         return _with(chat, {**attributes, "error.type": answered.get("error.type", "_OTHER")}, last.status)
     return _with(chat, attributes)
+
+
+def _failed(span: ReadableSpan) -> bool:
+    return span.status.status_code is StatusCode.ERROR
 
 
 def _with(span: ReadableSpan, attributes: dict[str, Any], status: Any = None) -> ReadableSpan:

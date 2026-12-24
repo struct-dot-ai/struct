@@ -50,6 +50,7 @@ STRUCT = "struct-sdk-anthropic"
 MODEL = "claude-sonnet-5"
 CALL: dict[str, Any] = {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
 CHAT = {"gen_ai.operation.name": "chat", "gen_ai.request.model": MODEL}
+UNNAMED_CHAT = {"gen_ai.operation.name": "chat"}
 LABELS = {"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"}
 USAGE = {"input_tokens": 20, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40, "output_tokens": 7}
 INPUT, OUTPUT = "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"
@@ -343,8 +344,7 @@ def test_a_frameworks_stream_that_fails_partway_keeps_the_tokens_it_used(backend
 
 @pytest.mark.parametrize("attempts", [["cut", MODEL], [MODEL, "claude-refused"]], ids=["cut, answered", "answered, refused"])
 def test_a_framework_that_got_its_answer_has_no_failed_call(backends: _Backends, attempts: list[str]) -> None:
-    attributes = {**CHAT, "gen_ai.request.model": f"fallback:cut,claude-refused,{MODEL}"}
-    chat = trace.get_tracer("framework").start_span("chat", attributes=attributes)
+    chat = trace.get_tracer("framework").start_span("chat", attributes=UNNAMED_CHAT)
     window = core.suppress_genai_token(chat)
     for model in attempts:
         client = _client(lambda request: _stream(EVENTS[:3])) if model == "cut" else _client()
@@ -374,9 +374,7 @@ def test_a_frameworks_current_chat_span_covers_the_call(backends: _Backends, nam
 @pytest.mark.parametrize("current", [True, False])
 def test_calls_under_one_chat_span_count_once_with_all_their_tokens(backends: _Backends, current: bool) -> None:
     """A framework that tries again, after a refusal or not. LangChain's chat span is not the current one."""
-    chat = trace.get_tracer("framework").start_span(
-        "chat", attributes={**CHAT, "gen_ai.request.model": f"fallback:claude-refused,{MODEL}", INPUT: 360, OUTPUT: 7}
-    )
+    chat = trace.get_tracer("framework").start_span("chat", attributes={**UNNAMED_CHAT, INPUT: 360, OUTPUT: 7})
     window = None if current else core.suppress_genai_token(chat)
     with trace.use_span(chat if current else trace.INVALID_SPAN):
         with pytest.raises(anthropic.BadRequestError):
@@ -386,6 +384,37 @@ def test_calls_under_one_chat_span_count_once_with_all_their_tokens(backends: _B
     core.reset_genai(window)
     chat.end()
     _one_counted(backends, "framework", tokens={key: 2 * value for key, value in TOKENS.items()})
+
+
+OTHER_MODELS_ANSWER = {"gen_ai.request.model": "other-model", INPUT: 5}
+
+
+@pytest.mark.parametrize(
+    ("tries", "outcome", "counted"),
+    [
+        (["claude-refused", MODEL], {INPUT: 360}, [(PACKAGE, {}), ("framework", TOKENS)]),
+        (["claude-refused"], OTHER_MODELS_ANSWER, [(PACKAGE, {}), ("framework", {INPUT: 5})]),
+        (["claude-refused"], {"gen_ai.request.model": "other-model"}, [(PACKAGE, {}), ("framework", {})]),
+        (["claude-refused", "claude-refused-too"], None, [(PACKAGE, {}), (PACKAGE, {})]),
+    ],
+    ids=["claude answers", "another model answers", "another model answers without counts", "no model answers"],
+)
+def test_a_failed_try_before_a_frameworks_next_model_counts_by_itself(
+    backends: _Backends, tries: list[str], outcome: Optional[dict[str, Any]], counted: list[Any]
+) -> None:
+    """pydantic-ai has one chat span for all of its fallback model's tries."""
+    models = f"fallback:claude-refused,claude-refused-too,{MODEL},other-model"
+    attributes = {**CHAT, "gen_ai.request.model": models, "gen_ai.conversation.id": "s-1"}
+    with trace.get_tracer("framework").start_as_current_span("chat", attributes=attributes) as chat:
+        for model in tries:
+            with contextlib.suppress(anthropic.BadRequestError):
+                _client().messages.parse(**{**CALL, "model": model}, output_format=int)
+        chat.set_attributes(outcome or {})
+        chat.set_status(StatusCode.UNSET if outcome else StatusCode.ERROR)
+    records = _calls(backends.struct())
+    assert [(_scope(span), _tokens(span)) for span in records] == counted
+    assert [span.status.status_code is StatusCode.ERROR for span in records] == [scope == PACKAGE for scope, _ in counted]
+    assert {(span.attributes or {})["gen_ai.conversation.id"] for span in records} == {"s-1"}
 
 
 def test_a_larger_count_on_the_chat_span_is_kept(backends: _Backends) -> None:
