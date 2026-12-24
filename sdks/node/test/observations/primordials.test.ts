@@ -21,7 +21,8 @@ const tsconfig = join(pkg, 'tsconfig.json');
 function runtimeFiles(): string[] {
   return readdirSync(runtimeDir, { recursive: true, encoding: 'utf8' })
     .filter((name) => name.endsWith('.ts') && name !== 'primordials.ts')
-    .map((name) => join(runtimeDir, name));
+    .map((name) => join(runtimeDir, name))
+    .concat(join(pkg, 'src', 'network-route.ts'));
 }
 
 describe('primordials', () => {

@@ -18,11 +18,13 @@
  */
 import * as crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import type { ClientRequest, ClientRequestArgs } from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { hrtime } from 'node:process';
 import { Readable } from 'node:stream';
+import * as tls from 'node:tls';
 import { TextDecoder, TextEncoder, types } from 'node:util';
 import * as zlib from 'node:zlib';
 
@@ -224,6 +226,29 @@ export const saved = Object.freeze({
   bufferIndexOf: Buffer.prototype.indexOf,
   bufferToString: Buffer.prototype.toString,
   // HTTP, sockets and cancellation.
+  HttpAgent: http.Agent,
+  HttpsAgent: https.Agent,
+  releaseAgent: http.Agent.prototype.destroy,
+  enqueueRequest: (http.Agent.prototype as unknown as { addRequest: (request: ClientRequest, options: ClientRequestArgs) => void }).addRequest,
+  setHeader: http.ClientRequest.prototype.setHeader,
+  setRequestTimeout: http.ClientRequest.prototype.setTimeout,
+  setSocketTimeout: net.Socket.prototype.setTimeout,
+  destroySocket: net.Socket.prototype.destroy,
+  off: EventEmitter.prototype.removeListener,
+  tlsConnect: tls.connect,
+  tcpConnect: net.connect,
+  Socket: net.Socket,
+  isIP: net.isIP,
+  BlockList: net.BlockList,
+  blockAddress: net.BlockList.prototype.addAddress,
+  blockRange: net.BlockList.prototype.addRange,
+  blockSubnet: net.BlockList.prototype.addSubnet,
+  blocked: net.BlockList.prototype.check,
+  process,
+  nextTick: process.nextTick,
+  Error,
+  decodeURIComponent,
+  urlOrigin: getterOf(URL.prototype, 'origin') as (this: unknown) => string,
   httpRequest: http.request,
   httpsRequest: https.request,
   clientRequestEnd: http.ClientRequest.prototype.end,

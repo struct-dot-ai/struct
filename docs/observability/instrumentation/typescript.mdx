@@ -121,6 +121,31 @@ This guide describes `@struct-ai/sdk` `0.5.0` and later (`0.5.1` adds the esbuil
 - **Whole-app preload** (`@struct-ai/sdk/register`) requires Node.js `22.22.3+`, `24.11.1+`, or `26+`. On older releases it logs a warning and starts nothing.
 - **Observations** require an even-numbered Node.js release line (`22`, `24`, or `26`). Build-time transforms work on Node.js `22.15+`, `24+`, and `26+`. The load-time hook requires `22.22.3+`, `24.13.1+`, or `26+` (and skips `.next` output, so Next.js always uses `withStruct`).
 
+## Route Struct traffic through a company proxy
+
+Check that your installed version includes proxy routing for all signals. In
+earlier versions, Node's proxy switch could route Observation requests while
+ordinary telemetry connected directly. Check existing variables before upgrading.
+
+Set `HTTPS_PROXY` for HTTPS destinations, `HTTP_PROXY` for HTTP, or `ALL_PROXY`
+as a fallback. For example, set `HTTPS_PROXY=http://<proxy-host>:8080` after
+replacing `<proxy-host>`. Nonempty lowercase names take precedence. No global
+Node switch is required. The SDK doesn't reroute your app's own traffic.
+
+Use `NO_PROXY` to bypass the proxy for exact names, suffixes such as `.example.com`,
+hosts with ports, IP literals, dash-separated IP ranges, CIDR networks or `*`.
+IP rules only match literal addresses. Check the API and ingest hosts separately.
+
+Both HTTP and HTTPS proxies accept Basic authentication. Supply percent-encoded
+credentials through your secret store and use HTTPS to protect them in transit.
+Keep your destination URLs on HTTPS too: a proxy forwarding plain HTTP sees the
+Struct key, even over a secure connection to the proxy.
+
+An invalid proxy, rejected credentials or untrusted certificate can interrupt
+polling and delivery. Struct won't retry directly. Check the proxy and destination
+certificates with Node's trust settings, not the app's OpenTelemetry certificate
+options. Restart after changing settings, credentials or `NODE_EXTRA_CA_CERTS`.
+
 ## Whole-app OpenTelemetry telemetry
 
 `struct.init()` does not install global OpenTelemetry providers and does not instrument HTTP, databases, Redis, or Pino. To send whole-app traces, logs, and metrics to Struct, use either the zero-code preload or Struct's OpenTelemetry factories inside your own providers.
@@ -465,6 +490,8 @@ What `struct.init()` creates and runs:
    - **`@langchain/core` and `@langchain/langgraph`** — hooks `CallbackManager.configure` / `_configureSync` to trace `BaseChatModel` (`chat {model}`), `StructuredTool` (`execute_tool {name}`), `BaseRetriever` (`retrieval {name}`), and `Pregel` graphs (`invoke_agent {name}`).
 3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, neither `serviceName` nor `environment` is an empty string (leaving one out doesn't stop Observations), an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread.
 4. **Manual scopes & explicit shutdown:** enables `struct.agent()` and `struct.tool()`. Starting in `0.5.3`, `struct.init()` installs **no** `beforeExit` or signal listeners — your application owns shutdown. Call `await struct.flush()` (default 2-second wait, never rejects, keeps the SDK running) before a serverless handler returns, or use Next.js `withStruct` + `enableRequestFlush` on Vercel. Call `await struct.shutdown()` (default `shutdownTimeoutMs`: `5000` ms) when the process is shutting down.
+
+   A `flush()` timeout only stops waiting. At the `shutdown()` deadline, Struct cancels its own unfinished span and log exports and retries, both direct and through a proxy. You can lose records that haven't reached Struct. Your application remains responsible for shutting down providers it supplies.
 
 ### Disable AI auto-instrumentation
 

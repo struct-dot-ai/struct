@@ -189,11 +189,16 @@ Verified by: [dd-trace-provider.test.ts](../../sdks/node/test/otel-vendors/dd-tr
 ## SDK-TS-18 — shutdown() returns within its timeout
 
 Resolve shutdown without rejecting, even when an exporter hangs. Prefer the caller’s timeout, then
-`shutdownTimeoutMs`, then 5,000 ms.
+`shutdownTimeoutMs`, then 5,000 ms. Give Observations, logs and spans their final drain
+in that order. At the deadline, cancel the SDK's own pending span and log exports, including
+queued sends, retries and direct or proxied connections. Do not start another wait or stop
+the application's providers. A `flush()` timeout still stops only the wait.
 
 See the test `hanging span exporter — returns within default 5s timeout`.
 
 Verified by: [shutdown.test.ts](../../sdks/node/test/fault-isolation/shutdown.test.ts)
+
+Verified by: [network-routing.test.ts](../../sdks/node/test/network-routing.test.ts)
 
 ## SDK-TS-19 — Oversized content stays valid JSON
 
@@ -347,6 +352,25 @@ Verified by: [private-identity.test.ts](../../sdks/node/test/private-identity.te
 See the test `fall back to STRUCT_INGEST_KEY and STRUCT_INGEST_URL, and options win over them`.
 
 Verified by: [otel-factories.test.ts](../../sdks/node/test/otel-factories.test.ts)
+
+## SDK-TS-75 — Choose a proxy separately for each Struct destination
+
+Read the [proxy settings](../../sdks/node/README.md#company-proxies) when building
+Struct's exporters and Observation transport. This applies to explicit initialization,
+factories and preloads without a global switch. Use the destination scheme's proxy,
+then the fallback, unless a bypass matches. Keep host agents, dispatchers and
+OpenTelemetry trust and identity settings independent.
+
+Forward HTTP requests with the absolute URL. For HTTPS, send only proxy credentials
+and the target authority on CONNECT, then verify TLS to the target. Verify a secure
+proxy separately. Never switch to a direct route on failure. Ordinary exports retry
+transient errors within their existing budget; a rejected tunnel or invalid proxy
+can lose a batch immediately. Later requests can recover when the proxy returns,
+but changes to the proxy URL, credentials or trusted roots require a restart.
+
+Verified by: [routing tests](../../sdks/node/test/network-routing.test.ts)
+
+Verified by: [tunnel and cancellation tests](../../sdks/node/test/tunnel.test.ts)
 
 ## SDK-TS-32 — Factory batching and attempt limits
 
