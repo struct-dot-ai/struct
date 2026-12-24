@@ -228,15 +228,15 @@ function forVersionSeven(markdown) {
     )
     .replace(/^## (?:Agent command paths|Choose the command path).*\n[\s\S]*?(?=^## )/m, '')
     .replace(
-      /^Run `struct --help`. If it lists `agent`, use the upcoming Agent paths[\s\S]*?(?=^Monitoring controls)/m,
+      /^Run `struct --help`. If it lists `agent`, use the (?:upcoming|CLI 7\.0\.0) Agent paths[\s\S]*?(?=^Monitoring controls)/m,
       ''
     )
     .replace(
       / Check `struct --help` before scheduling .*?The person can also/m,
       ' Use `struct agent automations create` to schedule them. The person can also'
     )
-    .replace(/ \(upcoming CLI\) or `[^\n`]+` \(CLI 6\.1\.0\)/g, '')
-    .replace(/ \(upcoming CLI, `[^\n`]+` on 6\.1\.0\)/g, '')
+    .replace(/ \((?:upcoming CLI|CLI 7\.0\.0)\) or `[^\n`]+` \(CLI 6\.1\.0\)/g, '')
+    .replace(/ \((?:upcoming CLI|CLI 7\.0\.0), `[^\n`]+` on 6\.1\.0\)/g, '')
     .replace(/ once the upcoming CLI release ships;.*$/gm, '.')
     .replace(' (upcoming CLI release; until then, verify with a controlled disposable monitor)', '')
     .replace('`paired_events`, ', '`node_functions`, ')
