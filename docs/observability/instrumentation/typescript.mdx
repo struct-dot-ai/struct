@@ -676,7 +676,7 @@ Use it instead of `app.enableShutdownHooks()`. That closes the app and then send
 
 - **Close everything else that keeps Node running,** such as database pools, queue consumers, timers and WebSockets. If something stays open, the platform force-kills the app and its last metrics are lost.
 - **Call `struct.shutdown()` last,** after your other cleanup. AI spans and Observation events recorded after it aren't sent.
-- **Fastify:** call `app.close()` instead of `server.close()`, and use `app.server` in the two lines below the comment.
+- **Fastify:** call `app.close()` instead of `server.close()`, and use `app.server` in the two lines below the comment. Pass a `host` to `app.listen()`, such as `0.0.0.0` in a container. Without one, Fastify can start a second server that those lines don't reach.
 - **Your own OpenTelemetry setup:** also call its `sdk.shutdown()`, which sends what Struct's processors and metric reader hold.
 - **Start Node directly in a container.** In a Dockerfile, use `CMD ["node", "server.js"]`, not `CMD node server.js` or `npm start`. End a start script with `exec node server.js`. Otherwise the shell or npm gets the signal, and Node is killed before it has sent its data.
 - **Leave time for it.** If Struct can't be reached, a preload adds up to 2 seconds to the stop. `struct.shutdown()` and your own `sdk.shutdown()` can add up to 15. Set your platform's stop timeout longer than that plus your slowest request. The default is 10 seconds in Docker and 30 in Kubernetes.
