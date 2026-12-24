@@ -25,7 +25,6 @@ and process metrics bind to the process that ran it.
 
 from __future__ import annotations
 
-import codecs
 import copy
 import functools
 import io
@@ -38,7 +37,7 @@ import threading
 import warnings
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, entry_points, version
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, TextIO, cast
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from opentelemetry import context, metrics, trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, Context
@@ -790,16 +789,16 @@ def _warn_once(text: str) -> None:
     stderr = sys.stderr
     file = getattr(stderr, "buffer", None)
     file = getattr(file, "raw", file)
-    unbuffered: Optional[TextIO] = None
     if (
         type(stderr) is io.TextIOWrapper
         and isinstance(file, io.FileIO)
         and warnings.showwarning is getattr(warnings, "_showwarning_orig", None)
     ):
-        if _nobody_reads(file):
-            return
-        unbuffered = cast(TextIO, codecs.getwriter(stderr.encoding)(file, "backslashreplace"))
-    warnings.showwarning(UserWarning(text), UserWarning, __file__, line, unbuffered, "")
+        shown = io.StringIO()
+        warnings.showwarning(UserWarning(text), UserWarning, __file__, line, shown, "")
+        _write_or_move_on(file, shown.getvalue().encode(stderr.encoding, "backslashreplace"))
+    else:
+        warnings.showwarning(UserWarning(text), UserWarning, __file__, line, None, "")
 
 
 def _warning_action(text: str, line: int) -> str:
@@ -817,14 +816,27 @@ def _warning_action(text: str, line: int) -> str:
     return "default"
 
 
-def _nobody_reads(file: io.FileIO) -> bool:
-    """Whether ``file`` is a pipe or socket whose reader has gone. Python ignores the SIGPIPE that a
-    write to one sends, but an app that restored the signal's default action would end there."""
-    if not hasattr(select, "poll"):
-        return False
-    poll = select.poll()
-    poll.register(file, select.POLLOUT)
-    return any(events & (select.POLLERR | select.POLLHUP) for _, events in poll.poll(0))
+def _write_or_move_on(file: io.FileIO, data: bytes) -> None:
+    """Write ``data`` from a thread of its own, and wait a second at most for it: a full pipe or socket
+    holds up a write until its reader reads again, which may be never."""
+
+    def write() -> None:
+        if hasattr(select, "poll"):
+            # Wait for room. If the reader has gone, write nothing: Python ignores the SIGPIPE that a
+            # write would send, but an app that restored its default action would end there.
+            poll = select.poll()
+            poll.register(file, select.POLLOUT)
+            if any(events & (select.POLLERR | select.POLLHUP) for _, events in poll.poll()):
+                return
+        file.write(data)
+
+    worker = threading.Thread(
+        target=lambda: _contain_logged(write, site="auto.django_settings_hint"),
+        name="struct-sdk-warning",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(1)
 
 
 def _guard_structlog_processor(instrumentor_class: Any) -> bool:
