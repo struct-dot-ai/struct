@@ -38,16 +38,6 @@ export function CliQuickstartLink({ href }: { href: string }) {
   );
 }
 
-/** `local` may already be saved for another server, and every command here would go to that one. */
-export function CliProfileNote({ server }: { server: string }) {
-  return (
-    <>
-      If <code>profile show</code> does not report {server}, replace <code>local</code> with another
-      name in every command here, sign-in included.
-    </>
-  );
-}
-
 export function CliSetupDialog({
   open,
   onOpenChange,

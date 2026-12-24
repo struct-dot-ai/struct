@@ -3,12 +3,15 @@ import { cn } from '../cn';
 import { outlinedButton, raisedSurface } from '../redesign/classes';
 import { copyText } from '../redesign/copyText';
 import { Popover, PopoverContent, PopoverTrigger } from '../redesign/popover';
-import { CliProfileNote } from '../services/CliSetup';
 import { agentPrompt } from './listFilters';
 import { useObservations } from './source';
 import type { CodePick } from './listFilters';
 
-/** A self-hosted server is a named CLI profile; without one the CLI talks to Struct Cloud. */
+/** Naming the server in every command makes the CLI refuse a profile saved for another one. */
+function selfHostedCli(server: string) {
+  return `struct --profile local --mode self-hosted --server ${server}`;
+}
+
 function cliSteps(cli: string) {
   return [
     `${cli} observations guide`,
@@ -94,16 +97,13 @@ export function AddObservationPanel({
               <>
                 {`Use CLI 7. If needed, sign in first with a key that can publish observations: struct login --profile local --mode self-hosted --server ${setup.server}`}
                 <span className="mt-1 block">
-                  <CliProfileNote server={setup.server} />
+                  If the CLI reports a conflict, <code>local</code> is taken. Use another name in
+                  every command, sign-in included.
                 </span>
               </>
             )
           }
-          code={
-            setup === 'connected'
-              ? cliSteps('struct')
-              : `struct --profile local profile show\n${cliSteps('struct --profile local')}`
-          }
+          code={cliSteps(setup === 'connected' ? 'struct' : selfHostedCli(setup.server))}
         />
       </PopoverContent>
     </Popover>

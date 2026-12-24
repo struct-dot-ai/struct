@@ -6,7 +6,6 @@ import { useParams } from 'react-router-dom';
 import {
   ServicesContext,
   ServicesList,
-  CliProfileNote,
   CliQuickstartLink,
   CliSetupButton,
   CliSetupDialog,
@@ -63,7 +62,12 @@ export function ServicesPage() {
           onOpenChange={setSetup}
           setupPrompt={setupPrompt(loginServer())}
           cliCommands={cliCommands(loginServer())}
-          commandNote={<CliProfileNote server={loginServer()} />}
+          commandNote={
+            <>
+              If <code>profile show</code> does not report {loginServer()}, replace{' '}
+              <code>local</code> with another name in every command here, sign-in included.
+            </>
+          }
           links={<CliQuickstartLink href={QUICKSTART} />}
         />
       ) : null}

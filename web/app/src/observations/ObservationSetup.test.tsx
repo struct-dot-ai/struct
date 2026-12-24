@@ -114,14 +114,14 @@ it('narrows a populated list through Services and the full code point tree befor
     )
   );
   expect(write.mock.calls[0][0]).toContain(`\`${window.location.origin}\` with CLI 7`);
+  const cli = `struct --profile local --mode self-hosted --server ${window.location.origin}`;
   expect(write).toHaveBeenNthCalledWith(
     2,
     [
-      'struct --profile local profile show',
-      'struct --profile local observations guide',
-      'struct --profile local observations draft --file draft.json --document observations.json',
-      'struct --profile local observations preview <draft-id> --for 5m',
-      'struct --profile local observations publish <draft-id>',
+      `${cli} observations guide`,
+      `${cli} observations draft --file draft.json --document observations.json`,
+      `${cli} observations preview <draft-id> --for 5m`,
+      `${cli} observations publish <draft-id>`,
     ].join('\n')
   );
   expect(write).toHaveBeenCalledTimes(2);

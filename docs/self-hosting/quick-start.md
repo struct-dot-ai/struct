@@ -217,7 +217,7 @@ use the HTTP requests above. For CLI 7, create a [scoped API key](keys.md#api-ke
 with `monitors:read` for this example. Use HTTPS for remote servers.
 
 ```bash
-struct login --profile local --mode self-hosted --server http://127.0.0.1:8080
+struct login --profile local --mode self-hosted --server http://localhost:8080
 struct --profile local profile show
 struct --profile local monitors list --json
 struct --profile local docs list
