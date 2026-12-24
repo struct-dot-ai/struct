@@ -11,34 +11,54 @@ export interface ReaderMethods {
 
 const METHODS = ["next", "return", "throw"] as const;
 
+/** What a call put on a reader, and the methods it replaced. */
+interface Change {
+  call: object;
+  put: ReaderMethods;
+  own: ReaderMethods;
+  order: number;
+}
+
+const changes = new WeakMap<object, Change>();
+let changesMade = 0;
+
 /**
  * Lets Struct follow the readers that one call's stream hands out through `open`. `wrap` gets the
  * package's own `next`, `return` and `throw`, and what it returns takes their place on the reader.
  * The app keeps the package's reader, so whatever else that reader offers still works: looping
  * over the rest after a `next()` by hand, `await using`, and anything a newer version adds.
  *
- * If the methods can't be put on the reader, the app gets a stand-in that has them and inherits
- * everything else. A stream may hand out the same reader again (LangChain's stream is its own
- * reader), so the call remembers the ones it changed.
+ * If the methods can't be put on the reader, or an earlier call already changed it, the app gets a
+ * stand-in that has them and inherits everything else. A stand-in goes straight to the package's
+ * own methods, so a read passes through one layer, however many calls had the reader before.
  */
 export function followReaders<T>(open: () => T, wrap: (own: ReaderMethods) => ReaderMethods): () => T {
-  const followed = new WeakSet<object>();
+  const call = {};
   return () => {
+    const madeBefore = changesMade;
     const reader = open();
-    if (typeof reader !== "object" || reader === null || followed.has(reader)) return reader;
+    if (typeof reader !== "object" || reader === null) return reader;
+    const change = changes.get(reader);
+    // A stream may hand out the same reader again: LangChain's stream is its own reader.
+    if (change?.call === call) return reader;
+    // A change made while `open` ran comes from another call that got this same stream. It stays,
+    // so that both calls are recorded.
+    const earlier = change && change.order <= madeBefore ? change : undefined;
     try {
       const own = {} as ReaderMethods;
       for (const name of METHODS) {
         const method = (reader as Partial<ReaderMethods>)[name];
-        if (typeof method === "function") own[name] = (...args) => Reflect.apply(method, reader, args);
+        if (typeof method !== "function") continue;
+        // The package may have given the reader a new method since the earlier call.
+        own[name] = method === earlier?.put[name] ? earlier.own[name]! : (...args) => Reflect.apply(method, reader, args);
       }
-      const wrapped = wrap(own);
+      const put = wrap(own);
       const methods: PropertyDescriptorMap = {};
       for (const name of METHODS) {
-        if (wrapped[name]) methods[name] = { value: wrapped[name], writable: true, configurable: true };
+        if (put[name]) methods[name] = { value: put[name], writable: true, configurable: true };
       }
-      if (!putAll(reader, methods)) return Object.create(reader, methods) as T;
-      followed.add(reader);
+      if (earlier || !putAll(reader, methods)) return Object.create(reader, methods) as T;
+      changes.set(reader, { call, put, own, order: ++changesMade });
     } catch {
       // The reader's own methods can't even be looked up: leave it to the app as it is.
     }

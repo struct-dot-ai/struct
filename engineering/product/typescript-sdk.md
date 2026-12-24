@@ -166,8 +166,8 @@ See the test `LangChain's fromAsyncGenerator() passes on every argument`.
 Verified by: [call-arguments.test.ts](../../sdks/node/test/integrations/call-arguments.test.ts)
 
 When Struct follows a stream, the app keeps the reader its AI package made, so everything that
-reader offers still works. If that reader can't be changed, the app gets a stand-in that inherits
-the rest from it.
+reader offers still works. If that reader can't be changed, or an earlier call already changed it,
+the app gets a stand-in that inherits the rest from it.
 
 See the test `reads one piece by hand and loops over the rest`.
 

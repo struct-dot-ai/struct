@@ -6,11 +6,15 @@
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
+import { setTimeout as wait } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 import { SpanStatusCode } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { getSessionId, runWithContext } from "../../src/context.js";
 import type { StructSDK } from "../../src/core.js";
 import { patchCopy, wrapCreate } from "../../src/integrations/anthropic.js";
 import * as langchain from "../../src/integrations/langchain.js";
@@ -165,13 +169,19 @@ function reusableReader(): Reader {
   };
 }
 
+/** Struct's `messages.create()` over a package that answers each call with `stream()`. */
+function createFrom(stream: () => AsyncIterable<any>): () => Promise<AsyncIterable<any>> {
+  const create = wrapCreate((async () => stream()) as never) as (params: object) => Promise<AsyncIterable<any>>;
+  return () => create({ model: "claude-x", stream: true });
+}
+
 describe("two calls in a row are each recorded once, with their answer", () => {
   /** Each call gets `stream()`. The app reads one piece by hand and loops over the rest. */
   async function expectBothRecorded(stream: () => AsyncIterable<any>): Promise<void> {
     const { spanExporter } = await setupBoth();
-    const create = wrapCreate((() => Promise.resolve(stream())) as never) as (params: object) => Promise<AsyncIterable<any>>;
+    const create = createFrom(stream);
     for (let call = 0; call < 2; call++) {
-      const reader = (await create({ model: "claude-x", stream: true }))[Symbol.asyncIterator]() as Reader;
+      const reader = (await create())[Symbol.asyncIterator]() as Reader;
       const pieces = [(await reader.next()).value];
       for await (const piece of reader) pieces.push(piece);
       expect(pieces).toEqual(events);
@@ -195,6 +205,15 @@ describe("two calls in a row are each recorded once, with their answer", () => {
     expect(reader.next !== own).toBe(changed);
   });
 
+  it("when they get the same reader, with a new next() for each call", async () => {
+    const reader = reusableReader();
+    await expectBothRecorded(() => {
+      const unread = [...events];
+      reader.next = async () => (unread.length > 0 ? { done: false, value: unread.shift() } : { done: true, value: undefined });
+      return { [Symbol.asyncIterator]: () => reader };
+    });
+  });
+
   it("when they get the same stream", async () => {
     const stream = {
       async *[Symbol.asyncIterator]() {
@@ -202,5 +221,83 @@ describe("two calls in a row are each recorded once, with their answer", () => {
       },
     };
     await expectBothRecorded(() => stream);
+  });
+});
+
+it("two calls that get the same stream before the app reads it are both recorded", async () => {
+  const { spanExporter } = await setupBoth();
+  const stream = {
+    async *[Symbol.asyncIterator]() {
+      yield* events;
+    },
+  };
+  const create = createFrom(() => stream);
+  for (const answer of [await create(), await create()]) {
+    const pieces = [];
+    for await (const piece of answer) pieces.push(piece);
+    expect(pieces).toEqual(events);
+  }
+  expect(spanExporter.getFinishedSpans()).toHaveLength(2);
+});
+
+describe("many calls, one after the other, that get the same reader", () => {
+  const sessions = Array.from({ length: 50 }, (_, call) => `session ${call}`);
+
+  function stackDepth(): number {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = Infinity;
+    const depth = new Error().stack!.split("\n").length;
+    Error.stackTraceLimit = limit;
+    return depth;
+  }
+
+  it.each<{ how: string; app: (reader: Reader) => Promise<unknown>; fails?: boolean }>([
+    { how: "reads to the end", app: async (reader) => { for await (const _ of reader); } },
+    { how: "leaves early", app: async (reader) => { for await (const _ of reader) break; } },
+    {
+      how: "gets an error from a read",
+      app: async (reader) => {
+        await reader.next();
+        await expect(reader.next()).rejects.toThrow("connection lost");
+      },
+      fails: true,
+    },
+  ])("the app $how: each read has one layer and its own call's context, and finished calls are freed", async ({ app, fails }) => {
+    const { spanExporter } = await setupBoth();
+    const reader = reusableReader();
+    const { next, return: reset } = reader;
+    const reads: Array<{ session?: string; depth: number }> = [];
+    reader.next = async () => {
+      reads.push({ session: getSessionId(), depth: stackDepth() });
+      const read = await next();
+      if (!fails || read.value === events[0]) return read;
+      await reset!();
+      throw new Error("connection lost");
+    };
+    const create = createFrom(() => ({ [Symbol.asyncIterator]: () => reader }));
+
+    const call = async (sessionId: string): Promise<WeakRef<object>> => {
+      // Part of the call's context, so it stays in memory for as long as Struct keeps that.
+      const pendingToolCalls = {};
+      const stream = await runWithContext({ sessionId, pendingToolCalls }, create);
+      await app(stream[Symbol.asyncIterator]() as Reader);
+      return new WeakRef(pendingToolCalls);
+    };
+    const contexts: Array<WeakRef<object>> = [];
+    const depths = new Set<number>();
+    for (const session of sessions) {
+      reads.length = 0;
+      contexts.push(await call(session));
+      expect(new Set(reads.map((read) => read.session))).toEqual(new Set([session]));
+      depths.add(Math.max(...reads.map((read) => read.depth)));
+    }
+    expect(depths.size).toBe(1);
+    expect(spanExporter.getFinishedSpans().map((span) => span.attributes["gen_ai.conversation.id"])).toEqual(sessions);
+
+    await wait(20);
+    setFlagsFromString("--expose-gc");
+    runInNewContext("gc")();
+    const kept = sessions.filter((_, index) => contexts[index]!.deref());
+    expect(kept).toEqual([sessions[0]]); // what the first call put on the reader stays there
   });
 });
