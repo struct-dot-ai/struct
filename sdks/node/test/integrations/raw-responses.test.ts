@@ -8,6 +8,8 @@
 import { once } from "node:events";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 import { SpanStatusCode } from "@opentelemetry/api";
 import { hrTimeToMilliseconds } from "@opentelemetry/core";
@@ -16,6 +18,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import * as anthropic from "../../src/integrations/anthropic.js";
 import * as openai from "../../src/integrations/openai.js";
+import { observeAnswer, type AnswerObserver } from "../../src/observe-answer.js";
 import { createTestHarness, findSpans, type TestHarness } from "../helpers/span-assertions.js";
 
 interface Call extends PromiseLike<any> {
@@ -216,6 +219,32 @@ describe.each(packages)("$release", ({ release, load, patch, create, textOf, bod
     expect(tokens()).toEqual([undefined]);
   });
 
+  it("frees a finished call's record while the app keeps the promise", async () => {
+    openai.unpatch();
+    const kept: Call[] = [];
+    const finish = async (use: (call: Call) => unknown): Promise<WeakRef<AnswerObserver>> => {
+      const call = create(client);
+      kept.push(call);
+      const ended = vi.fn();
+      // In the SDK, these three hold the span.
+      const observer = { parsed: () => ended(), unseen: () => ended(), failed: () => ended() };
+      observeAnswer(call, observer, "test", { info() {}, warn() {}, debug() {} });
+      await use(call);
+      await expect.poll(() => ended.mock.calls.length).toBe(1);
+      return new WeakRef(observer);
+    };
+    const observers = [
+      await finish((call) => call),
+      await finish((call) => call.asResponse()),
+      await finish(() => {}),
+    ];
+    await pause(20);
+    setFlagsFromString("--expose-gc");
+    runInNewContext("gc")();
+    expect(kept).toHaveLength(3);
+    expect(observers.filter((observer) => observer.deref())).toHaveLength(0);
+  });
+
   it.runIf(create === openaiCalls.create)("lets responses.parse() read the body", async () => {
     expect((await parse(client)).output_parsed).toEqual({ city: "Paris" });
     expect(textOf((await parse(client).withResponse()).data)).toBe(PLACE);
@@ -225,13 +254,35 @@ describe.each(packages)("$release", ({ release, load, patch, create, textOf, bod
     expect(tokens()).toEqual([11, 11, undefined]);
   });
 
-  it.runIf(create === openaiCalls.create)("runs the app's parser once when the app keeps responses.parse() for later", async () => {
-    const parser = vi.fn(JSON.parse);
-    const call = parse(client, { format: parsedBy(parser) });
+  it.runIf(create === openaiCalls.create).each([
+    ["works, and the app awaits later", { fails: false, awaits: true }],
+    ["throws, and the app awaits later", { fails: true, awaits: true }],
+    ["works, and the app never awaits", { fails: false, awaits: false }],
+    ["throws, and the app never awaits", { fails: true, awaits: false }],
+  ])("runs the app's parser once, when the whole answer is here: it %s", async (_what, { fails, awaits }) => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    const parser = vi.fn((text: string) => {
+      if (fails) throw new Error("no such city");
+      return JSON.parse(text);
+    });
+    const call = parse(client, { model: "held", format: parsedBy(parser) });
+    await arrived();
+    await pause(30);
+    expect(parser).not.toHaveBeenCalled();
+    sendBody();
     await recorded().toBe(1);
-    expect((await call).output_parsed).toEqual({ city: "Paris" });
+    await pause(10);
     expect(parser).toHaveBeenCalledTimes(1);
-    expect(requests).toBe(1);
+    if (awaits) {
+      const got = await call.then((response) => response.output_parsed, String);
+      expect(got).toEqual(fails ? "Error: no such city" : { city: "Paris" });
+      expect(parser).toHaveBeenCalledTimes(1);
+    }
+    process.off("unhandledRejection", unhandled);
+    expect(unhandled).not.toHaveBeenCalled();
+    expect([requests, records().length]).toEqual([1, 1]);
+    expect(records()[0]!.status.code).toBe(SpanStatusCode.OK);
     expect(tokens()).toEqual([11]);
   });
 

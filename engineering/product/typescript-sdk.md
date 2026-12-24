@@ -184,11 +184,19 @@ headers arrive, act on what the application has asked for:
 - **Only the raw response, with `.asResponse()`:** leave the body unread. Record a success that ends at
   the headers, without token counts. A later failure to read the body doesn't change it.
 - **Nothing yet:** ask for the parsed answer, so that a call awaited late or never used is recorded in
-  full. An application that first calls `.asResponse()` after this can't read the body.
+  full. The application's own parser in `responses.parse()` then runs as soon as the answer is
+  complete, before the application awaits it, and only once. It runs even if the application never
+  uses the result. An application that first calls `.asResponse()` after this can't read the body.
+
+If Struct can't follow the promise, end the span as a success without token counts and leave the
+promise alone. Once the span has ended, don't keep it in memory for as long as the application keeps
+the promise.
 
 See the tests `lets responses.parse() read the body`,
-`hands over the raw response before its body arrives, unread` and
-`records a call in full when its answer arrives, though the app comes for it later`.
+`hands over the raw response before its body arrives, unread`,
+`records a call in full when its answer arrives, though the app comes for it later`,
+`runs the app's parser once, when the whole answer is here` and
+`frees a finished call's record while the app keeps the promise`.
 
 Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
 
