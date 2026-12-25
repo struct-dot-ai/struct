@@ -822,9 +822,11 @@ model answers, the counts add up every attempt.
 
 - Automatic startup has its own `preload-batches.js` in each built format.
   Both `build` and `dev` bundle it with a local, unreferenced timer binding.
-  Run `node --experimental-transform-types scripts/start-smoke/run.mjs` and
-  `node --experimental-transform-types scripts/start-smoke/faults.mjs` on Node 24
-  to exercise packed startup and the shared drain against local receivers.
+  To exercise packed startup and the shared drain against local receivers, run
+  `npm run build` on Node 24, then
+  `node --experimental-transform-types scripts/start-smoke/run.mjs` and
+  `node --experimental-transform-types scripts/start-smoke/faults.mjs`.
+  Neither script builds: both pack the current `dist/`.
 - `npm test` — unit + e2e tests (mocked, no network, no API keys). Excludes
   `test/live/**` and `test/otel-vendors/**`. Run `npm run install:compat` first: it installs
   the OpenAI v5 client and the OpenTelemetry JS 3 host fixture the tests load.
