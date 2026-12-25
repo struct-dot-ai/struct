@@ -225,19 +225,25 @@ An application can replace `console`, where Struct prints, and can give OpenTele
 own through `diag`. OpenTelemetry doesn't expect that logger to throw. The error ends whatever it was
 doing, such as adding a span to a queue, and the telemetry is lost.
 
-While Struct starts, records a span, sends, collects metrics, polls for Observations or shuts down,
-contain an error from either logger, whether it is thrown or arrives as a rejected promise. The logger
-still gets every message, and Struct warns once per process. Elsewhere the error reaches the
-application, as it does without Struct.
+Contain errors from either logger while Struct starts, records a span, sends, collects metrics, polls
+for Observations or shuts down, whether they are thrown or arrive as a rejected promise. The logger
+still gets every message. When the OpenTelemetry logger fails, attempt one console warning per process.
+Elsewhere the error reaches the application, as it does without Struct. A span that the application
+starts itself with the tracer from `struct.getTracer()` is its own use of OpenTelemetry.
 
 With the `start` or `register` preload, Struct is the application's whole OpenTelemetry setup, which
 also logs inside the application's own requests. Contain errors from the OpenTelemetry logger
-everywhere then, including on a message the application itself sends to `diag`.
+everywhere then, including on a message the application itself sends to `diag`. A logger that it
+registers after `diag.disable()` is contained from Struct's next step on.
 
 Run Struct's own work through `runOwnWork()`, `startOwnWork()` or `ownWorkIn()`, and print its messages
-through `safeConsole`.
+through `safeConsole`. The application can register a logger while a send waits for its answer, so
+call `ownWorkAfterAnswer()` on every answer. One case stays open: Struct already holds a batch when the
+application registers an asynchronous logger, and the batch fails without an answer, for example
+because it can't be encoded. A rejected promise from that logger then reaches the application.
 
 See the tests `doesn't stop later spans once the queue was full`, `doesn't stop a retry`,
+`doesn't stop Observations when the app's HTTP instrumentation uses it`,
 `still fails outside Struct's work` and `doesn't stop Struct if it throws`.
 
 Verified by: [app-logger.test.ts](../../sdks/node/test/app-logger.test.ts)

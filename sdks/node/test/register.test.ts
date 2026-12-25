@@ -394,6 +394,42 @@ describe.skipIf(!supported)('plain Node startup', () => {
     expect(stderr.match(/logger failed while Struct was using it/g)).toHaveLength(1);
   });
 
+  it("keeps them out of its later requests when the app registers a logger after diag.disable()", async () => {
+    const before = sink.to('/v1/traces').length;
+    const { stderr } = await run([
+      '--import',
+      register,
+      '-e',
+      `
+      const { createServer, get } = require("node:http");
+      const { diag, DiagLogLevel } = require("@opentelemetry/api");
+      let fails = false;
+      const log = () => { if (fails) throw new Error("the app's logger failed"); };
+      const setLogger = () => diag.setLogger(
+        { error: log, warn: log, info: log, debug: log, verbose: log },
+        { logLevel: DiagLogLevel.ALL, suppressOverrideMessage: true }
+      );
+      setLogger();
+      diag.disable();
+      setLogger();
+      const server = createServer((_req, res) => res.end("ok"));
+      const request = () => new Promise((done) => {
+        get({ port: server.address().port, agent: false }, (res) => res.resume().on("end", done));
+      });
+      server.listen(0, "127.0.0.1", async () => {
+        await request(); // Struct's next step
+        fails = true;
+        await request();
+        setLogger();
+        await request();
+        server.close();
+      });
+    `,
+    ]);
+    expect(spansSince(before)).toHaveLength(6);
+    expect(stderr.match(/logger failed while Struct was using it/g)).toHaveLength(1);
+  });
+
   it.each(['trace', 'metrics', 'logs', 'context', 'propagation'])(
     'refuses a registered %s owner and leaves it installed',
     async (signal) => {

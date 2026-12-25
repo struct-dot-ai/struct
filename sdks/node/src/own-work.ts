@@ -13,7 +13,7 @@
 import { types } from "node:util";
 
 import { getStore, runWithContext } from "./context.js";
-import { peekGlobalState } from "./global-state.js";
+import { getGlobalState, peekGlobalState } from "./global-state.js";
 
 /** Where every copy of `@opentelemetry/api` 1.x keeps the logger an app registers. */
 const OTEL_API = Symbol.for("opentelemetry.js.api.1");
@@ -25,11 +25,16 @@ type AppLogger = Record<(typeof LEVELS)[number], (...args: unknown[]) => unknown
 
 const openTelemetry = () => (globalThis as { [OTEL_API]?: { diag?: AppLogger } })[OTEL_API];
 
+/** Promises `contain` already watches: a logger can give the same one for every message. */
+const watched = new WeakSet<Promise<unknown>>();
+
 /** Runs `log`. If it throws, or gives a promise that fails, only `onError` hears of it. */
 function contain(log: () => unknown, onError: (error: unknown) => void): void {
   try {
     const logged = log();
-    if (types.isPromise(logged)) logged.catch(onError);
+    if (!types.isPromise(logged) || watched.has(logged)) return;
+    watched.add(logged);
+    logged.catch(onError);
   } catch (error) {
     onError(error);
   }
@@ -43,18 +48,31 @@ export const safeConsole = { debug: print("debug"), error: print("error"), info:
 
 let reported = false;
 
+/** Whether nothing was reported yet in this process, by the SDK's ESM or its CommonJS copy. */
+function claimReport(): boolean {
+  try {
+    const state = getGlobalState();
+    if (state.loggerFailureLogged === true) return false;
+    return (state.loggerFailureLogged = true);
+  } catch {
+    if (reported) return false;
+    return (reported = true);
+  }
+}
+
 function report(error: unknown): void {
-  if (reported) return;
-  reported = true;
+  if (!claimReport()) return;
   safeConsole.warn(
     "[struct-sdk] The app's OpenTelemetry logger failed while Struct was using it. Struct continues.",
     error
   );
 }
 
-/** Struct is at work, or a preload made it the app's whole OpenTelemetry setup. */
+/** A preload made Struct the app's whole OpenTelemetry setup. */
+const preloaded = (): boolean => peekGlobalState()?.register?.active === true;
+
 const working = (logger: AppLogger): boolean =>
-  logger[STEPS] > 0 || peekGlobalState()?.register?.active === true || getStore()?.ownWork === true;
+  logger[STEPS] > 0 || preloaded() || getStore()?.ownWork === true;
 
 /** The logger the app has registered with OpenTelemetry, if any, contained from now on while Struct works. */
 function containedLogger(): AppLogger | undefined {
@@ -67,6 +85,7 @@ function containedLogger(): AppLogger | undefined {
       logger[LEVELS[i]!] = (...args) =>
         working(logger) ? contain(() => log.apply(logger, args), report) : log.apply(logger, args);
     }
+    if (preloaded()) containLaterLoggers(); // again, because `diag.disable()` undoes it
     return logger;
   } catch {
     return undefined;
@@ -88,6 +107,19 @@ export function runOwnWork<T>(step: () => T): T {
 /** Starts work of Struct's own that goes on after `work` returns. The app's logger is contained in all of it. */
 export function startOwnWork<T>(work: () => T): T {
   return containedLogger() ? runWithContext({ ownWork: true }, work) : work();
+}
+
+/**
+ * For an answer from Struct's server: contains the app's logger while OpenTelemetry reports on it.
+ * The app may have registered that logger after the send started, too late for `startOwnWork`.
+ * The reports come within 8 microtasks. Code of the app that awaits a flush goes on after 10 or more.
+ */
+export async function ownWorkAfterAnswer(): Promise<void> {
+  const logger = containedLogger();
+  if (!logger) return;
+  logger[STEPS]++;
+  for (let microtask = 0; microtask < 9; microtask++) await undefined;
+  logger[STEPS]--;
 }
 
 /** Makes each call of these methods work of Struct's own (`startOwnWork`). Returns `component`, one of Struct's. */
