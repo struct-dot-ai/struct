@@ -4,19 +4,24 @@ thread that logs it: ``own_logger`` keeps an error there out of Struct's work.""
 from __future__ import annotations
 
 import logging
+from types import FunctionType, MethodType
 from typing import Any, cast
 
 
-def _is_pythons(logger: Any, method: str) -> bool:
-    """The app may have a logger class of its own, or have put its own on this logger or in place of it."""
-    return getattr(getattr(logger, method, None), "__func__", None) is getattr(logging.Logger, method)
+def _takes_stacklevel(logger: Any, name: str) -> bool:
+    """Whether the call reaches only Python's own methods. One of the app's may not take it, or pass its own."""
+    pythons, method = getattr(logging.Logger, name, None), getattr(logger, name, None)
+    if type(pythons) is not FunctionType or pythons.__globals__ is not vars(logging):
+        return False  # The app replaced it on Python's class.
+    if type(method) is not MethodType or method.__func__ is not pythons:
+        return False  # The app replaced it for this logger, or the logger itself.
+    return name == "_log" or _takes_stacklevel(method.__self__, "error" if name == "exception" else "_log")
 
 
 def _contained(method: str) -> Any:
     def log(self: _OwnLogger, *args: Any, **kwargs: Any) -> None:
         try:
-            # The record names the code that logged. A method of the app's may not take this, or pass its own.
-            if _is_pythons(self._logger, method) and _is_pythons(self._logger, "_log"):
+            if _takes_stacklevel(self._logger, method):  # So that the record names the code that logged.
                 kwargs["stacklevel"] = 2
             getattr(self._logger, method)(*args, **kwargs)
         except Exception:  # A report would go to the same handlers.

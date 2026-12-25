@@ -72,8 +72,10 @@ application's call. Log only through `own_logger`, which does this. Let control 
 `KeyboardInterrupt` and `SystemExit` through.
 
 Each message names the code in Struct that logged it. From 0.5.36, it can name `log()` in
-`_logging.py` instead in two cases: the application's logger has its own versions of Python's
+`_logging.py` instead in two cases: the application has put its own in place of one of Python's
 logging methods, or its handler looks up the caller itself, as the one in loguru's guide does.
+Pass the application's methods only what Struct's call passes: one that doesn't take `stacklevel`
+would lose the message.
 
 What OpenTelemetry's exporters and metrics SDK log about Struct's own exports and collections goes
 through it too, to DEBUG under `struct_sdk`, and never straight to the application's handlers. Where
@@ -90,6 +92,7 @@ Struct's own messages.
 See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
 `test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message`,
 `test_a_message_of_structs_reaches_the_apps_logger`,
+`test_a_message_of_structs_reaches_a_method_the_app_put_on_pythons_logger_class`,
 `test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry` and
 `test_an_app_that_sends_its_logs_over_http_does_not_feed_itself`.
 
