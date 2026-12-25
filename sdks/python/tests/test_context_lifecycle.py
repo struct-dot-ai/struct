@@ -191,19 +191,10 @@ async def test_suppress_genai_detach_on_foreign_task_is_clean(
 
 
 def test_a_framework_can_own_only_the_provider_calls_it_makes() -> None:
-    from struct_sdk.core import is_genai_suppressed, reset_genai, suppress_genai_token
-
-    for owner, suppressed in ((lambda: True, True), (lambda: False, False)):
-        pair = suppress_genai_token(owner=owner)
-        assert is_genai_suppressed() is suppressed
-        reset_genai(pair)
-
-    # A framework around it owns every call.
-    enclosing = suppress_genai_token()
-    pair = suppress_genai_token(owner=lambda: False)
-    assert is_genai_suppressed() is True
-    reset_genai(pair)
-    reset_genai(enclosing)
+    for owned in (True, False):
+        pair = core.suppress_genai_token(owner=lambda: owned)
+        assert core.is_genai_suppressed() is owned
+        core.reset_genai(pair)
 
 
 def test_an_owner_that_fails_is_logged_at_debug_and_never_reaches_the_app(

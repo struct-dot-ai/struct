@@ -280,13 +280,13 @@ def _ambient_pending_tool_calls() -> _PendingToolCallQueue:
 # OTel GenAI suppression key
 # ---------------------------------------------------------------------------
 #
-# When a framework's integration owns a ``chat <model>`` span for an LLM
+# When the LangChain callback handler owns a ``chat <model>`` span for an LLM
 # call that also flows through a provider SDK (anthropic, etc.) that we
-# instrument, the integration attaches this key to the OTel context for the
+# instrument, the handler attaches this key to the OTel context for the
 # duration of the call.  The provider-SDK wrapper checks ``is_genai_suppressed()``
 # at entry and, when True, runs the original call to completion WITHOUT creating
-# a duplicate span.  On exit the integration detaches the key via ``reset_genai()``;
-# LangChain's stays, because its ``owner`` knows when the call is over.
+# a duplicate span.  The handler never detaches its key, whose ``owner`` knows when the
+# call is over; the other integrations detach theirs via ``reset_genai()``.
 #
 # This replaces the fragile ``_current_langchain_chat_span`` enrich contextvar
 # (which required the provider wrapper to set attributes on a span it didn't own,

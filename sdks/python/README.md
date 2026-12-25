@@ -563,9 +563,11 @@ answer and in a LangChain callback.
 
 Until a LangChain call ends, Struct takes a model call on a task or thread you start
 meanwhile for LangChain's own and adds no span for it. This can hide a call you
-make through `asyncio.gather` or, before Python 3.12, `asyncio.wait_for`, in a
-callback or between the pieces of a streamed answer. A LangChain call never ends
-if a callback refuses it or, before `langchain-core` 1.9.2, if it is cancelled.
+make through `asyncio.gather`, `asyncio.to_thread` or, before Python 3.12,
+`asyncio.wait_for` between the pieces of a streamed answer or in a callback with
+`run_inline = True`. In a callback of a sync method such as `invoke`, it can hide
+one made through `asyncio.to_thread`. A LangChain call never ends if a callback
+refuses it or, before `langchain-core` 1.9.2, if it is cancelled.
 
 Two kinds of custom LangChain model can have more than one span for a call, and
 their tokens can count twice:

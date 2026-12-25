@@ -1,12 +1,8 @@
 """An app's own model calls next to LangChain's — real models, real clients.
 
-A LangChain model's call is one ``chat`` span, whichever provider requests the
-model makes for it. Any other request is the app's, and gets a span of its own.
-Each test makes both kinds and counts their spans, wherever the model and the app
-make their requests.
-
-HTTP is mocked at the transport of the REAL ``openai`` client, the layer directly
-beneath Struct's patch.
+A LangChain model's call is one ``chat`` span, whichever provider requests the model
+makes for it. Any other request is the app's, and gets a span of its own. HTTP is mocked
+at the transport of the REAL ``openai`` client, directly beneath Struct's patch.
 """
 
 from __future__ import annotations
@@ -24,11 +20,11 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Optional
 import httpx
 import openai
 import pytest
-from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
-from langchain_core.language_models import FakeListLLM
+from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler, manager
+from langchain_core.language_models import BaseLLM, FakeListLLM
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
-from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult, Generation, LLMResult
 from langgraph.graph import END, START, MessagesState, StateGraph
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -37,7 +33,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import struct_sdk.langchain as struct_langchain
 import struct_sdk.openai as struct_openai
-from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations
+from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations, reset_genai, suppress_genai_token
 
 _SAY: Any = [{"role": "user", "content": "hi"}]
 
@@ -213,6 +209,15 @@ class _Text(FakeListLLM):
         return (await self.provider.aask(prompt)).choices[0].message.content
 
 
+class _TextWithoutAsync(_Text):
+    """Has no async method, so LangChain runs it on a thread."""
+
+    _agenerate = BaseLLM._agenerate
+
+    def _generate(self, prompts: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> LLMResult:
+        return LLMResult(generations=[[Generation(text=str(self.provider.ask(prompt)))] for prompt in prompts])
+
+
 class _Worker:
     """A background task that makes every request it is asked for, until it is cancelled."""
 
@@ -246,6 +251,16 @@ class _App:
 
     def __init__(self) -> None:
         self.provider = _Provider()
+        self.exporter = InMemorySpanExporter()
+
+    def recorded(self) -> Counter[str]:
+        """How many chat spans came from LangChain's handler, and how many from the
+        ``openai`` patch for each model asked for."""
+        return Counter(
+            "langchain" if span.instrumentation_scope.name == "struct-sdk-langchain" else span.attributes["gen_ai.request.model"]
+            for span in self.exporter.get_finished_spans()
+            if span.name.startswith("chat ")
+        )
 
     def langchain(self, chat: Any = _Chat, **more: Any) -> Any:
         return chat(provider=self.provider, **more)
@@ -258,12 +273,7 @@ class _App:
 
 
 @pytest.fixture()
-def span_exporter() -> InMemorySpanExporter:
-    return InMemorySpanExporter()
-
-
-@pytest.fixture()
-def app(span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture) -> Iterator[_App]:
+def app(caplog: pytest.LogCaptureFixture) -> Iterator[_App]:
     def unpatch() -> None:
         # Each patch stays bound to the SDK that applied it first.
         for integration in (struct_langchain, struct_openai):
@@ -279,21 +289,12 @@ def app(span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture) -
         content_capture=ContentCaptureMode.NONE,
         auto_instrument=False,
     )
-    sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))  # type: ignore[union-attr]
+    app = _App()
+    sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(app.exporter))  # type: ignore[union-attr]
     caplog.set_level(logging.DEBUG)
-    yield _App()
+    yield app
     unpatch()
     assert [r.getMessage() for r in caplog.get_records("call") if "Failed to detach context" in r.getMessage()] == []
-
-
-def _recorded(span_exporter: InMemorySpanExporter) -> Counter[str]:
-    """How many chat spans came from LangChain's handler, and how many from the
-    ``openai`` patch for each model asked for."""
-    return Counter(
-        "langchain" if span.instrumentation_scope.name == "struct-sdk-langchain" else span.attributes["gen_ai.request.model"]
-        for span in span_exporter.get_finished_spans()
-        if span.name.startswith("chat ")
-    )
 
 
 # --- the app's call after or during LangChain's ------------------------------
@@ -309,11 +310,11 @@ async def _answered_for_two_prompts(app: _App, call: Any) -> None:
     await call(app)
 
 
-async def _answered_by_a_text_model(app: _App, call: Any) -> None:
+async def _answered_by_text_models(app: _App, call: Any) -> None:
     # LangChain reports a text-only model's start on another task, so its request is made
     # with the key of the call before it.
-    await app.langchain().ainvoke("hi")
-    await app.langchain(_Text).ainvoke("hi")
+    for model in (_Chat, _Text, _TextWithoutAsync):
+        await app.langchain(model).ainvoke("hi")
     await call(app)
 
 
@@ -369,14 +370,6 @@ async def _still_streaming_sync(app: _App, call: Any) -> None:
     list(pieces)
 
 
-async def _two_sync_streams_at_once(app: _App, call: Any) -> None:
-    first, second = app.langchain().stream("a"), app.langchain().stream("b")
-    next(first), next(second)
-    # The one that started first ends first: not the order contexts nest in.
-    list(first), list(second)
-    await call(app)
-
-
 async def _on_the_same_task(app: _App) -> None:
     await app.direct()
 
@@ -390,8 +383,8 @@ async def _on_a_thread(app: _App) -> None:
 
 
 _ENDED = [
-    _answered, _answered_for_two_prompts, _answered_by_a_text_model, _streamed_to_the_end, _stream_left_early,
-    _failed, _in_the_same_graph_step, _answered_sync, _two_sync_streams_at_once,
+    _answered, _answered_for_two_prompts, _answered_by_text_models, _streamed_to_the_end, _stream_left_early,
+    _failed, _in_the_same_graph_step, _answered_sync,
 ]
 
 
@@ -404,12 +397,10 @@ _ENDED = [
         (_still_streaming_sync, _on_the_same_task),
     ],
 )
-async def test_an_apps_own_call_is_recorded_next_to_langchains(
-    app: _App, span_exporter: InMemorySpanExporter, langchain: Any, call: Any
-) -> None:
+async def test_an_apps_own_call_is_recorded_next_to_langchains(app: _App, langchain: Any, call: Any) -> None:
     await langchain(app, call)
 
-    assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for) - 1, "direct": 1}
+    assert app.recorded() == {"langchain": len(app.provider.asked_for) - 1, "direct": 1}
 
 
 async def _cancelled(app: _App) -> None:
@@ -439,56 +430,62 @@ async def _refused_by_a_callback(app: _App) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("langchain", [_cancelled, _stream_cancelled, _refused_by_a_callback])
 async def test_an_apps_own_call_is_recorded_after_a_call_langchain_never_answered(
-    app: _App, span_exporter: InMemorySpanExporter, langchain: Callable[[_App], Awaitable[None]]
+    app: _App, langchain: Callable[[_App], Awaitable[None]]
 ) -> None:
     # LangChain doesn't always tell its callbacks that such a call is over.
     await langchain(app)
     await app.direct()
-    assert _recorded(span_exporter)["direct"] == 1
+    assert app.recorded()["direct"] == 1
 
     await app.langchain().ainvoke("hi")
     await app.direct()
-    assert _recorded(span_exporter)["direct"] == 2
+    assert app.recorded()["direct"] == 2
 
 
 # --- the app's call from its own LangChain callbacks -------------------------
 
 
+def _checked(callback: Any) -> Any:
+    """A decorator that calls the provider before the callback it wraps."""
+
+    @functools.wraps(callback)
+    def check(*args: Any, **kwargs: Any) -> Any:
+        args[0].app.direct_sync()
+        return callback(*args, **kwargs)
+
+    return check
+
+
 class _Callbacks(BaseCallbackHandler):
-    """An app's handler that calls the provider from every callback."""
+    """An app's handler that calls the provider from every callback. The functions have
+    names of their own: one is an alias, and one comes from a decorator."""
 
-    def __init__(self, app: _App, run_inline: bool) -> None:
-        self.app = app
-        self.run_inline = run_inline
+    def __init__(self, app: _App, run_inline: bool = False) -> None:
+        self.app, self.run_inline = app, run_inline
 
-    def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+    def check(self, *args: Any, **kwargs: Any) -> None:
         self.app.direct_sync()
 
-    def on_llm_new_token(self, *args: Any, **kwargs: Any) -> None:
-        self.app.direct_sync()
-
-    def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
-        self.app.direct_sync()
-
-    def on_llm_error(self, *args: Any, **kwargs: Any) -> None:
-        self.app.direct_sync()
+    on_chat_model_start = on_llm_end = on_llm_error = check
+    on_llm_new_token = _checked(BaseCallbackHandler.on_llm_new_token)
 
 
 class _AsyncCallbacks(AsyncCallbackHandler):
-    def __init__(self, app: _App) -> None:
-        self.app = app
+    def __init__(self, app: _App, call: Any = _on_the_same_task) -> None:
+        self.app, self.call = app, call
 
-    async def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
-        await self.app.direct()
+    async def check(self, *args: Any, **kwargs: Any) -> None:
+        await self.call(self.app)
 
-    async def on_llm_new_token(self, *args: Any, **kwargs: Any) -> None:
-        await self.app.direct()
+    on_chat_model_start = on_llm_new_token = on_llm_end = on_llm_error = check
 
-    async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
-        await self.app.direct()
 
-    async def on_llm_error(self, *args: Any, **kwargs: Any) -> None:
-        await self.app.direct()
+_HANDLERS: dict[str, Callable[[_App], Any]] = {
+    "sync": _Callbacks,
+    "inline": functools.partial(_Callbacks, run_inline=True),
+    "async": _AsyncCallbacks,
+    "async, on new tasks": functools.partial(_AsyncCallbacks, call=_on_a_new_task),
+}
 
 
 async def _invoke(model: Any, prompt: str, config: Any = None) -> None:
@@ -518,13 +515,13 @@ _RUNS = [_invoke, _stream, _ainvoke, _astream, _two_prompts]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompt", ["hi", "broken"])
 @pytest.mark.parametrize("given_to", ["model", "call"])
-@pytest.mark.parametrize("kind", ["sync", "inline", "async"])
+@pytest.mark.parametrize("handler", _HANDLERS)
 @pytest.mark.parametrize("run", _RUNS)
 async def test_an_apps_own_call_from_a_callback_is_recorded(
-    app: _App, span_exporter: InMemorySpanExporter, run: Any, kind: str, given_to: str, prompt: str
+    app: _App, run: Any, handler: str, given_to: str, prompt: str
 ) -> None:
     # Struct's handler runs between the two places an app can give its own.
-    callbacks = {"callbacks": [_AsyncCallbacks(app) if kind == "async" else _Callbacks(app, kind == "inline")]}
+    callbacks = {"callbacks": [_HANDLERS[handler](app)]}
     try:
         if given_to == "model":
             await run(app.langchain(**callbacks), prompt)
@@ -536,7 +533,29 @@ async def test_an_apps_own_call_from_a_callback_is_recorded(
     direct = app.provider.asked_for.count("direct")
     # At least one from the start and one from the end or the error.
     assert direct >= 2
-    assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for) - direct, "direct": direct}
+    assert app.recorded() == {"langchain": len(app.provider.asked_for) - direct, "direct": direct}
+
+
+@pytest.mark.asyncio
+async def test_a_callback_leaves_an_enclosing_frameworks_calls_to_it(app: _App) -> None:
+    # CrewAI, for one, owns every provider call that is made during its own.
+    pair = suppress_genai_token()
+    await app.langchain(callbacks=[_Callbacks(app)]).ainvoke("hi")
+    reset_genai(pair)
+
+    assert app.provider.asked_for == ["direct", "hi", "direct"]
+    assert app.recorded() == {"langchain": 1}
+
+
+def test_struct_starts_if_langchain_runs_callbacks_another_way(app: _App, monkeypatch: pytest.MonkeyPatch) -> None:
+    sdk = struct_langchain.get_langchain_handler()._sdk  # type: ignore[union-attr]
+    struct_langchain.unpatch()
+    assert not hasattr(manager._ahandle_event_for_handler, "__wrapped__")
+    monkeypatch.delattr(manager, "_ahandle_event_for_handler")  # not public
+    struct_langchain.patch(sdk)
+    app.langchain().invoke("hi")
+
+    assert app.recorded() == {"langchain": 1}
 
 
 # --- the model's own requests ------------------------------------------------
@@ -547,19 +566,17 @@ async def test_an_apps_own_call_from_a_callback_is_recorded(
     _ChatWithItsOwnThreads, _ChatThatChecksBeforeItStartsAThread, _ChatThatChecksOnItsOwnThread, _ChatThatStreamsElsewhere,
 ])
 @pytest.mark.parametrize("run", _RUNS)
-async def test_a_langchain_models_request_is_recorded_once(
-    app: _App, span_exporter: InMemorySpanExporter, run: Any, chat: Any
-) -> None:
+async def test_a_langchain_models_request_is_recorded_once(app: _App, run: Any, chat: Any) -> None:
     await run(app.langchain(chat), "hi")
 
-    assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for)}
+    assert app.recorded() == {"langchain": len(app.provider.asked_for)}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompts", [("late", "hi"), ("hi", "late")])
-@pytest.mark.parametrize("kind", ["sync", "inline", "async"])
+@pytest.mark.parametrize("handler", _HANDLERS)
 async def test_each_prompts_request_is_recorded_once_whichever_is_answered_first(
-    app: _App, span_exporter: InMemorySpanExporter, kind: str, prompts: tuple[str, str]
+    app: _App, handler: str, prompts: tuple[str, str]
 ) -> None:
     answering = asyncio.Event()
 
@@ -571,18 +588,18 @@ async def test_each_prompts_request_is_recorded_once_whichever_is_answered_first
                 yield chunk
                 answering.set()
 
-    callbacks: list[Any] = [_AsyncCallbacks(app) if kind == "async" else _Callbacks(app, kind == "inline")]
-    await app.langchain(Chat, callbacks=callbacks).agenerate([[HumanMessage(prompt)] for prompt in prompts], stream=True)
+    model = app.langchain(Chat, callbacks=[_HANDLERS[handler](app)])
+    await model.agenerate([[HumanMessage(prompt)] for prompt in prompts], stream=True)
 
     asked_for = app.provider.asked_for
     assert asked_for.index("hi") < asked_for.index("late")
-    assert _recorded(span_exporter) == {"langchain": 2, "direct": asked_for.count("direct")}
+    assert app.recorded() == {"langchain": 2, "direct": asked_for.count("direct")}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("run", [_ainvoke, _astream])
 async def test_a_langchain_models_request_is_recorded_once_after_a_callbacks_langchain_call(
-    app: _App, span_exporter: InMemorySpanExporter, run: Any
+    app: _App, run: Any
 ) -> None:
     class Checks(AsyncCallbackHandler):
         run_inline = True
@@ -593,7 +610,7 @@ async def test_a_langchain_models_request_is_recorded_once_after_a_callbacks_lan
     await run(app.langchain(_ChatWithItsOwnThreads, callbacks=[Checks()]), "hi")
 
     assert app.provider.asked_for == ["check", "hi"]
-    assert _recorded(span_exporter) == {"langchain": 2}
+    assert app.recorded() == {"langchain": 2}
 
 
 @pytest.mark.asyncio
@@ -601,15 +618,13 @@ async def test_a_langchain_models_request_is_recorded_once_after_a_callbacks_lan
     *itertools.product([_ChatThatContinues, _ChatThatContinuesOnItsOwnThreads], [_stream, _astream]),
     (_ChatThatContinuesInAThread, _astream),
 ])
-async def test_a_second_request_in_a_streamed_answer_is_langchains(
-    app: _App, span_exporter: InMemorySpanExporter, chat: Any, run: Any
-) -> None:
+async def test_a_second_request_in_a_streamed_answer_is_langchains(app: _App, chat: Any, run: Any) -> None:
     await run(app.langchain(chat, callbacks=[_Callbacks(app, run_inline=True)]), "hi")
 
     asked_for = app.provider.asked_for
     assert asked_for.count("hi") == 2 and asked_for.index("direct") < 1 < len(asked_for) - 1
-    assert _recorded(span_exporter) == {"langchain": 1, "direct": asked_for.count("direct")}
-    tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in span_exporter.get_finished_spans()]
+    assert app.recorded() == {"langchain": 1, "direct": asked_for.count("direct")}
+    tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in app.exporter.get_finished_spans()]
     assert sum(tokens) == 10 * len(asked_for)
 
 
@@ -617,9 +632,7 @@ async def test_a_second_request_in_a_streamed_answer_is_langchains(
 @pytest.mark.parametrize("ends_first", [0, 1])
 @pytest.mark.parametrize("chat", [_ChatThatContinues, _ChatThatContinuesOnItsOwnThreads])
 @pytest.mark.parametrize("how", ["stream", "astream"])
-async def test_two_streamed_answers_at_once_are_two_calls(
-    app: _App, span_exporter: InMemorySpanExporter, how: str, chat: Any, ends_first: int
-) -> None:
+async def test_two_streamed_answers_at_once_are_two_calls(app: _App, how: str, chat: Any, ends_first: int) -> None:
     answers = [getattr(app.langchain(chat), how)("hi") for _ in range(2)]
     for answer in answers:
         await anext(answer) if how == "astream" else next(answer)
@@ -633,12 +646,12 @@ async def test_two_streamed_answers_at_once_are_two_calls(
             app.direct_sync()
 
     assert Counter(app.provider.asked_for) == {"hi": 4, "direct": 2}
-    assert _recorded(span_exporter) == {"langchain": 2, "direct": 2}
-    tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in span_exporter.get_finished_spans()]
+    assert app.recorded() == {"langchain": 2, "direct": 2}
+    tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in app.exporter.get_finished_spans()]
     assert sorted(tokens) == [10, 10, 20, 20]
 
 
-def test_a_streamed_answer_can_end_where_it_did_not_start(app: _App, span_exporter: InMemorySpanExporter) -> None:
+def test_a_streamed_answer_can_end_where_it_did_not_start(app: _App) -> None:
     # A web framework can read each piece of an ordinary stream on another thread.
     pieces = app.langchain().stream("hi")
     with ThreadPoolExecutor(1) as pool:
@@ -651,13 +664,13 @@ def test_a_streamed_answer_can_end_where_it_did_not_start(app: _App, span_export
     list(pieces)
     assert trace.get_current_span() is trace.INVALID_SPAN
 
-    assert _recorded(span_exporter) == {"langchain": 2}
+    assert app.recorded() == {"langchain": 2}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("run", [_invoke, _ainvoke, _stream, _astream])
 async def test_a_request_keeps_its_own_span_when_langchains_cannot_be_made(
-    app: _App, span_exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch, run: Any
+    app: _App, monkeypatch: pytest.MonkeyPatch, run: Any
 ) -> None:
     handler: Any = struct_langchain.get_langchain_handler()
     await run(app.langchain(), "hi")
@@ -667,8 +680,8 @@ async def test_a_request_keeps_its_own_span_when_langchains_cannot_be_made(
     await run(app.langchain(), "hi")
 
     assert app.provider.asked_for == ["hi", "unrecorded", "hi"]
-    assert _recorded(span_exporter) == {"langchain": 2, "unrecorded": 1}
-    assert span_exporter.get_finished_spans()[1].attributes["gen_ai.usage.input_tokens"] == 10
+    assert app.recorded() == {"langchain": 2, "unrecorded": 1}
+    assert app.exporter.get_finished_spans()[1].attributes["gen_ai.usage.input_tokens"] == 10
     assert handler._runs == {}
 
 
@@ -676,9 +689,7 @@ async def test_a_request_keeps_its_own_span_when_langchains_cannot_be_made(
 
 
 @pytest.mark.asyncio
-async def test_an_apps_own_worker_is_recorded_once_that_call_has_ended(
-    app: _App, span_exporter: InMemorySpanExporter
-) -> None:
+async def test_an_apps_own_worker_is_recorded_once_that_call_has_ended(app: _App) -> None:
     pieces = app.langchain().astream("hi")
     await anext(pieces)
     worker = _Worker(app.provider.aask)
@@ -689,19 +700,17 @@ async def test_an_apps_own_worker_is_recorded_once_that_call_has_ended(
     await worker.ask("direct")
     worker.task.cancel()
 
-    assert _recorded(span_exporter) == {"langchain": 2, "direct": 2}
+    assert app.recorded() == {"langchain": 2, "direct": 2}
 
 
 @pytest.mark.asyncio
-async def test_a_models_own_worker_has_spans_of_its_own_once_that_call_has_ended(
-    app: _App, span_exporter: InMemorySpanExporter
-) -> None:
+async def test_a_models_own_worker_has_spans_of_its_own_once_that_call_has_ended(app: _App) -> None:
     # The exception in SDK-PY-10: nothing tells this worker apart from an app's.
     model = app.langchain(_ChatWithAWorker)
     await model.ainvoke("hi")
-    assert _recorded(span_exporter) == {"langchain": 1}
+    assert app.recorded() == {"langchain": 1}
 
     await model.ainvoke("hi")
     model.worker.task.cancel()
 
-    assert _recorded(span_exporter) == {"langchain": 2, "hi": 1}
+    assert app.recorded() == {"langchain": 2, "hi": 1}

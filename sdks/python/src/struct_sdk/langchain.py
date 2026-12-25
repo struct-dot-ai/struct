@@ -45,8 +45,8 @@ _STRUCT_WRAPPED = "_struct_wrapped_configure"
 _active_handler: Optional["StructCallbackHandler"] = None
 # (cls, original_classmethod) tuples so we can restore on unpatch.
 _patched_configures: list[tuple[type, Any]] = []
-# (cls, attribute, original) for the BaseTool.run / arun wrappers.
-_patched_tool_runs: list[tuple[type, str, Any]] = []
+# (owner, attribute, original) for the BaseTool.run / arun and callback wrappers.
+_patched_tool_runs: list[tuple[Any, str, Any]] = []
 # The tool runs started under the innermost BaseTool.run / arun call, as
 # (handler, run key, run state); see _wrap_tool_runs.
 _tool_scope: contextvars.ContextVar[Optional[list[tuple[Any, str, Any]]]] = contextvars.ContextVar(
@@ -138,8 +138,9 @@ def patch(sdk: StructSDK) -> None:
 
     try:
         _wrap_tool_runs()
+        _wrap_callback_dispatch()
     except Exception:  # noqa: BLE001 — spans still come from the callbacks
-        logger.debug("Struct SDK could not wrap BaseTool.run/arun", exc_info=True)
+        logger.debug("Struct SDK could not wrap LangChain's tools or callbacks", exc_info=True)
 
     langchain_core.__struct_patched = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
@@ -200,6 +201,27 @@ def _wrap_tool_runs() -> None:
         setattr(wrapper, _STRUCT_WRAPPED, True)
         _patched_tool_runs.append((BaseTool, attribute, original))
         setattr(BaseTool, attribute, wrapper)
+
+
+def _wrap_callback_dispatch() -> None:
+    """Keep the suppression key out of the callbacks LangChain runs apart from the model.
+
+    In an async call, each callback without ``run_inline`` gets a task of its own, and a sync
+    one a thread, where the stack doesn't show that LangChain runs it."""
+    from langchain_core.callbacks import manager
+
+    from struct_sdk.core import _GENAI_SUPPRESS_KEY, _otel_context
+
+    original = manager._ahandle_event_for_handler
+
+    @functools.wraps(original)
+    async def dispatch(handler: Any, *args: Any, **kwargs: Any) -> None:
+        if not handler.run_inline and isinstance(_otel_context.get_value(_GENAI_SUPPRESS_KEY), _ModelCall):
+            _otel_context.attach(_otel_context.set_value(_GENAI_SUPPRESS_KEY, None))
+        await original(handler, *args, **kwargs)
+
+    _patched_tool_runs.append((manager, "_ahandle_event_for_handler", original))
+    setattr(manager, "_ahandle_event_for_handler", dispatch)
 
 
 def _sync_tool_run(original: Any) -> Any:
@@ -688,9 +710,7 @@ class _ModelCall:
     def __init__(self, runs: dict[str, _RunState], key: str) -> None:
         from struct_sdk.core import _GENAI_SUPPRESS_KEY, _otel_context
 
-        self.runs = runs
-        self.key = key
-        self.started_on = _task_or_thread()
+        self.runs, self.key, self.started_on = runs, key, _task_or_thread()
         # This key takes the place of the one before it, whose call can still be open:
         # another prompt of a batch, or the call this one is made inside. Ended ones go.
         before: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
@@ -734,16 +754,12 @@ def _langchain_code(frame: Any) -> tuple[Optional[str], Any]:
             return "model", frame.f_locals.get("run_manager")
         if module == "langchain_core.callbacks.manager":
             return "callback", None
-        # LangChain runs sync callbacks, and models without async methods, on threads
-        # of their own.
-        if name.startswith("on_") or name in ("_generate", "_stream", "_call"):
+        # LangChain runs models without async methods on threads of their own.
+        if name in ("_generate", "_stream", "_call"):
             from langchain_core.language_models import BaseLanguageModel
 
-            owner = frame.f_locals.get("self")
-            if isinstance(owner, BaseLanguageModel):
+            if isinstance(frame.f_locals.get("self"), BaseLanguageModel):
                 return "model", frame.f_locals.get("run_manager")
-            if isinstance(owner, BaseCallbackHandler):
-                return "callback", None
         frame = frame.f_back
     return None, None
 

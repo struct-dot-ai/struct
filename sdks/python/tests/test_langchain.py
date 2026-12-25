@@ -12,6 +12,7 @@ these tests don't need a live LangGraph to verify it — they just pass UUIDs.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import types
 import uuid
@@ -886,21 +887,14 @@ class TestRetriever:
 # ---------------------------------------------------------------------------
 
 
-def _on_another_thread(check: Any) -> bool:
-    from concurrent.futures import ThreadPoolExecutor
-    from contextvars import copy_context
-
-    with ThreadPoolExecutor(1) as pool:
-        return pool.submit(copy_context().run, check).result()
-
-
 class TestChatSuppression:
     def test_genai_suppressed_during_chat(self, handler: StructCallbackHandler, span_exporter: InMemorySpanExporter) -> None:
         from struct_sdk.core import is_genai_suppressed
         run = uuid.uuid4()
         handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run,
                                     invocation_params={"model": "claude-x"})
-        assert _on_another_thread(is_genai_suppressed) is True   # provider patch would skip here
+        # On another thread, a provider patch would skip here.
+        assert asyncio.run(asyncio.to_thread(is_genai_suppressed)) is True
         handler.on_llm_end(_fake_llm_response("hi"), run_id=run)
         assert is_genai_suppressed() is False   # reset cleanly, no exception
         assert len(_find_spans(span_exporter, "chat claude-x")) == 1
@@ -908,18 +902,14 @@ class TestChatSuppression:
     def test_a_call_on_another_thread_is_the_models_until_every_prompt_has_ended(
         self, handler: StructCallbackHandler
     ) -> None:
-        from contextvars import copy_context
-
         from struct_sdk.core import is_genai_suppressed
         first, last = uuid.uuid4(), uuid.uuid4()
         for run in (first, last):
             handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run)
-        during = copy_context()
-        assert during.run(_on_another_thread, is_genai_suppressed) is True
         handler.on_llm_end(_fake_llm_response("hi"), run_id=last)
-        assert during.run(_on_another_thread, is_genai_suppressed) is True
+        assert asyncio.run(asyncio.to_thread(is_genai_suppressed)) is True
         handler.on_llm_error(ValueError(), run_id=first)
-        assert during.run(_on_another_thread, is_genai_suppressed) is False
+        assert asyncio.run(asyncio.to_thread(is_genai_suppressed)) is False
 
     def test_provider_id_wins_over_run_id(
         self, handler: StructCallbackHandler, span_exporter: InMemorySpanExporter
