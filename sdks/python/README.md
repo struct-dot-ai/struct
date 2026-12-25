@@ -493,6 +493,11 @@ If the process is killed when only one of the two spans has ended, that call
 isn't counted. Inside `with client.messages.stream(...)`, for example, the
 package's span ends with the answer and the `chat` span with the block.
 
+Google ADK and Strands Agents make a span of their own for each call as well,
+so calls through them still count twice. So do calls through a custom LangChain
+model that doesn't name the model it calls, as `model` or `model_name` in its
+`_identifying_params`.
+
 #### MCP
 
 ```python

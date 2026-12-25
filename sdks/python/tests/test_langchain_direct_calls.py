@@ -667,20 +667,29 @@ def test_a_streamed_answer_can_end_where_it_did_not_start(app: _App) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("run", [_invoke, _ainvoke, _stream, _astream])
+@pytest.mark.parametrize("earlier_call_is_open", [False, True])
+@pytest.mark.parametrize(
+    ("run", "chat"),
+    [*itertools.product([_invoke, _ainvoke, _stream, _astream], [_Chat, _ChatWithItsOwnThreads]), (_ainvoke, _Text)],
+)
 async def test_a_request_keeps_its_own_span_when_langchains_cannot_be_made(
-    app: _App, monkeypatch: pytest.MonkeyPatch, run: Any
+    app: _App, monkeypatch: pytest.MonkeyPatch, run: Any, chat: Any, earlier_call_is_open: bool
 ) -> None:
     handler: Any = struct_langchain.get_langchain_handler()
-    await run(app.langchain(), "hi")
+    earlier = app.langchain().stream("hi")
+    next(earlier)
+    if not earlier_call_is_open:
+        list(earlier)
     with monkeypatch.context() as broken:
         broken.setattr(handler, "_tracer", None)
-        await run(app.langchain(), "unrecorded")
+        await run(app.langchain(chat), "unrecorded")
+    list(earlier)
     await run(app.langchain(), "hi")
 
     assert app.provider.asked_for == ["hi", "unrecorded", "hi"]
     assert app.recorded() == {"langchain": 2, "unrecorded": 1}
-    assert app.exporter.get_finished_spans()[1].attributes["gen_ai.usage.input_tokens"] == 10
+    [own] = [span for span in app.exporter.get_finished_spans() if span.name == "chat unrecorded"]
+    assert own.attributes["gen_ai.usage.input_tokens"] == 10
     assert handler._runs == {}
 
 

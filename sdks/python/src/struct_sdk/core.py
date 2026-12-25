@@ -1245,13 +1245,17 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
     runs for every span the host ends, so it sets the scope's context variable
     directly instead of through ``_struct_export_scope``'s context manager."""
 
+    _closed = False
+
     def on_start(self, span: Any, parent_context: Any = None) -> None:
         _anthropic_spans.started(span)
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
         try:
-            span = _anthropic_spans.sent(span)
+            if (record := _anthropic_spans.sent(span)) is None:
+                return
+            span = record
         except Exception:
             _suppressed("anthropic_spans.sent")
         token = _in_struct_export.set(True)
@@ -1263,10 +1267,12 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
     def shutdown(self) -> None:
         def send_unfinished() -> None:
             with _struct_export_scope():
-                for span in _anthropic_spans.unfinished():
+                for span in _anthropic_spans.unfinished(self):
                     super(_StructBatchSpanProcessor, self).on_end(span)
 
-        _contain_logged(send_unfinished, site="anthropic_spans.unfinished")
+        if not self._closed:  # a provider shuts it down again after Struct did
+            self._closed = True
+            _contain_logged(send_unfinished, site="anthropic_spans.unfinished")
         super().shutdown()
 
 

@@ -607,10 +607,14 @@ Struct or a framework covers the call, send Struct both spans, each when it ends
 ID. Only one keeps the labels that count a model call: `gen_ai.operation.name`,
 `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`. That is
 the `chat` span, with the package's token counts if that span ended first. If the `chat` span ends
-first and has no token counts, the package's span keeps the labels and gets the `chat` span's session.
-Each failed try of a pydantic-ai fallback model counts as a call of its own, on the package's span. A
-call that no `chat` span covers keeps the package's span as it is. The application's other exporters
-receive every span unchanged.
+first, with no token counts or with counts that leave this answer out, the package's span keeps the
+labels and gets the `chat` span's session. Each failed try of a pydantic-ai fallback model counts as a
+call of its own, on the package's span. The application's other exporters receive every span unchanged.
+
+A framework's `chat` span covers only the requests that the framework makes, not the application's own
+between the pieces of a stream. A call that no `chat` span covers keeps the package's span as it is.
+Known exceptions, which still count twice: Google ADK and Strands Agents make a model-call span of
+their own without telling Struct, and a custom LangChain model may not name the model it calls.
 
 Each prompt of a LangChain batch gets the token counts of its own request. If nothing shows which
 prompt a request is for, the `chat` spans keep the counts that LangChain reports.

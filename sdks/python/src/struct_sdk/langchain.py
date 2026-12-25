@@ -723,17 +723,17 @@ class _ModelCall:
                 call.before = other.before
 
     def __call__(self) -> list[Any]:
-        """The ``chat`` spans of the LangChain calls that this provider call can be for. There
-        are several only when nothing tells which prompt of a batch it answers."""
+        """The ``chat`` spans of the LangChain calls that this provider call can be for: none if
+        one of them has no span. There are several only when nothing tells which prompt of a batch
+        it answers."""
         running, manager = _langchain_code(sys._getframe(1))
         if running == "callback":
             return []
         # This key can be from an earlier call: LangChain reports an async text model's start
-        # on another task, and a call whose span couldn't be made sets no key. So the model's
-        # own run decides if the stack shows it.
+        # on another task. So the model's own run decides if the stack shows it.
         run = self.runs.get(str(getattr(manager, "run_id", None)))
-        if run is not None and run.span is not None:
-            return [run.span]
+        if run is not None:
+            return [] if run.span is None else [run.span]
         # The stack doesn't show who started this task or thread, so its request counts as
         # the model's while a LangChain call that began on another one is open. LangChain's
         # OpenAI and Anthropic packages open async streams with ``asyncio.wait_for``, which
@@ -745,7 +745,7 @@ class _ModelCall:
             if call.started_on != here and (state := call.runs.get(call.key)) is not None:
                 spans.append(state.span)
             call = call.before
-        return spans
+        return [] if None in spans else spans
 
 
 def _langchain_code(frame: Any) -> tuple[Optional[str], Any]:
@@ -1042,7 +1042,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
-        from struct_sdk.core import _safe
+        from struct_sdk.core import _safe, suppress_genai_token
 
         key = str(run_id)
         parent_key = str(parent_run_id) if parent_run_id else None
@@ -1084,6 +1084,10 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         _safe(create_span, site="langchain.on_chat_model_start.create_span")
 
         if span is None:
+            def own_requests() -> None:  # or an earlier call that is still open would
+                suppress_genai_token(owner=_ModelCall(self._runs, key))
+
+            _safe(own_requests, site="langchain.on_chat_model_start.own_requests")
             self._runs[key] = _RunState(
                 span=None,
                 effective_parent_span=parent.span,
@@ -1121,7 +1125,6 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         # span — the handler already owns the ``chat <model>`` span.
         # Nothing detaches it: a stream can end in another context, or after a later
         # call has started in this one, and its ``_ModelCall`` knows when it is over.
-        from struct_sdk.core import suppress_genai_token
         try:
             suppress_genai_token(owner=_ModelCall(self._runs, key))
         except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
