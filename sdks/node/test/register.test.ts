@@ -262,6 +262,25 @@ describe.skipIf(!supported)('console opt-in', () => {
     }
   }, 10000);
 
+  it.each([
+    { entry: register, app: span, name: 'application-work' },
+    { entry: start, app: `require('@struct-ai/sdk').struct.agent({ name: 'last' }, () => 42);`, name: 'invoke_agent last' },
+  ])('goes on after two seconds with $entry when a full Struct asked for a retry', async ({ entry, app, name }) => {
+    const receiver = await OtlpSink.start({ then: '503:2' });
+    // The metrics are retried first, so nothing but the spans keeps the last send going.
+    receiver.delay('/v1/traces', 300);
+    try {
+      const stopped = run(['--require', entry, '-e', app], { ...localScope, STRUCT_INGEST_URL: receiver.endpoint });
+      await receiver.waitFor('/v1/traces');
+      receiver.setThen('ok');
+      await stopped;
+      const sent = receiver.to('/v1/traces').map((r) => itemsOf(decodeTraces(r.body)).map((s) => s.name));
+      expect(sent).toEqual([[name], [name]]);
+    } finally {
+      await receiver.close();
+    }
+  }, 10000);
+
   it('keeps app timers, not the collection timeout, alive during an observable callback', async () => {
     const result = await run(['--require', register, '-e', `
       const { metrics } = require('@opentelemetry/api');

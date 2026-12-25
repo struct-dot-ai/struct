@@ -247,13 +247,23 @@ export const MAX_WAITING_EXPORTS = 100;
 
 /**
  * How large the final send (`ExportQueue.drain()`) makes a request of several batches: up to 100 KiB
- * at first, and twice that after each answer that came within a second. A slow connection keeps
- * small requests this way, which still finish before their timeouts. The most is half of what
- * ingest accepts, and also nginx's default limit, for a proxy on the way.
+ * at first, and twice that after each quick answer. The most is half of what ingest accepts, and also
+ * nginx's default limit, for a proxy on the way.
  */
 const FIRST_FINAL_REQUEST_BYTES = 100 * 1024;
 const MAX_FINAL_REQUEST_BYTES = 1024 * 1024;
-const QUICK_ANSWER_MS = 1_000;
+
+/**
+ * The final sends of all exporters share the connection to Struct, so together they start requests
+ * only while less than `limit` is on the way. Each quick answer raises it by the size of its request.
+ * So it doubles with every round trip until a slow upload has a second or two of work, which should
+ * still finish before the requests' 3 s timeout. An answer is quick when it takes at most half a
+ * second longer than the quickest one so far. So a Struct that takes long for every answer still
+ * gets more at once.
+ */
+const FIRST_BYTES_ON_THE_WAY = 128 * 1024;
+const QUICK_ANSWER_MS = 500;
+const onTheWay = { bytes: 0, limit: FIRST_BYTES_ON_THE_WAY, quickestMs: Infinity };
 
 /**
  * The batch processors' timeout for one batch's export, `init()`'s and the factories' alike
@@ -273,6 +283,11 @@ export function setBatchExportTimeoutForTests(ms: number = BATCH_EXPORT_TIMEOUT_
 /** Tests only: lower the waiting-batch limit; no argument restores it. */
 export function setMaxWaitingExportsForTests(limit: number = MAX_WAITING_EXPORTS): void {
   maxWaitingExports = limit;
+}
+
+/** Tests only: forgets earlier final sends; the next may have `limit` bytes on the way at first. */
+export function resetOnTheWayForTests(limit: number = FIRST_BYTES_ON_THE_WAY): void {
+  Object.assign(onTheWay, { bytes: 0, limit, quickestMs: Infinity });
 }
 
 /** The batch export timeout to give a batch processor built now. */
@@ -302,8 +317,8 @@ export interface ExportQueue {
    * sent as soon as it hands the batch over, and right away for those already running or waiting:
    * OpenTelemetry's log processor hands over one batch and waits to be told before the next.
    * Batches then collect until the processor shuts the exporter down. That sends them, several
-   * to a request (`FIRST_FINAL_REQUEST_BYTES`), and waits for every answer. A batch that fails is
-   * reported to OpenTelemetry's error handler.
+   * to a request (`onTheWay`), and waits for every answer. A batch that fails is reported to
+   * OpenTelemetry's error handler.
    */
   drain(): void;
   /** Fails every waiting batch now (at shutdown). */
@@ -391,16 +406,24 @@ export function limitConcurrentExports(
       entry.report(result);
     };
   };
-  const start = (items: never, resultCallback: ExportCallback, limit = FIRST_FINAL_REQUEST_BYTES) => {
+  const start = (items: never, resultCallback: ExportCallback, size = 0, limit = FIRST_FINAL_REQUEST_BYTES) => {
     active += 1;
+    onTheWay.bytes += size;
     const startedAt = Date.now();
     let done = false;
     const finish: ExportCallback = (result) => {
       if (done) return;
       done = true;
       active -= 1;
-      const quick = Date.now() - startedAt < QUICK_ANSWER_MS;
-      startNext(quick ? Math.min(limit * 2, MAX_FINAL_REQUEST_BYTES) : limit);
+      onTheWay.bytes -= size;
+      let quick = false;
+      if (draining) {
+        const tookMs = Date.now() - startedAt;
+        onTheWay.quickestMs = Math.min(onTheWay.quickestMs, tookMs);
+        quick = tookMs < onTheWay.quickestMs + QUICK_ANSWER_MS;
+        if (quick) onTheWay.limit += size;
+      }
+      startWaiting(quick ? Math.min(limit * 2, MAX_FINAL_REQUEST_BYTES) : limit);
       resultCallback(result);
     };
     try {
@@ -417,9 +440,8 @@ export function limitConcurrentExports(
     }
   };
   /** Starts the batch that has waited longest, in the final send with as many of the next as `limit` allows. */
-  const startNext = (limit = FIRST_FINAL_REQUEST_BYTES) => {
-    const first = waiting.shift();
-    if (first === undefined) return;
+  const startNext = (limit: number) => {
+    const first = waiting.shift()!;
     const reports = [first.take()];
     const body = draining ? bodyOf(first) : undefined;
     if (body === undefined) {
@@ -429,15 +451,27 @@ export function limitConcurrentExports(
     // OTLP request bodies written one after the other are one request with all their records.
     const bodies = [body];
     let size = body.length;
+    const most = Math.min(limit, Math.max(onTheWay.limit - onTheWay.bytes, FIRST_FINAL_REQUEST_BYTES));
     while (waiting.length > 0) {
       const next = bodyOf(waiting[0]!);
-      if (next === undefined || size + next.length > limit) break;
+      if (next === undefined || size + next.length > most) break;
       bodies.push(next);
       size += next.length;
       reports.push(waiting.shift()!.take());
     }
     const packed = Buffer.concat(bodies, size) as never;
-    start(packed, (result) => reports.forEach((report) => report(result)), limit);
+    start(packed, (result) => reports.forEach((report) => report(result)), size, limit);
+  };
+  /** Starts what may start now: one request of up to `limit`, then new ones that start small. */
+  const startWaiting = (limit = FIRST_FINAL_REQUEST_BYTES) => {
+    while (
+      waiting.length > 0 &&
+      active < MAX_CONCURRENT_EXPORTS &&
+      (!draining || active === 0 || onTheWay.bytes < onTheWay.limit)
+    ) {
+      startNext(limit);
+      limit = FIRST_FINAL_REQUEST_BYTES;
+    }
   };
   exporter.export = (items, callback) => {
     if (!collecting && active < MAX_CONCURRENT_EXPORTS) {
@@ -493,9 +527,7 @@ export function limitConcurrentExports(
   exporter.shutdown = () => {
     collecting = false;
     // As the batch processor exports: the app's instrumentation records no spans of these requests.
-    context.with(suppressTracing(context.active()), () => {
-      while (active < MAX_CONCURRENT_EXPORTS && waiting.length > 0) startNext();
-    });
+    context.with(suppressTracing(context.active()), () => startWaiting());
     return waitFor([...unsettled]).then(close);
   };
   const queue: ExportQueue = {

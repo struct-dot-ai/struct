@@ -157,12 +157,14 @@ Verified by: [codec-event-ids.test.ts](../../sdks/node/test/observations/codec-e
 
 When the combined preload runs first, ESM and CommonJS imports of the same SDK version
 must reach the same instance. Register one poller and drain both telemetry pipelines
-within a shared two-second budget on natural exit. Cancel retries in the module format
+together on natural exit, within one shared limit: two seconds, or longer while Struct answers.
+Keep when Struct last answered, and how long `struct.shutdown()` took, in the shared registry,
+because the two pipelines can come from different module formats. Cancel retries in the module format
 that created each transport. Keep ordinary imports and explicit constructors independent.
 Use the startup batch processors for the combined entry's own spans and logs too.
 Mark the preload's export sockets as background work on creation, asynchronous
 connection completion and reuse. Retry waits are background work as well. Keep
-the shared drain timer referenced until work completes or the budget expires.
+the shared drain timer referenced until work completes or the limit is reached.
 
 See the tests `shares one preload SDK and stops polling on application shutdown in %s`
 and `drains preload-owned spans at natural exit with $response ingest`.

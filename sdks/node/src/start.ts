@@ -44,7 +44,7 @@ function start(): void {
       exporters: [],
       batches: { BatchLogRecordProcessor, BatchSpanProcessor },
       closeExportAttempts,
-      shutdown: (timeoutMs: number) => struct.shutdown(timeoutMs),
+      shutdown: (timeoutMs: number) => struct['_shutdown'](timeoutMs, true),
     } satisfies NonNullable<StructGlobalState['nodeStart']>,
   });
   installLoadHook();

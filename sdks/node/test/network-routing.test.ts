@@ -193,6 +193,8 @@ it('cancels private retry waits but does not cancel an ordinary flush at its dea
   sdk.getLogger().emit({ body: 'sent' });
   await sdk.flush(50);
   await Promise.all([collector.waitFor('/v1/logs', 2), collector.waitFor('/v1/traces', 2)]);
+  // An answer during the shutdown would keep the retries going, so these arrive before it.
+  await new Promise((resolve) => setTimeout(resolve, 50));
   await sdk.shutdown(100);
   collector.setThen('ok');
   await new Promise((resolve) => setTimeout(resolve, 1400));

@@ -87,8 +87,10 @@ over future calls. When two app loggers compete, stop capture and prevent a priv
 fallback while either app opt-in remains. See the [console guide](../../sdks/node/README.md).
 
 Established export sockets alone, SDK export timers and retry waits must not delay
-natural exit. The two-second best-effort drain starts at Node's `beforeExit` event,
-not at the last application call. Name lookup, establishing connections and unfinished
+natural exit. The best-effort drain starts at Node's `beforeExit` event, not at the last
+application call. It ends after two seconds if Struct doesn't answer. While Struct answers, it goes
+on as [SDK-TS-18](typescript-sdk.md#sdk-ts-18--shutdown-returns-within-its-timeout) describes, and
+the time `struct.shutdown()` took counts towards the nine seconds. Name lookup, establishing connections and unfinished
 operating-system writes may delay that event. Do not shorten the retry budget for a
 running app or change the lifetime of its connections, timers or metric callbacks.
 

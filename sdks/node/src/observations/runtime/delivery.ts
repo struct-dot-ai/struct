@@ -13,6 +13,7 @@
  * Each count is reported in `X-Struct-Delivery`'s `refused`.
  */
 import { getObservationsState } from '../../global-state.js';
+import { structAnswered } from '../../last-send.js';
 import {
   append,
   byteLength,
@@ -567,6 +568,7 @@ export class Delivery {
       if (response.status >= 200 && response.status < 300) {
         this.status.okAt = this.now();
         this.status.latest = 'ok';
+        structAnswered();
         return { done: true };
       }
       this.status.failureAt = this.now();
