@@ -557,7 +557,10 @@ async with struct.agent(name="my-agent"):
 
 When you do use `ChatAnthropic` *and* have the `anthropic` SDK installed,
 the chat span comes from the LangChain layer (single span); the Anthropic
-instrumentation skips its own to avoid duplicates.
+instrumentation skips its own to avoid duplicates. A model call that your
+own code makes has its own span, also between the pieces of a streamed
+LangChain answer and in a LangChain callback. A LangChain call that is
+cancelled, for example by a timeout, is recorded as failed.
 
 #### LiteLLM
 

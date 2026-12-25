@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from typing import Sequence
+from typing import Any, Sequence
 
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
@@ -187,6 +187,44 @@ async def test_suppress_genai_detach_on_foreign_task_is_clean(
 
     errs = _detach_errors(caplog)
     assert not errs, f"suppression-key detach logged cross-task: {errs}"
+
+
+@pytest.mark.asyncio
+async def test_a_framework_call_stops_owning_model_calls_when_it_ends_on_any_task() -> None:
+    """Both the task that made the call and a task it started meanwhile keep the
+    context the call was made in. The call's end counts in both, and an enclosing
+    framework's own call still owns what is under it."""
+    from struct_sdk.core import is_genai_suppressed, reset_genai, suppress_genai_token
+
+    async def on_another_task(function: Any, *args: Any) -> Any:
+        async def run() -> Any:
+            return function(*args)
+
+        return await asyncio.create_task(run())
+
+    outer = suppress_genai_token()
+    inner = suppress_genai_token()
+    checks: asyncio.Queue[None] = asyncio.Queue()
+    seen: asyncio.Queue[bool] = asyncio.Queue()
+
+    async def started_meanwhile() -> None:
+        while True:
+            await checks.get()
+            seen.put_nowait(is_genai_suppressed())
+
+    async def suppressed_here_and_there() -> tuple[bool, bool]:
+        checks.put_nowait(None)
+        return is_genai_suppressed(), await seen.get()
+
+    task = asyncio.create_task(started_meanwhile())
+    try:
+        assert await suppressed_here_and_there() == (True, True)
+        await on_another_task(reset_genai, inner)
+        assert await suppressed_here_and_there() == (True, True)
+        await on_another_task(reset_genai, outer)
+        assert await suppressed_here_and_there() == (False, False)
+    finally:
+        task.cancel()
 
 
 @pytest.mark.parametrize("oversized", [False, True])

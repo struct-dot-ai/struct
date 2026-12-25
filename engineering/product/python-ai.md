@@ -73,9 +73,13 @@ Verified by: [test_provider_detection.py](../../sdks/python/tests/test_provider_
 Prefer the enclosing manual agent, then LangChain, then direct provider instrumentation. Attach
 children to the existing owner so a single invocation yields one span at each level.
 
-See the test `test_struct_agent_wrap_yields_single_invoke_agent`.
+See the tests `test_struct_agent_wrap_yields_single_invoke_agent`,
+`test_a_direct_call_is_recorded_however_langchain_ended_its_own` and
+`test_a_direct_call_from_an_apps_own_callback_is_recorded`.
 
 Verified by: [test_langchain.py](../../sdks/python/tests/test_langchain.py)
+
+Verified by: [test_langchain_direct_calls.py](../../sdks/python/tests/test_langchain_direct_calls.py)
 
 ## SDK-PY-11 — The mode decides where message content goes
 

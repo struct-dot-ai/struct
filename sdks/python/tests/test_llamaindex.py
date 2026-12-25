@@ -56,6 +56,7 @@ from struct_sdk.core import (
 )
 from tests.asgi_disconnect import stream_until_disconnect
 from tests.fault_injection import ThrowingSpan, make_throwing_tracer
+from tests.framework_calls import framework_call_ends_on_another_task
 
 ALL_MODES = [
     ContentCaptureMode.NONE,
@@ -890,6 +891,16 @@ def test_a_framework_that_owns_the_call_suppresses_the_chat_span(
     assert len(api.requests) == 1
     assert _spans(span_exporter, "chat") == []
     _assert_no_state()
+
+
+@pytest.mark.asyncio
+async def test_a_call_after_a_frameworks_own_has_a_chat_span(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter
+) -> None:
+    make_sdk()
+    await framework_call_ends_on_another_task()
+    await _OpenAI().llm().achat([ChatMessage(role="user", content="hi")])
+    assert len(_spans(span_exporter, "chat")) == 1
 
 
 def test_the_key_is_held_only_while_the_llm_call_runs(make_sdk: Any) -> None:

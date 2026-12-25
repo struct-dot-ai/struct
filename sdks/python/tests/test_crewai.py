@@ -65,6 +65,7 @@ from struct_sdk.core import (  # noqa: E402
     suppress_genai_token,
 )
 from tests.fault_injection import ThrowingSpan, make_throwing_tracer  # noqa: E402
+from tests.framework_calls import framework_call_ends_on_another_task  # noqa: E402
 
 ALL_MODES = [
     ContentCaptureMode.NONE,
@@ -870,6 +871,17 @@ def test_a_framework_that_owns_the_call_suppresses_the_chat_span(
         reset_genai(pair)
     assert _spans(span_exporter, "chat") == []
     assert len(_spans(span_exporter, "invoke_agent")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_crew_after_a_frameworks_own_call_has_its_chat_spans(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter
+) -> None:
+    make_sdk()
+    api = _OpenAI()
+    await framework_call_ends_on_another_task()
+    await asyncio.to_thread(_crew(api.llm()).kickoff)
+    assert len(_spans(span_exporter, "chat")) == len(api.requests) > 0
 
 
 def test_spans_inside_a_tool_nest_under_execute_tool(make_sdk: Any, span_exporter: _InMemorySpanExporter) -> None:

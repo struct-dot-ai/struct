@@ -198,7 +198,7 @@ class _Entry:
     parent: Optional[trace.Span]
     agent: Optional[trace.Span]
     nests_under_root: bool = False
-    # (token, task) of the context attached while this span is open.
+    # The context attached while this span is open.
     attached: Any = None
 
 
@@ -709,18 +709,17 @@ class StructTracingProcessor:
 
 def _attach(span: trace.Span, *, suppress_genai: bool) -> Any:
     """Make ``span`` current, optionally with ``struct.suppress_genai`` set, in
-    one attach. Returns the ``(token, task)`` pair ``reset_genai`` detaches on
-    the same asyncio task only, or None when attaching failed."""
+    one attach. Returns what ``reset_genai`` undoes, or None when attaching failed."""
     from opentelemetry import context as otel_context
 
-    from struct_sdk.core import _GENAI_SUPPRESS_KEY, _current_task_or_none
+    from struct_sdk.core import _AttachedCall, _current_task_or_none, attach_owned_call
 
     try:
-        ctx = otel_context.get_current()
+        ctx = trace.set_span_in_context(span)
         if suppress_genai:
-            ctx = otel_context.set_value(_GENAI_SUPPRESS_KEY, True, ctx)
+            return attach_owned_call(ctx)
         task = _current_task_or_none()
-        return otel_context.attach(trace.set_span_in_context(span, ctx)), task
+        return _AttachedCall(otel_context.attach(ctx), task, None)
     except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
         return None
 
