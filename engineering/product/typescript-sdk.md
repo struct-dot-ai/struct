@@ -487,3 +487,25 @@ integrations by default while honoring explicit options and environment opt-outs
 See the test `enables all AI integrations by default`.
 
 Verified by: [lazy-instrumentation.test.ts](../../sdks/node/test/lazy-instrumentation.test.ts)
+
+## SDK-TS-82 — A Vercel AI SDK call the app drops ends when its answer started
+
+The AI SDK reports the end of a streamed call only if the app reads the answer to the end or aborts
+it. An app can also just stop reading, because the visitor has left, for example. The AI SDK keeps
+the functions it reports with for as long as it can still report something. Once Node has cleared
+them, nothing can go on with the call, so end the spans that are still open.
+
+Give them the time when the AI SDK last reported something. It doesn't report the pieces of an
+answer, so that is usually when the answer started. Leave the status unset, because leaving early is
+not an error. Such a model call has no token counts, because the AI SDK reports those at its end.
+Never end a call that is still going, however slowly the app reads it.
+
+Node clears memory when it needs to, so Struct gets such a call later than it ended. If the process
+stops first, Struct doesn't get it.
+
+When a provider reports an error in the middle of an answer, the AI SDK can end the agent and leave
+its model call open. End that model call too, as failed.
+
+See the tests `is recorded when the app` and `isn't taken for a dropped one`.
+
+Verified by: [vercel-dropped-streams.test.ts](../../sdks/node/test/integrations/vercel-dropped-streams.test.ts)

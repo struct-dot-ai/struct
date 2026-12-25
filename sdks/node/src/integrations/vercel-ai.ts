@@ -140,12 +140,26 @@ const CHOICE_FINISH_REASONS: Record<string, string> = {
 
 type Kind = "agent" | "chat" | "tool" | "other";
 
+/** An AI SDK call that isn't over yet. */
+interface Call {
+  /** Its first span. The call is over when that ends. */
+  readonly root: Span;
+  readonly open: Set<StructSpan>;
+  /** When the AI SDK last reported something about it (`performance.now()`). */
+  lastActive: number;
+}
+
 interface OtelIntegrationModule {
   OpenTelemetry: new (options: Record<string, unknown>) => unknown;
 }
 
 type WrappedOtelIntegration = Record<string, unknown> & {
   executeTool?: (execution: ToolExecution) => PromiseLike<unknown>;
+  executeLanguageModelCall?: (execution: { callId: string; execute: () => PromiseLike<unknown> }) => PromiseLike<unknown>;
+  /** Not public. Forgets a call without recording anything. */
+  cleanupCallState?: (callId: string) => void;
+  onStart?: (event: unknown) => unknown;
+  onEnd?: (event: unknown) => unknown;
   onError?: (event: unknown) => unknown;
   onStepError?: (event: unknown) => unknown;
   onAbort?: (event: unknown) => unknown;
@@ -271,7 +285,60 @@ function buildIntegration(sdk: StructSDK, otelIntegration: OtelIntegrationModule
   if (onAbort !== undefined) {
     integration.onAbort = (event) => tracer.whileAborting(() => onAbort(event));
   }
+  const callModel = integration.executeLanguageModelCall?.bind(integration);
+  if (callModel !== undefined) {
+    integration.executeLanguageModelCall = async (execution) => {
+      const answer = await callModel(execution);
+      tracer.markActive(execution.callId);
+      return answer;
+    };
+  }
+  watchCalls(integration, tracer, sdk);
   return integration;
+}
+
+/**
+ * Ends the calls that the app drops. The AI SDK reads `onStart` and `onEnd` when a call begins, and holds
+ * them while it can still report something about it. Both hold the call's `reporter`. Once Node has cleared
+ * that, nothing can go on with the call.
+ */
+function watchCalls(integration: WrappedOtelIntegration, tracer: StructTracer, sdk: StructSDK): void {
+  const onStart = integration.onStart?.bind(integration);
+  const onEnd = integration.onEnd?.bind(integration);
+  if (onStart === undefined || onEnd === undefined || typeof FinalizationRegistry !== "function") return;
+  const reporters = new FinalizationRegistry<string>((callId) =>
+    safe(() => {
+      tracer.endCall(callId);
+      integration.cleanupCallState?.(callId);
+    }, "vercel_ai.dropped_call", sdk.getInternalLogger())
+  );
+  let beginning: { heldByEnd: boolean } | undefined;
+  Object.defineProperties(integration, {
+    onStart: {
+      configurable: true,
+      get: () => {
+        const reporter = (beginning = { heldByEnd: false });
+        return (event: unknown) => {
+          // An AI SDK that reads `onEnd` only when a call ends doesn't hold it, so its calls can't be watched.
+          if (reporter.heldByEnd) {
+            safe(() => reporters.register(reporter, (event as { callId: string }).callId), "vercel_ai.watch_call", sdk.getInternalLogger());
+          }
+          return onStart(event);
+        };
+      },
+    },
+    onEnd: {
+      configurable: true,
+      get: () => {
+        const reporter = beginning;
+        if (reporter === undefined) return onEnd;
+        beginning = undefined;
+        reporter.heldByEnd = true;
+        // It's bound already. Binding it again only makes it hold the reporter.
+        return onEnd.bind(reporter);
+      },
+    },
+  });
 }
 
 function removeEntryFromRegistry(entry: unknown): void {
@@ -541,6 +608,7 @@ export class StructTracer implements Tracer {
   private readonly tracer: Tracer;
   private readonly logger: Logger | undefined;
   private readonly runningTools = new Map<string, Span>();
+  private readonly calls = new Map<string, Call>();
   /** The error of the AI SDK call whose spans `onError` is failing, while it runs. */
   private failing: unknown;
   /** True while the integration's `onAbort` ends an aborted call's open spans. */
@@ -632,6 +700,24 @@ export class StructTracer implements Tracer {
     return toolSpan === undefined ? execute() : runningTool.run(toolSpan, execute);
   }
 
+  markActive(callId: string): void {
+    const call = this.calls.get(callId);
+    if (call !== undefined) call.lastActive = performance.now();
+  }
+
+  /** A call is over. Ends the spans that the AI SDK left open, as failed if the call has failed. */
+  endCall(callId: string, failed = false, endTime?: TimeInput): void {
+    const call = this.calls.get(callId);
+    if (call === undefined) return;
+    this.calls.delete(callId);
+    for (const span of [...call.open].reverse()) span.endUnreported(failed, endTime ?? call.lastActive);
+  }
+
+  private ended(callId: string, span: Span, failed: boolean, endTime?: TimeInput): void {
+    this.markActive(callId);
+    if (this.calls.get(callId)?.root === span) this.endCall(callId, failed, endTime);
+  }
+
   private start(name: string, options: SpanOptions, ctx: Context | undefined): Span {
     const attributes: Attributes = { ...options.attributes };
     const callId = attributes[CALL_ID];
@@ -658,7 +744,13 @@ export class StructTracer implements Tracer {
       (parent === undefined || parent.spanContext().spanId === manual.spanContext().spanId)
     ) {
       // A top-level twin of the struct.agent() span: children nest under it.
-      const twin = new FoldedSpan(manual, this.sdk, { store });
+      const twin: FoldedSpan = new FoldedSpan(manual, this.sdk, {
+        store,
+        onEnd: (failed, endTime) => {
+          if (typeof callId === "string") this.ended(callId, twin, failed, endTime);
+        },
+      });
+      if (typeof callId === "string") this.calls.set(callId, { root: twin, open: new Set(), lastActive: performance.now() });
       twin.setAttributes(attributes);
       return twin;
     }
@@ -669,7 +761,7 @@ export class StructTracer implements Tracer {
     const span = this.tracer.startSpan(name, { ...options, attributes: {} }, parentContext);
     const toolCallId = attributes["gen_ai.tool.call.id"];
     const key = kind === "tool" && typeof callId === "string" && typeof toolCallId === "string" ? toolKey(callId, toolCallId) : undefined;
-    const wrapped = new StructSpan(
+    const wrapped: StructSpan = new StructSpan(
       span,
       kind,
       this.sdk,
@@ -677,8 +769,19 @@ export class StructTracer implements Tracer {
       store,
       (exception) => this.errorClass(exception),
       () => this.isAborting(),
-      key === undefined ? undefined : () => this.runningTools.delete(key)
+      (failed, endTime) => {
+        if (key !== undefined) this.runningTools.delete(key);
+        if (typeof callId !== "string") return;
+        this.calls.get(callId)?.open.delete(wrapped);
+        this.ended(callId, wrapped, failed, endTime);
+      }
     );
+    if (typeof callId === "string") {
+      const call = this.calls.get(callId) ?? { root: wrapped, open: new Set(), lastActive: 0 };
+      this.calls.set(callId, call);
+      call.open.add(wrapped);
+      call.lastActive = performance.now();
+    }
     if (key !== undefined) {
       if (this.runningTools.size >= MAX_RUNNING_TOOLS) this.runningTools.delete(this.runningTools.keys().next().value!);
       this.runningTools.set(key, wrapped);
@@ -701,11 +804,13 @@ function toolKey(callId: string, toolCallId: string): string {
  * reaches the manual span as its preview.
  */
 class FoldedSpan implements Span {
+  private failed = false;
+
   constructor(
     private readonly target: Span,
     private readonly sdk: StructSDK,
     /** Set for the twin of a `struct.agent()` span, with the Struct context it started in. */
-    private readonly twin?: { store: StructContext | undefined }
+    private readonly twin?: { store: StructContext | undefined; onEnd: (failed: boolean, endTime?: TimeInput) => void }
   ) {}
 
   spanContext(): SpanContext {
@@ -751,13 +856,16 @@ class FoldedSpan implements Span {
   addLinks(_links: Link[]): this {
     return this;
   }
-  setStatus(_status: SpanStatus): this {
+  setStatus(status: SpanStatus): this {
+    if (status.code === SpanStatusCode.ERROR) this.failed = true;
     return this;
   }
   updateName(_name: string): this {
     return this;
   }
-  end(_endTime?: TimeInput): void {}
+  end(endTime?: TimeInput): void {
+    safe(() => this.twin?.onEnd(this.failed, endTime), "vercel_ai.twin_end", this.sdk.getInternalLogger());
+  }
   isRecording(): boolean {
     return false;
   }
@@ -768,6 +876,8 @@ class FoldedSpan implements Span {
 class StructSpan implements Span {
   private ended = false;
   private errored = false;
+  /** The AI SDK never reported this span's end, so nobody knows how it went. */
+  private unreported = false;
   private errorType: string | undefined;
   private provider = "";
   private readonly content = new Map<string, string>();
@@ -781,7 +891,7 @@ class StructSpan implements Span {
     private readonly store: StructContext | undefined,
     private readonly errorClass: (exception: Exception) => string | undefined,
     private readonly aborting: () => boolean,
-    private readonly release?: () => void
+    private readonly onEnd: (failed: boolean, endTime?: TimeInput) => void
   ) {}
 
   spanContext(): SpanContext {
@@ -908,10 +1018,16 @@ class StructSpan implements Span {
     );
   }
 
+  /** Ends a span whose end the AI SDK doesn't report. */
+  endUnreported(failed: boolean, endTime: TimeInput): void {
+    if (failed) this.setStatus({ code: SpanStatusCode.ERROR });
+    else this.unreported = true;
+    this.end(endTime);
+  }
+
   end(endTime?: TimeInput): void {
     if (this.ended) return;
     this.ended = true;
-    if (this.release !== undefined) safe(this.release, "vercel_ai.release", this.sdk.getInternalLogger());
     if (this.kind === "chat" && this.logger !== undefined) {
       const logger = this.logger;
       safe(() => runWithStore(this.store ?? {}, () => this.emitEvents(logger)), "vercel_ai.events", this.sdk.getInternalLogger());
@@ -923,7 +1039,8 @@ class StructSpan implements Span {
       this.setStatus({ code: SpanStatusCode.ERROR, message: "aborted" });
     }
     // Struct's spans end OK on success, like the provider patches.
-    if (!this.errored) safe(() => void this.span.setStatus({ code: SpanStatusCode.OK }), "vercel_ai.ok", this.sdk.getInternalLogger());
+    if (!this.errored && !this.unreported) safe(() => void this.span.setStatus({ code: SpanStatusCode.OK }), "vercel_ai.ok", this.sdk.getInternalLogger());
+    safe(() => this.onEnd(this.errored, endTime), "vercel_ai.on_end", this.sdk.getInternalLogger());
     safe(() => this.span.end(endTime), "vercel_ai.end", this.sdk.getInternalLogger());
   }
 
