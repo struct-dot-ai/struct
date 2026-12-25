@@ -1330,25 +1330,6 @@ def test_init_imports_no_genai_library_and_patches_each_when_the_app_imports_it(
     assert [(s.name, s.kind) for s in receiver.spans if s.name.startswith("chat")] == [("chat gpt-4.1-mini", 3)]
 
 
-def test_langchains_chat_models_are_patched_only_once_the_app_imports_them() -> None:
-    # They load much more of LangChain, and older releases load transformers with them.
-    result, _ = _run_against_receiver("""
-        import json, sys
-        from struct_sdk import struct
-
-        struct.init(ingest_key='pk-test', endpoint='ENDPOINT', shutdown_timeout_seconds=0.5)
-        import langchain_core
-        loaded = 'langchain_core.language_models.chat_models' in sys.modules
-        from langchain_core.language_models import BaseChatModel
-        print(json.dumps({
-            'loaded_by_struct': loaded,
-            'patched': getattr(BaseChatModel.agenerate, '_struct_wrapped_configure', False),
-        }))
-        struct.shutdown()
-    """)
-    assert json.loads(result.stdout) == {"loaded_by_struct": False, "patched": True}
-
-
 def test_a_library_the_app_imported_before_init_is_patched_at_once() -> None:
     result, _ = _run_against_receiver(f"""
         import json, sys

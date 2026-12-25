@@ -12,10 +12,9 @@ No network: all OTel providers are in-memory.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import logging
 import threading
-from typing import Any, Sequence
+from typing import Sequence
 
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
@@ -190,23 +189,23 @@ async def test_suppress_genai_detach_on_foreign_task_is_clean(
     assert not errs, f"suppression-key detach logged cross-task: {errs}"
 
 
-@pytest.mark.asyncio
-async def test_a_framework_call_stops_owning_model_calls_when_it_ends_on_any_task() -> None:
-    """The task that made the call and a task it started meanwhile keep the context the
-    call was made in. The call's end counts in both, and an enclosing framework's own
-    call still owns what is under it."""
+def test_a_framework_can_own_only_the_provider_calls_it_makes() -> None:
     from struct_sdk.core import is_genai_suppressed, reset_genai, suppress_genai_token
 
-    outer, inner = suppress_genai_token(), suppress_genai_token()
-    started_meanwhile = contextvars.copy_context()
+    def broken() -> bool:
+        raise RuntimeError("never reaches the app's call")
 
-    async def end(call: Any) -> None:
-        reset_genai(call)
+    for owner, suppressed in ((lambda: True, True), (lambda: False, False), (broken, True)):
+        pair = suppress_genai_token(owner=owner)
+        assert is_genai_suppressed() is suppressed
+        reset_genai(pair)
 
-    for call, still_owned in ((None, True), (inner, True), (outer, False)):
-        await asyncio.create_task(end(call))
-        assert is_genai_suppressed() is still_owned
-        assert started_meanwhile.run(is_genai_suppressed) is still_owned
+    # A framework around it owns every call.
+    enclosing = suppress_genai_token()
+    pair = suppress_genai_token(owner=lambda: False)
+    assert is_genai_suppressed() is True
+    reset_genai(pair)
+    reset_genai(enclosing)
 
 
 @pytest.mark.parametrize("oversized", [False, True])

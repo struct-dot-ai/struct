@@ -1,67 +1,59 @@
 """An app's own model calls next to LangChain's — real models, real clients.
 
-A LangChain model run owns the provider request made under it: the run is the
-request's one ``chat`` span. Any other request is the app's, and gets a span of
-its own. Each test mixes the two and expects one span for every request the
-provider received, whichever way LangChain ended its run and wherever the app
-made its call, its own LangChain callbacks included.
+A LangChain model's call is one ``chat`` span, whichever provider requests the
+model makes for it. Any other request is the app's, and gets a span of its own.
+Each test makes both kinds and counts their spans, wherever the model and the app
+make their requests.
 
-HTTP is mocked at the transport of the REAL ``openai`` and ``anthropic`` clients,
-the layer directly beneath Struct's patches.
+HTTP is mocked at the transport of the REAL ``openai`` client, the layer directly
+beneath Struct's patch.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import json
 import logging
-import sys
-import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Optional
 
-import anthropic
 import httpx
 import openai
 import pytest
 from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
-from langchain_core.language_models import FakeListLLM
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langgraph.graph import END, START, MessagesState, StateGraph
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import StatusCode
 
-import struct_sdk.anthropic as struct_anthropic
 import struct_sdk.langchain as struct_langchain
 import struct_sdk.openai as struct_openai
 from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations
 
 _SAY: Any = [{"role": "user", "content": "hi"}]
-_TOKENS = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
 
 
 class _Provider:
-    """OpenAI's and Anthropic's APIs. Keeps the model each request asked for.
+    """OpenAI's API. Keeps the model each request asked for.
 
     A request for "broken" fails. One for "hanging" is never answered; ``on_hang``
     runs once it arrived."""
 
     def __init__(self) -> None:
         self.asked_for: list[str] = []
-        self.on_hang: Callable[[], None] = lambda: None
+        self.on_hang: Callable[[], Any] = lambda: None
 
     def _answer(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        model = body["model"]
-        self.asked_for.append(model)
-        if model == "broken":
+        self.asked_for.append(body["model"])
+        if body["model"] == "broken":
             return httpx.Response(500, json={"error": {"message": "boom"}})
-        if request.url.path.endswith("/messages"):
-            return httpx.Response(200, json=_anthropic_answer(model))
-        return _chat_answer(model, body.get("stream"))
+        return _chat_answer(body["model"], body.get("stream"))
 
     async def _aanswer(self, request: httpx.Request) -> httpx.Response:
         answer = self._answer(request)
@@ -70,22 +62,15 @@ class _Provider:
             await asyncio.Event().wait()
         return answer
 
-    def openai(self) -> openai.OpenAI:
+    def ask(self, model: str, **more: Any) -> Any:
         http = httpx.Client(transport=httpx.MockTransport(self._answer))
-        return openai.OpenAI(api_key="test-not-real", max_retries=0, http_client=http)
+        client = openai.OpenAI(api_key="test-not-real", max_retries=0, http_client=http)
+        return client.chat.completions.create(model=model, messages=_SAY, **more)
 
-    def aopenai(self) -> openai.AsyncOpenAI:
+    async def aask(self, model: str, **more: Any) -> Any:
         http = httpx.AsyncClient(transport=httpx.MockTransport(self._aanswer))
-        return openai.AsyncOpenAI(api_key="test-not-real", max_retries=0, http_client=http)
-
-    def aanthropic(self) -> anthropic.AsyncAnthropic:
-        # Anthropic 2.x uses httpx2; older releases use httpx.
-        from anthropic import _base_client
-
-        http = getattr(_base_client, "httpx2", httpx)
-        return anthropic.AsyncAnthropic(
-            api_key="test-not-real", max_retries=0, http_client=http.AsyncClient(transport=http.MockTransport(self._aanswer))
-        )
+        client = openai.AsyncOpenAI(api_key="test-not-real", max_retries=0, http_client=http)
+        return await client.chat.completions.create(model=model, messages=_SAY, **more)
 
 
 def _chat_answer(model: str, stream: Optional[bool]) -> httpx.Response:
@@ -103,11 +88,6 @@ def _chat_answer(model: str, stream: Optional[bool]) -> httpx.Response:
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=text)
 
 
-def _anthropic_answer(model: str) -> dict[str, Any]:
-    return {"id": "msg_1", "type": "message", "role": "assistant", "model": model, "stop_reason": "end_turn", "stop_sequence": None,
-            "content": [{"type": "text", "text": "one"}], "usage": {"input_tokens": 10, "output_tokens": 5}}
-
-
 class _Chat(BaseChatModel):
     """A chat model on the ``openai`` client, built like LangChain's own packages. The
     prompt is the model it asks the provider for."""
@@ -122,29 +102,58 @@ class _Chat(BaseChatModel):
     def _identifying_params(self) -> dict[str, Any]:
         return {"model": "framework"}
 
+    def _ask(self, messages: Any, **more: Any) -> Any:
+        return self.provider.ask(messages[0].content, **more)
+
+    async def _aask(self, messages: Any, **more: Any) -> Any:
+        return await self.provider.aask(messages[0].content, **more)
+
     def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-        reply = self.provider.openai().chat.completions.create(model=messages[0].content, messages=_SAY)
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(reply.choices[0].message.content))])
+        return _result(self._ask(messages))
 
     async def _agenerate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-        reply = await self.provider.aopenai().chat.completions.create(model=messages[0].content, messages=_SAY)
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(reply.choices[0].message.content))])
+        return _result(await self._aask(messages))
 
     def _stream(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
-        for piece in self.provider.openai().chat.completions.create(model=messages[0].content, messages=_SAY, stream=True):
-            yield _chunk(piece)
+        yield from map(_chunk, self._ask(messages, stream=True))
 
     async def _astream(
         self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any
     ) -> AsyncIterator[ChatGenerationChunk]:
-        request = self.provider.aopenai().chat.completions.create(model=messages[0].content, messages=_SAY, stream=True)
-        async for piece in await request:
+        async for piece in await self._aask(messages, stream=True):
             yield _chunk(piece)
 
 
+def _result(reply: Any) -> ChatResult:
+    return ChatResult(generations=[ChatGeneration(message=AIMessage(reply.choices[0].message.content))])
+
+
 def _chunk(piece: Any) -> ChatGenerationChunk:
-    usage: Any = _TOKENS if piece.usage else None
+    usage: Any = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15} if piece.usage else None
     return ChatGenerationChunk(message=AIMessageChunk(piece.choices[0].delta.content, usage_metadata=usage))
+
+
+class _ChatWithItsOwnThreads(_Chat):
+    """Makes each request on a task or thread it starts, as LangChain's OpenAI and
+    Anthropic packages open their async streams before Python 3.12."""
+
+    def _ask(self, messages: Any, **more: Any) -> Any:
+        ask = functools.partial(self.provider.ask, messages[0].content, **more)
+        with ThreadPoolExecutor(1) as pool:
+            return pool.submit(contextvars.copy_context().run, ask).result()
+
+    async def _aask(self, messages: Any, **more: Any) -> Any:
+        return await asyncio.create_task(self.provider.aask(messages[0].content, **more))
+
+
+class _ChatThatStreamsElsewhere(_Chat):
+    """Returns another method's stream, as ``ChatOpenAI`` does for the Responses API."""
+
+    def _stream(self, messages: Any, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
+        return self._stream_responses(messages)
+
+    def _stream_responses(self, messages: Any) -> Iterator[ChatGenerationChunk]:
+        yield from map(_chunk, self._ask(messages, stream=True))
 
 
 class _ChatThatContinues(_Chat):
@@ -169,17 +178,17 @@ class _ChatThatContinuesInAThread(_ChatThatContinues):
 class _App:
     """An app that calls the provider through LangChain and directly."""
 
-    def __init__(self, provider: _Provider) -> None:
-        self.provider = provider
+    def __init__(self) -> None:
+        self.provider = _Provider()
 
-    def langchain(self) -> _Chat:
-        return _Chat(provider=self.provider)
+    def langchain(self, chat: Any = _Chat, **more: Any) -> Any:
+        return chat(provider=self.provider, **more)
 
     async def direct(self) -> None:
-        await self.provider.aopenai().chat.completions.create(model="direct", messages=_SAY)
+        await self.provider.aask("direct")
 
     def direct_sync(self) -> None:
-        self.provider.openai().chat.completions.create(model="direct", messages=_SAY)
+        self.provider.ask("direct")
 
 
 @pytest.fixture()
@@ -191,7 +200,7 @@ def span_exporter() -> InMemorySpanExporter:
 def app(span_exporter: InMemorySpanExporter) -> Iterator[_App]:
     def unpatch() -> None:
         # Each patch stays bound to the SDK that applied it first.
-        for integration in (struct_langchain, struct_openai, struct_anthropic):
+        for integration in (struct_langchain, struct_openai):
             integration.unpatch()
         _patched_integrations.clear()
 
@@ -205,92 +214,64 @@ def app(span_exporter: InMemorySpanExporter) -> Iterator[_App]:
         auto_instrument=False,
     )
     sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))  # type: ignore[union-attr]
-    yield _App(_Provider())
+    yield _App()
     unpatch()
 
 
-def _spans(span_exporter: InMemorySpanExporter) -> list[tuple[str, Any]]:
-    """The chat spans, each with what recorded it: LangChain's handler, or the patch of the client that was asked for a model."""
-    spans = [span for span in span_exporter.get_finished_spans() if span.name.startswith("chat ")]
-    return [
-        ("langchain" if span.instrumentation_scope.name == "struct-sdk-langchain" else span.attributes["gen_ai.request.model"], span)
-        for span in spans
-    ]
-
-
-def _assert_every_request_has_its_own_span(app: _App, span_exporter: InMemorySpanExporter) -> None:
-    assert "direct" in app.provider.asked_for
-    assert Counter(by for by, _ in _spans(span_exporter)) == Counter(
-        "direct" if model == "direct" else "langchain" for model in app.provider.asked_for
+def _recorded(span_exporter: InMemorySpanExporter) -> Counter[str]:
+    """How many chat spans came from LangChain's handler, and how many from the
+    ``openai`` patch for each model asked for."""
+    return Counter(
+        "langchain" if span.instrumentation_scope.name == "struct-sdk-langchain" else span.attributes["gen_ai.request.model"]
+        for span in span_exporter.get_finished_spans()
+        if span.name.startswith("chat ")
     )
 
 
-# --- every way a LangChain call can end -------------------------------------
+# --- the app's call after or during LangChain's ------------------------------
 
 
-async def _answered(app: _App) -> None:
+async def _answered(app: _App, call: Any) -> None:
     await app.langchain().ainvoke("hi")
-    await app.direct()
+    await call(app)
 
 
-async def _answered_for_two_prompts(app: _App) -> None:
+async def _answered_for_two_prompts(app: _App, call: Any) -> None:
     await app.langchain().agenerate([[HumanMessage("a")], [HumanMessage("b")]])
-    await app.direct()
+    await call(app)
 
 
-async def _answered_before_another_client(app: _App) -> None:
-    await app.langchain().ainvoke("hi")
-    await app.provider.aanthropic().messages.create(model="direct", max_tokens=8, messages=_SAY)
-
-
-async def _streamed_to_the_end(app: _App) -> None:
+async def _streamed_to_the_end(app: _App, call: Any) -> None:
     async for _ in app.langchain().astream("hi"):
         pass
-    await app.direct()
+    await call(app)
 
 
-async def _still_streaming(app: _App) -> None:
+async def _still_streaming(app: _App, call: Any) -> None:
     pieces = app.langchain().astream("hi")
     await anext(pieces)
-    await app.direct()
+    await call(app)
     async for _ in pieces:
         pass
 
 
-async def _stream_left_early(app: _App) -> None:
+async def _stream_left_early(app: _App, call: Any) -> None:
     pieces = app.langchain().astream("hi")
     await anext(pieces)
-    await pieces.aclose()  # type: ignore[attr-defined]
-    await app.direct()
+    await pieces.aclose()
+    await call(app)
 
 
-async def _failed(app: _App) -> None:
+async def _failed(app: _App, call: Any) -> None:
     with pytest.raises(openai.InternalServerError):
         await app.langchain().ainvoke("broken")
-    await app.direct()
+    await call(app)
 
 
-async def _timed_out(app: _App) -> None:
-    with pytest.raises(TimeoutError):
-        async with asyncio.timeout(None) as timeout:
-            app.provider.on_hang = lambda: timeout.reschedule(asyncio.get_running_loop().time())
-            await app.langchain().ainvoke("hanging")
-    await app.direct()
-
-
-async def _stream_timed_out(app: _App) -> None:
-    with pytest.raises(TimeoutError):
-        async with asyncio.timeout(None) as timeout:
-            app.provider.on_hang = lambda: timeout.reschedule(asyncio.get_running_loop().time())
-            async for _ in app.langchain().astream("hanging"):
-                pass
-    await app.direct()
-
-
-async def _in_the_same_graph_step(app: _App) -> None:
+async def _in_the_same_graph_step(app: _App, call: Any) -> None:
     async def step(state: MessagesState) -> dict[str, Any]:
         answer = await app.langchain().ainvoke(state["messages"])
-        await app.direct()
+        await call(app)
         return {"messages": [answer]}
 
     graph = StateGraph(MessagesState)
@@ -300,64 +281,140 @@ async def _in_the_same_graph_step(app: _App) -> None:
     await graph.compile().ainvoke({"messages": [HumanMessage("hi")]})
 
 
-async def _answered_sync(app: _App) -> None:
+async def _answered_sync(app: _App, call: Any) -> None:
     app.langchain().invoke("hi")
-    app.direct_sync()
+    await call(app)
 
 
-async def _still_streaming_sync(app: _App) -> None:
+async def _still_streaming_sync(app: _App, call: Any) -> None:
     pieces = app.langchain().stream("hi")
     next(pieces)
-    app.direct_sync()
+    await call(app)
     list(pieces)
 
 
-async def _two_sync_streams_at_once(app: _App) -> None:
+async def _two_sync_streams_at_once(app: _App, call: Any) -> None:
     first, second = app.langchain().stream("a"), app.langchain().stream("b")
     next(first), next(second)
     # The one that started first ends first: not the order contexts nest in.
     list(first), list(second)
-    app.direct_sync()
+    await call(app)
 
 
-_NEEDS_TIMEOUT = pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.timeout is new in Python 3.11")
+async def _on_the_same_task(app: _App) -> None:
+    await app.direct()
+
+
+async def _on_a_new_task(app: _App) -> None:
+    await asyncio.create_task(app.direct())
+
+
+async def _on_a_thread(app: _App) -> None:
+    await asyncio.to_thread(app.direct_sync)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_on_the_same_task, _on_a_new_task, _on_a_thread])
 @pytest.mark.parametrize(
-    "calls",
+    "langchain",
     [
         _answered,
         _answered_for_two_prompts,
-        _answered_before_another_client,
         _streamed_to_the_end,
         _still_streaming,
         _stream_left_early,
         _failed,
-        pytest.param(_timed_out, marks=_NEEDS_TIMEOUT),
-        pytest.param(_stream_timed_out, marks=_NEEDS_TIMEOUT),
         _in_the_same_graph_step,
         _answered_sync,
         _still_streaming_sync,
         _two_sync_streams_at_once,
     ],
 )
-async def test_a_direct_call_is_recorded_however_langchain_ended_its_own(
-    app: _App,
-    span_exporter: InMemorySpanExporter,
-    caplog: pytest.LogCaptureFixture,
-    calls: Callable[[_App], Awaitable[None]],
+async def test_an_apps_own_call_is_recorded_next_to_langchains(
+    app: _App, span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture, langchain: Any, call: Any
 ) -> None:
     caplog.set_level(logging.DEBUG)
 
-    await calls(app)
+    await langchain(app, call)
 
-    _assert_every_request_has_its_own_span(app, span_exporter)
-    assert struct_langchain.get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+    assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for) - 1, "direct": 1}
     assert [r.getMessage() for r in caplog.records if "Failed to detach context" in r.getMessage()] == []
 
 
-# --- the app's own LangChain callbacks ---------------------------------------
+async def _cancelled(app: _App) -> None:
+    app.provider.on_hang = asyncio.current_task().cancel  # type: ignore[union-attr]
+    with pytest.raises(asyncio.CancelledError):
+        await app.langchain().ainvoke("hanging")
+
+
+async def _stream_cancelled(app: _App) -> None:
+    app.provider.on_hang = asyncio.current_task().cancel  # type: ignore[union-attr]
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in app.langchain().astream("hanging"):
+            pass
+
+
+async def _refused_by_a_callback(app: _App) -> None:
+    class Guard(BaseCallbackHandler):
+        raise_error = True
+
+        def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+            raise PermissionError("over budget")
+
+    with pytest.raises(PermissionError):
+        await app.langchain().ainvoke("hi", {"callbacks": [Guard()]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("langchain", [_cancelled, _stream_cancelled, _refused_by_a_callback])
+async def test_an_apps_own_call_is_recorded_after_a_call_langchain_never_answered(
+    app: _App, span_exporter: InMemorySpanExporter, langchain: Callable[[_App], Awaitable[None]]
+) -> None:
+    # LangChain doesn't always tell its callbacks that such a call is over.
+    await langchain(app)
+    await app.direct()
+
+    assert _recorded(span_exporter)["direct"] == 1
+
+
+# --- the app's call from its own LangChain callbacks -------------------------
+
+
+class _Callbacks(BaseCallbackHandler):
+    """An app's handler that calls the provider from every callback."""
+
+    def __init__(self, app: _App, run_inline: bool) -> None:
+        self.app = app
+        self.run_inline = run_inline
+
+    def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+        self.app.direct_sync()
+
+    def on_llm_new_token(self, *args: Any, **kwargs: Any) -> None:
+        self.app.direct_sync()
+
+    def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+        self.app.direct_sync()
+
+    def on_llm_error(self, *args: Any, **kwargs: Any) -> None:
+        self.app.direct_sync()
+
+
+class _AsyncCallbacks(AsyncCallbackHandler):
+    def __init__(self, app: _App) -> None:
+        self.app = app
+
+    async def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+        await self.app.direct()
+
+    async def on_llm_new_token(self, *args: Any, **kwargs: Any) -> None:
+        await self.app.direct()
+
+    async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+        await self.app.direct()
+
+    async def on_llm_error(self, *args: Any, **kwargs: Any) -> None:
+        await self.app.direct()
 
 
 async def _invoke(model: Any, prompt: str, config: Any = None) -> None:
@@ -381,45 +438,45 @@ async def _two_prompts(model: Any, prompt: str, config: Any = None) -> None:
     await model.agenerate([[HumanMessage(prompt)], [HumanMessage("hi")]], callbacks=(config or {}).get("callbacks"))
 
 
-_EVENTS = ("on_chat_model_start", "on_llm_new_token", "on_llm_end", "on_llm_error")
-
-
-def _calling_handler(app: _App, kind: str) -> Any:
-    """An app's callback handler that calls the provider from every callback."""
-
-    def call_sync(self: Any, *args: Any, **kwargs: Any) -> None:
-        app.direct_sync()
-
-    async def call(self: Any, *args: Any, **kwargs: Any) -> None:
-        await app.direct()
-
-    if kind == "async":
-        return type("App", (AsyncCallbackHandler,), dict.fromkeys(_EVENTS, call))()
-    return type("App", (BaseCallbackHandler,), {**dict.fromkeys(_EVENTS, call_sync), "run_inline": kind == "inline"})()
+_RUNS = [_invoke, _stream, _ainvoke, _astream, _two_prompts]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompt", ["hi", "broken"])
 @pytest.mark.parametrize("given_to", ["model", "call"])
 @pytest.mark.parametrize("kind", ["sync", "inline", "async"])
-@pytest.mark.parametrize("run", [_invoke, _stream, _ainvoke, _astream, _two_prompts])
-async def test_a_direct_call_from_an_apps_own_callback_is_recorded(
+@pytest.mark.parametrize("run", _RUNS)
+async def test_an_apps_own_call_from_a_callback_is_recorded(
     app: _App, span_exporter: InMemorySpanExporter, run: Any, kind: str, given_to: str, prompt: str
 ) -> None:
     # Struct's handler runs between the two places an app can give its own.
-    handler = _calling_handler(app, kind)
-    chat = app.langchain()
-    if given_to == "model":
-        chat.callbacks = [handler]
+    callbacks = {"callbacks": [_AsyncCallbacks(app) if kind == "async" else _Callbacks(app, kind == "inline")]}
     try:
-        await run(chat, prompt, {"callbacks": [handler]} if given_to == "call" else None)
+        if given_to == "model":
+            await run(app.langchain(**callbacks), prompt)
+        else:
+            await run(app.langchain(), prompt, callbacks)
     except openai.InternalServerError:
         assert prompt == "broken"
 
+    direct = app.provider.asked_for.count("direct")
     # At least one from the start and one from the end or the error.
-    assert app.provider.asked_for.count("direct") >= 2
-    _assert_every_request_has_its_own_span(app, span_exporter)
-    assert struct_langchain.get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+    assert direct >= 2
+    assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for) - direct, "direct": direct}
+
+
+# --- the model's own requests ------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [_ChatWithItsOwnThreads, _ChatThatStreamsElsewhere])
+@pytest.mark.parametrize("run", _RUNS)
+async def test_a_langchain_models_request_is_recorded_once(
+    app: _App, span_exporter: InMemorySpanExporter, run: Any, chat: Any
+) -> None:
+    await run(app.langchain(chat), "hi")
+
+    assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for)}
 
 
 @pytest.mark.asyncio
@@ -430,90 +487,10 @@ async def test_a_direct_call_from_an_apps_own_callback_is_recorded(
 async def test_a_second_request_in_a_streamed_answer_is_langchains(
     app: _App, span_exporter: InMemorySpanExporter, chat: Any, run: Any
 ) -> None:
-    await run(chat(provider=app.provider, callbacks=[_calling_handler(app, "inline")]), "hi")
+    await run(app.langchain(chat, callbacks=[_Callbacks(app, run_inline=True)]), "hi")
 
-    spans, asked_for = _spans(span_exporter), app.provider.asked_for
+    asked_for = app.provider.asked_for
     assert asked_for.count("hi") == 2 and asked_for.index("direct") < 1 < len(asked_for) - 1
-    assert Counter(by for by, _ in spans) == {"langchain": 1, "direct": asked_for.count("direct")}
-    assert sum(span.attributes["gen_ai.usage.input_tokens"] for _, span in spans) == 10 * len(asked_for)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("given_to", ["model", "call"])
-@pytest.mark.parametrize("run", [_invoke, _stream, _ainvoke, _astream])
-async def test_a_langchain_calls_time_leaves_out_the_apps_callbacks(
-    app: _App, span_exporter: InMemorySpanExporter, run: Any, given_to: str
-) -> None:
-    clock: list[int] = []
-    body = dict.fromkeys(("on_chat_model_start", "on_llm_end"), lambda self, *args, **kwargs: clock.append(time.time_ns()))
-    handler = type("App", (BaseCallbackHandler,), body)()
-    chat = app.langchain()
-    if given_to == "model":
-        chat.callbacks = [handler]
-    await run(chat, "hi", {"callbacks": [handler]} if given_to == "call" else None)
-
-    ((_, span),) = _spans(span_exporter)
-    started, ended = clock
-    assert started <= span.start_time < span.end_time <= ended
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("event", ["on_chat_model_start", "on_llm_end"])
-@pytest.mark.parametrize("given_to", ["model", "call"])
-@pytest.mark.parametrize("run", [_invoke, _stream, _ainvoke, _astream])
-async def test_a_callback_that_refuses_a_call_leaves_no_run_open(
-    app: _App, span_exporter: InMemorySpanExporter, run: Any, given_to: str, event: str
-) -> None:
-    def refuse(self: Any, *args: Any, **kwargs: Any) -> None:
-        raise PermissionError("over budget")
-
-    guard = type("Guard", (BaseCallbackHandler,), {event: refuse, "raise_error": True})()
-    chat = app.langchain()
-    if given_to == "model":
-        chat.callbacks = [guard]
-    with pytest.raises(PermissionError):
-        await run(chat, "hi", {"callbacks": [guard]} if given_to == "call" else None)
-    await app.direct()
-
-    assert app.provider.asked_for == (["direct"] if event == "on_chat_model_start" else ["hi", "direct"])
-    _assert_every_request_has_its_own_span(app, span_exporter)
-    assert struct_langchain.get_langchain_handler()._runs == {}  # type: ignore[union-attr]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("run", [_invoke, _stream, _ainvoke, _astream])
-async def test_struct_never_stops_an_apps_callback_for_a_text_model(app: _App, run: Any) -> None:
-    # AsyncCallbackManager.on_llm_start runs only the inline handlers when there
-    # are any, and Struct's is inline.
-    seen: list[str] = []
-    events = ("on_llm_start", "on_llm_end")
-    body = {event: lambda self, *args, event=event, **kwargs: seen.append(event) for event in events}
-    handler = type("App", (BaseCallbackHandler,), body)()
-
-    await run(FakeListLLM(responses=["ok"]), "hi", {"callbacks": [handler]})
-
-    assert seen == ["on_llm_start", "on_llm_end"]
-
-
-@_NEEDS_TIMEOUT
-@pytest.mark.asyncio
-async def test_a_langchain_call_that_timed_out_is_a_failed_call(app: _App, span_exporter: InMemorySpanExporter) -> None:
-    # Before langchain-core 1.9.2 no callback reports the end of a cancelled agenerate().
-    await _timed_out(app)
-
-    ((_, span),) = [(by, span) for by, span in _spans(span_exporter) if by == "langchain"]
-    assert (span.status.status_code, span.attributes["error.type"]) == (StatusCode.ERROR, "CancelledError")
-
-
-def test_unpatch_restores_langchain(app: _App) -> None:
-    from langchain_core.callbacks.manager import AsyncCallbackManager, CallbackManager
-
-    places = [(BaseChatModel, "agenerate")]
-    places += [(cls, event) for cls in (CallbackManager, AsyncCallbackManager) for event in struct_langchain._MODEL_STARTS]
-
-    def wrapped() -> set[bool]:
-        return {getattr(cls.__dict__[name], struct_langchain._STRUCT_WRAPPED, False) for cls, name in places}
-
-    assert wrapped() == {True}
-    struct_langchain.unpatch()
-    assert wrapped() == {False}
+    assert _recorded(span_exporter) == {"langchain": 1, "direct": asked_for.count("direct")}
+    tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in span_exporter.get_finished_spans()]
+    assert sum(tokens) == 10 * len(asked_for)

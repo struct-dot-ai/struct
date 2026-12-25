@@ -10,17 +10,16 @@ Auto-applied by ``struct.init()`` when ``langchain-core`` is installed.
 from __future__ import annotations
 
 import contextvars
-import copy
 import functools
 import json
 import logging
 import re
 import sys
+import threading
 import uuid
 from typing import TYPE_CHECKING, Any, Mapping, Optional, cast
 from uuid import UUID
 
-import wrapt
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
@@ -46,17 +45,12 @@ _STRUCT_WRAPPED = "_struct_wrapped_configure"
 _active_handler: Optional["StructCallbackHandler"] = None
 # (cls, original_classmethod) tuples so we can restore on unpatch.
 _patched_configures: list[tuple[type, Any]] = []
-# (cls, attribute, original) for the wrappers of _wrap_tool_runs, _wrap_model_starts and _wrap_chat_runs.
-_patched_runs: list[tuple[type, str, Any]] = []
+# (cls, attribute, original) for the BaseTool.run / arun wrappers.
+_patched_tool_runs: list[tuple[type, str, Any]] = []
 # The tool runs started under the innermost BaseTool.run / arun call, as
 # (handler, run key, run state); see _wrap_tool_runs.
 _tool_scope: contextvars.ContextVar[Optional[list[tuple[Any, str, Any]]]] = contextvars.ContextVar(
     "struct_langchain_tool_scope", default=None
-)
-# The chat runs started under the innermost BaseChatModel.agenerate call, as
-# (handler, run ID); see _wrap_chat_runs.
-_chat_scope: contextvars.ContextVar[Optional[list[tuple[Any, UUID]]]] = contextvars.ContextVar(
-    "struct_langchain_chat_scope", default=None
 )
 
 
@@ -142,11 +136,10 @@ def patch(sdk: StructSDK) -> None:
         _patched_configures.append((target, original_cm))
         setattr(target, "configure", _make_wrapper(original_func))
 
-    for wrap in (_wrap_tool_runs, _wrap_model_starts, _wrap_chat_runs):
-        try:
-            wrap()
-        except Exception:  # noqa: BLE001 — spans still come from the callbacks
-            logger.debug("Struct SDK could not apply %s", wrap.__name__, exc_info=True)
+    try:
+        _wrap_tool_runs()
+    except Exception:  # noqa: BLE001 — spans still come from the callbacks
+        logger.debug("Struct SDK could not wrap BaseTool.run/arun", exc_info=True)
 
     langchain_core.__struct_patched = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
@@ -161,8 +154,8 @@ def unpatch() -> None:
             setattr(cls, "configure", original_cm)
         except Exception:  # noqa: BLE001
             pass
-    while _patched_runs:
-        cls, attribute, original = _patched_runs.pop()
+    while _patched_tool_runs:
+        cls, attribute, original = _patched_tool_runs.pop()
         try:
             setattr(cls, attribute, original)
         except Exception:  # noqa: BLE001
@@ -205,7 +198,7 @@ def _wrap_tool_runs() -> None:
             continue
         wrapper = make(original)
         setattr(wrapper, _STRUCT_WRAPPED, True)
-        _patched_runs.append((BaseTool, attribute, original))
+        _patched_tool_runs.append((BaseTool, attribute, original))
         setattr(BaseTool, attribute, wrapper)
 
 
@@ -264,167 +257,6 @@ def _close_tool_scope(
             site="langchain.close_tool_scope",
         )
     _contain(functools.partial(_tool_scope.reset, token), site="langchain.reset_tool_scope")
-
-
-# What a callback manager is told when a model run starts, by event.
-_MODEL_STARTS = {
-    "on_chat_model_start": ("serialized", "messages", "run_id"),
-    "on_llm_start": ("serialized", "prompts", "run_id"),
-}
-
-
-def _wrap_model_starts() -> None:
-    """Tell Struct's handler about a model run last when it starts, and first
-    from then on.
-
-    In between, a provider request in the run's context is LangChain's own.
-    The app's callbacks run in that context too, and a model call they make is
-    the app's. This order also leaves no run open when a callback refuses the
-    call (``raise_error``), and hides Struct's inline handler from
-    ``AsyncCallbackManager.on_llm_start``, which skips every handler that is
-    not inline once there is one that is."""
-    from langchain_core.callbacks.manager import AsyncCallbackManager, CallbackManager
-
-    for cls, make in ((CallbackManager, _sync_model_start), (AsyncCallbackManager, _async_model_start)):
-        for event in _MODEL_STARTS:
-            original = cls.__dict__.get(event)
-            if original is None or getattr(original, _STRUCT_WRAPPED, False):
-                continue
-            wrapper = make(original, event)
-            setattr(wrapper, _STRUCT_WRAPPED, True)
-            _patched_runs.append((cls, event, original))
-            setattr(cls, event, wrapper)
-
-
-def _sync_model_start(original: Any, event: str) -> Any:
-    @functools.wraps(original)
-    def start(self: Any, *args: Any, **kwargs: Any) -> Any:
-        app, ours = _split_handlers(self)
-        runs = original(app, *args, **kwargs)
-        _start_model_runs(ours, runs, event, args, kwargs)
-        return runs
-
-    return start
-
-
-def _async_model_start(original: Any, event: str) -> Any:
-    @functools.wraps(original)
-    async def start(self: Any, *args: Any, **kwargs: Any) -> Any:
-        app, ours = _split_handlers(self)
-        runs = await original(app, *args, **kwargs)
-        _start_model_runs(ours, runs, event, args, kwargs)
-        return runs
-
-    return start
-
-
-def _split_handlers(manager: Any) -> tuple[Any, list[Any]]:
-    """A callback manager with the app's handlers only, and Struct's handlers."""
-    try:
-        ours = [h for h in manager.handlers if isinstance(h, StructCallbackHandler)]
-        if not ours:
-            return manager, ours
-        app = copy.copy(manager)
-        app.handlers = [h for h in manager.handlers if not isinstance(h, StructCallbackHandler)]
-        return app, ours
-    except Exception:  # noqa: BLE001 — LangChain then runs the handlers in its own order
-        return manager, []
-
-
-def _start_model_runs(ours: list[Any], runs: Any, event: str, args: tuple, kwargs: dict) -> None:
-    from struct_sdk._genai_content import _contain
-    from struct_sdk.core import _OwnedCall
-
-    def start() -> None:
-        names = _MODEL_STARTS[event]
-        # One for all prompts: LangChain reports the first end once every request was made.
-        call: dict[str, Any] = {**dict(zip(names, args)), **kwargs, "struct_owned_call": _OwnedCall()}
-        serialized, inputs, _ = (call.pop(name, None) for name in names)
-        for run, run_input in zip(runs, inputs):
-            run.handlers = [*ours, *run.handlers]
-            for handler in ours:
-                getattr(handler, event)(
-                    serialized,
-                    [run_input],
-                    run_id=run.run_id,
-                    parent_run_id=run.parent_run_id,
-                    tags=run.tags,
-                    metadata=run.metadata,
-                    **call,
-                )
-
-    _contain(start, site="langchain.start_model_runs")
-
-
-# What a model class for LangChain implements. It makes its provider requests in these.
-_MODEL_METHODS = {
-    *("_generate", "_agenerate", "_stream", "_astream", "_call", "_acall"),
-    *("_stream_chat_model_events", "_astream_chat_model_events"),
-}
-
-
-def _model_is_asking() -> bool:
-    """Whether a LangChain model makes the current call, and not the app: its callback, or
-    its code between the pieces of a streamed answer, where the model's method is suspended."""
-    try:
-        from langchain_core.language_models import BaseLanguageModel
-
-        frame: Any = sys._getframe(1)
-        while frame is not None and frame.f_globals.get("__name__") != "langchain_core.callbacks.manager":
-            if frame.f_code.co_name in _MODEL_METHODS and isinstance(frame.f_locals.get("self"), BaseLanguageModel):
-                return True
-            frame = frame.f_back
-    except Exception:  # noqa: BLE001 — never fail the host's call
-        pass
-    return False
-
-
-def _wrap_chat_runs() -> None:
-    """End the chat runs that a cancelled ``BaseChatModel.agenerate`` abandons.
-
-    Before langchain-core 1.9.2, a timeout around ``model.ainvoke()`` or a
-    client disconnect fires neither ``on_llm_end`` nor ``on_llm_error``. The
-    chat span would never end, and the run would keep owning the model calls
-    the surviving caller makes, such as a fallback.
-
-    Waits for the app to import the chat models: they load much more of
-    LangChain and, before 1.7, ``transformers`` if it is installed."""
-    from struct_sdk._genai_content import _contain
-
-    wrapt.register_post_import_hook(
-        lambda module: _contain(lambda: _wrap_agenerate(module.BaseChatModel), site="langchain.wrap_chat_runs"),
-        "langchain_core.language_models.chat_models",
-    )
-
-
-def _wrap_agenerate(chat_model: Any) -> None:
-    from struct_sdk._genai_content import _contain
-
-    original = chat_model.__dict__.get("agenerate")
-    unpatched = _active_handler is None
-    if unpatched or original is None or getattr(original, _STRUCT_WRAPPED, False):
-        return
-
-    @functools.wraps(original)
-    async def agenerate(self: Any, *args: Any, **kwargs: Any) -> Any:
-        runs: list[tuple[Any, UUID]] = []
-        token = _chat_scope.set(runs)
-        try:
-            return await original(self, *args, **kwargs)
-        except BaseException as error:
-            for handler, run_id in runs:
-                # Does nothing for a run whose end LangChain reported.
-                _contain(
-                    functools.partial(handler.on_llm_error, error, run_id=run_id),
-                    site="langchain.end_abandoned_chat",
-                )
-            raise
-        finally:
-            _contain(functools.partial(_chat_scope.reset, token), site="langchain.reset_chat_scope")
-
-    setattr(agenerate, _STRUCT_WRAPPED, True)
-    _patched_runs.append((chat_model, "agenerate", original))
-    chat_model.agenerate = agenerate
 
 
 def _strip_struct(cbs: Any) -> Any:
@@ -845,6 +677,53 @@ except ImportError:  # pragma: no cover
         """Placeholder so struct_sdk imports cleanly when langchain-core is absent."""
 
 
+class _ModelCall:
+    """Tells, at each provider call, whether a LangChain model is the one making it.
+
+    The suppression key also reaches the app's own code: its callbacks, what it does
+    between the pieces of a streamed answer, and what it does after an async call."""
+
+    __slots__ = ("runs", "key", "started_on")
+
+    def __init__(self, runs: dict[str, _RunState], key: str) -> None:
+        self.runs = runs
+        self.key = key
+        self.started_on = _task_or_thread()
+
+    def __call__(self) -> bool:
+        frame: Any = sys._getframe(1)
+        while frame is not None:
+            module, name = str(frame.f_globals.get("__name__")), frame.f_code.co_name
+            if module.startswith("langchain_core.language_models."):
+                return True
+            if module == "langchain_core.callbacks.manager":
+                return False
+            # LangChain runs sync callbacks, and models without async methods, on
+            # threads of their own.
+            if name.startswith("on_") or name in ("_generate", "_stream", "_call"):
+                from langchain_core.language_models import BaseLanguageModel
+
+                owner = frame.f_locals.get("self")
+                if isinstance(owner, BaseLanguageModel):
+                    return True
+                if isinstance(owner, BaseCallbackHandler):
+                    return False
+            frame = frame.f_back
+        # No LangChain code is running. Until the model's first answer, take a call on
+        # another task or thread for the model's: LangChain's OpenAI and Anthropic
+        # packages open async streams with ``asyncio.wait_for``, which starts a task
+        # before Python 3.12. A task that an app's callback starts looks the same.
+        run = self.runs.get(self.key)
+        return run is not None and not run.answering and self.started_on != _task_or_thread()
+
+
+def _task_or_thread() -> int:
+    from struct_sdk.core import _current_task_or_none
+
+    task = _current_task_or_none()
+    return threading.get_ident() if task is None else id(task)
+
+
 class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: ignore[unsupported-base]
     """LangChain callback handler that emits OTel spans + log events.
 
@@ -1117,9 +996,6 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
 
         key = str(run_id)
         parent_key = str(parent_run_id) if parent_run_id else None
-        chat_runs = _chat_scope.get()
-        if chat_runs is not None:
-            chat_runs.append((self, run_id))
         provider = _detect_provider_from_serialized(serialized or {})
 
         invocation = kwargs.get("invocation_params") or {}
@@ -1198,7 +1074,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         from struct_sdk.core import suppress_genai_token
         enrich_token = None
         try:
-            enrich_token = suppress_genai_token(call=kwargs.get("struct_owned_call"))
+            enrich_token = suppress_genai_token(owner=_ModelCall(self._runs, key))
         except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
             enrich_token = None
 
@@ -1236,11 +1112,9 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         )
 
     def on_llm_new_token(self, token: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        """From here on the app's own code can run in this context too: in its callbacks, and
-        between the pieces of a streamed answer. A model call it makes is its own."""
         run = self._runs.get(str(run_id))
-        if run is not None and run.enrich_token is not None:
-            run.enrich_token.call.framework_is_asking = _model_is_asking
+        if run is not None:
+            run.answering = True
 
     def on_stream_event(self, event: Any, *, run_id: UUID, **kwargs: Any) -> None:
         self.on_llm_new_token(event, run_id=run_id)
@@ -1795,12 +1669,14 @@ class _RunState:
         "nearest_agent_session_id",
         "nearest_agent_span",
         "kind",
-        # Only set on LLM / chat runs. Holds what ``suppress_genai_token()``
-        # returned so on_llm_end / on_llm_error can end it via
-        # ``reset_genai()``. The suppression key tells
+        # Only set on LLM / chat runs. Holds the OTel context token returned
+        # by ``suppress_genai_token()`` so on_llm_end / on_llm_error can
+        # detach it via ``reset_genai()``. The suppression key tells
         # provider-SDK instrumentations (anthropic, openai, etc.)
         # "a framework layer owns the chat span — skip creating a duplicate."
         "enrich_token",
+        # On chat runs: whether the first piece of a streamed answer has arrived.
+        "answering",
         # On chat runs: the tool name a forced ``tool_choice`` pins (i.e.
         # ``with_structured_output``). A tool_call matching it is structured
         # output, not an agentic tool call. See _forced_tool_name.
@@ -1833,6 +1709,7 @@ class _RunState:
         self.nearest_agent_span = nearest_agent_span
         self.kind = kind
         self.enrich_token = enrich_token
+        self.answering = False
         self.forced_tool_name = forced_tool_name
         self.context_token = context_token
 

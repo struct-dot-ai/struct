@@ -12,10 +12,12 @@ these tests don't need a live LangGraph to verify it — they just pass UUIDs.
 
 from __future__ import annotations
 
+import contextvars
 import threading
 import types
 import uuid
-from typing import Any, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Sequence
 from unittest.mock import MagicMock
 
 import pytest
@@ -886,27 +888,33 @@ class TestRetriever:
 # ---------------------------------------------------------------------------
 
 
+def _on_another_thread(check: Callable[[], bool]) -> bool:
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(contextvars.copy_context().run, check).result()
+
+
 class TestChatSuppression:
     def test_genai_suppressed_during_chat(self, handler: StructCallbackHandler, span_exporter: InMemorySpanExporter) -> None:
         from struct_sdk.core import is_genai_suppressed
         run = uuid.uuid4()
         handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run,
                                     invocation_params={"model": "claude-x"})
-        assert is_genai_suppressed() is True   # provider patch would skip here
+        assert _on_another_thread(is_genai_suppressed) is True   # provider patch would skip here
         handler.on_llm_end(_fake_llm_response("hi"), run_id=run)
         assert is_genai_suppressed() is False   # reset cleanly, no exception
         assert len(_find_spans(span_exporter, "chat claude-x")) == 1
 
-    def test_an_app_can_call_a_model_from_the_first_stream_event_on(self, handler: StructCallbackHandler) -> None:
+    @pytest.mark.parametrize("event", ["on_llm_new_token", "on_stream_event", "on_llm_end", "on_llm_error"])
+    def test_a_call_on_another_thread_is_the_models_until_its_first_answer(
+        self, handler: StructCallbackHandler, event: str
+    ) -> None:
         from struct_sdk.core import is_genai_suppressed
         run = uuid.uuid4()
-        handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run,
-                                    invocation_params={"model": "claude-x"})
-        assert is_genai_suppressed() is True
-        handler.on_stream_event({}, run_id=run)
-        assert is_genai_suppressed() is False
-        handler.on_llm_end(_fake_llm_response("hi there"), run_id=run)
-        handler.on_stream_event({}, run_id=run)   # no run any more: ignored
+        handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run)
+        during = contextvars.copy_context()
+        assert during.run(_on_another_thread, is_genai_suppressed) is True
+        getattr(handler, event)(ValueError() if event == "on_llm_error" else _fake_llm_response("hi"), run_id=run)
+        assert during.run(_on_another_thread, is_genai_suppressed) is False
 
     def test_provider_id_wins_over_run_id(
         self, handler: StructCallbackHandler, span_exporter: InMemorySpanExporter

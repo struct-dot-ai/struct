@@ -40,7 +40,6 @@ from struct_sdk.core import (
     reset_genai,
 )
 from tests.fault_injection import ThrowingSpan, make_throwing_tracer
-from tests.framework_calls import framework_call_ends_on_another_task
 
 ALL_MODES = [
     ContentCaptureMode.NONE,
@@ -729,14 +728,6 @@ def test_a_framework_that_owns_the_call_suppresses_the_span(
     assert response.text == "Rainy in Paris."
     assert len(api.requests) == 1
     assert _spans(span_exporter) == []
-
-
-@pytest.mark.asyncio
-async def test_a_call_after_a_frameworks_own_has_a_span(make_sdk: Any, span_exporter: _InMemorySpanExporter) -> None:
-    make_sdk()
-    await framework_call_ends_on_another_task()
-    await _Gemini().client().aio.models.generate_content(model="gemini-3.0-flash", contents="Weather?")
-    assert len(_spans(span_exporter)) == 1
 
 
 @pytest.mark.parametrize("scope", ["gcp.vertex.agent", "opentelemetry.instrumentation.google_genai"])

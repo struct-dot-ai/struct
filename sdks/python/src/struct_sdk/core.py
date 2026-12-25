@@ -38,7 +38,6 @@ from typing import (
     Any,
     Callable,
     Mapping,
-    NamedTuple,
     Optional,
     Sequence,
     TypeGuard,
@@ -286,7 +285,7 @@ def _ambient_pending_tool_calls() -> _PendingToolCallQueue:
 # instrument, the handler attaches this key to the OTel context for the
 # duration of the call.  The provider-SDK wrapper checks ``is_genai_suppressed()``
 # at entry and, when True, runs the original call to completion WITHOUT creating
-# a duplicate span.  ``reset_genai()`` ends that on exit.
+# a duplicate span.  On exit the handler detaches the key via ``reset_genai()``.
 #
 # This replaces the fragile ``_current_langchain_chat_span`` enrich contextvar
 # (which required the provider wrapper to set attributes on a span it didn't own,
@@ -299,75 +298,65 @@ _GENAI_SUPPRESS_KEY = create_key("struct.suppress_genai")
 _PROVIDER_STAMP_OWNED_KEY = _otel_context.create_key("struct_provider_stamp_owned")
 
 
-class _OwnedCall:
-    """A model call that a framework owns until ``open`` is cleared. The contexts copied
-    meanwhile share it, so clearing it on any task or thread counts in all of them.
-
-    ``framework_is_asking`` is set once the app's own code can run in them too, such as
-    between the pieces of a streamed answer. It tells the framework's requests from the app's."""
-
-    __slots__ = ("open", "framework_is_asking")
-
-    def __init__(self) -> None:
-        self.open = True
-        self.framework_is_asking: Optional[Callable[[], bool]] = None
-
-
-class _AttachedCall(NamedTuple):
-    """What ``reset_genai()`` needs to end an owned call."""
-
-    token: Token[_OtelContext]
-    task: "Optional[asyncio.Task[Any]]"
-    call: Optional[_OwnedCall]
-
-
-def _open_calls(context: _OtelContext) -> tuple[_OwnedCall, ...]:
-    calls: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY, context) or ()
-    return tuple(c for c in calls if c.open and (c.framework_is_asking is None or c.framework_is_asking()))
-
-
 def is_genai_suppressed() -> bool:
     """Return True if a framework layer (e.g. LangChain handler) already owns
     the chat span for the current call — provider SDK patches should skip
     creating their own span."""
-    return bool(_open_calls(_otel_context.get_current()))
-
-
-def attach_owned_call(context: _OtelContext, call: Optional[_OwnedCall] = None) -> _AttachedCall:
-    """Attach ``context`` with one more call that a framework owns."""
-    task, call = _current_task_or_none(), call or _OwnedCall()
-    context = _otel_context.set_value(_GENAI_SUPPRESS_KEY, (*_open_calls(context), call), context)
-    return _AttachedCall(_otel_context.attach(context), task, call)
+    owner: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
+    try:
+        return bool(owner() if callable(owner) else owner)
+    except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
+        return True
 
 
 def suppress_genai_token(
-    *, owns_provider_stamp: bool = False, call: Optional[_OwnedCall] = None
-) -> _AttachedCall:
-    """Attach the suppression key to the current OTel context. The result MUST be
-    passed to ``reset_genai()`` when the framework's call ends."""
-    context = _otel_context.get_current()
+    *, owns_provider_stamp: bool = False, owner: Optional[Callable[[], bool]] = None
+) -> "tuple[Token[_OtelContext], Optional[asyncio.Task[Any]]]":
+    """Attach the suppression key to the current OTel context.
+
+    Returns ``(token, enter_task)`` that MUST be passed to ``reset_genai()`` when
+    the suppression window ends. The suppression window spans TWO LangChain
+    callbacks (``on_chat_model_start`` -> ``on_llm_end``) that LangGraph can
+    schedule on DIFFERENT asyncio tasks, so the enter-task travels with the token
+    for a task-affinity-safe detach.
+
+    The framework owns every provider call in the window, unless it passes
+    ``owner``: that is asked at each call whether the framework is making it.
+    """
+    if _otel_context.get_value(_GENAI_SUPPRESS_KEY) is True:
+        owner = None  # an enclosing framework already owns every call
+    context = _otel_context.set_value(_GENAI_SUPPRESS_KEY, owner or True)
     if owns_provider_stamp:
         context = _otel_context.set_value(_PROVIDER_STAMP_OWNED_KEY, True, context)
-    return attach_owned_call(context, call)
+    token = _otel_context.attach(context)
+    return token, _current_task_or_none()
 
 
-def reset_genai(attached: Optional[_AttachedCall]) -> None:
-    """End the framework's ownership, on any task or thread, and restore the context.
+def reset_genai(pair: "Optional[tuple[Token[_OtelContext], Optional[asyncio.Task[Any]]]]") -> None:
+    """Detach the suppression key — ONLY on the asyncio task it was attached on.
 
-    Only the asyncio task that attached the context can restore it: detaching a token
-    in a foreign task's ``contextvars.Context`` makes ``opentelemetry.context.detach``
-    raise AND log ``Failed to detach context`` at ERROR *internally, before our
-    try/except runs*. LangChain ends every async call on a task of its own, so the
-    task that made the call can keep the key. The call it names has ended, so it
-    suppresses nothing. Sync code (no loop) always detaches — it can't hop tasks.
+    Detaching a token from a foreign task's ``contextvars.Context`` makes
+    ``opentelemetry.context.detach`` raise AND log ``Failed to detach context`` at
+    ERROR *internally, before our try/except runs*. Skipping the detach cross-task is correct:
+    the foreign context is being torn down anyway. Sync code (no loop) always
+    detaches — it can't hop tasks.
     """
-    if attached is None:
+    if pair is None:
         return
-    if attached.call is not None:
-        attached.call.open = False
-    if _current_task_or_none() is attached.task:
+    token, enter_task = pair
+    if token is None:
+        return
+    # KNOWN LIMITATION (deliberate — do NOT "fix" by forcing the detach below):
+    # on a cross-task reset we skip the detach, so the task that ATTACHED the key
+    # keeps it in its own context. contextvars are task-isolated, so a foreign task
+    # literally cannot reset the entering task's var — attempting it IS the
+    # cross-context detach that raises and re-spams "Failed to detach context" (the
+    # 0.2.8 production breakage). Every async LangChain call ends on a task of its
+    # own, so its key always stays behind; its ``owner`` keeps that from hiding the
+    # app's later calls.
+    if _current_task_or_none() is enter_task:
         try:
-            _otel_context.detach(attached.token)
+            _otel_context.detach(token)
         except Exception:  # noqa: BLE001 — never fail the host
             pass
 

@@ -557,13 +557,16 @@ async with struct.agent(name="my-agent"):
 
 When you do use `ChatAnthropic` *and* have the `anthropic` SDK installed,
 the chat span comes from the LangChain layer (single span); the Anthropic
-instrumentation skips its own to avoid duplicates. A model call that your
-own code makes has its own span, also between the pieces of a streamed
-LangChain answer and in a LangChain callback. A LangChain call that is
-cancelled, for example by a timeout, is recorded as failed. The LangChain
-span starts after your callbacks for the call's start and ends before those
-for its end, so their time isn't part of it. Your code between the pieces of a
-streamed answer is.
+instrumentation skips its own to avoid duplicates. A model call that your own
+code makes has its own span, also between the pieces of a streamed LangChain
+answer and in a LangChain callback.
+
+While LangChain waits for a model's answer, Struct takes a call on another task
+or thread for LangChain's own and adds no span for it. This can hide a call that
+your callback starts with `asyncio.gather` when a LangChain call begins. It can
+also hide a call you start that way after a LangChain call that never got its
+answer, because a callback refused it or, before `langchain-core` 1.9.2, because
+it was cancelled.
 
 #### LiteLLM
 
