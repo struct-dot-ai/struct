@@ -344,6 +344,50 @@ async def test_the_request_id_is_the_last_attempts(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(MCP_MAJOR < 2, reason="mcp 1.x allocates ids from the session's counter")
+@pytest.mark.parametrize("connect", ["in-process", "stdio"])
+async def test_the_same_request_after_the_call_leaves_its_request_id(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    weather: _Weather,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    connect: str,
+) -> None:
+    """A task that the app's code starts during a call keeps the call's context."""
+    from mcp.client.session import ClientSession
+    from mcp.types import CallToolRequest
+
+    from tests.mcp_stdio_server import server
+
+    returned = asyncio.Event()
+    later = []
+    send_request = ClientSession.send_request
+
+    async def app_code(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+        async def send_again() -> Any:
+            await returned.wait()
+            return await send_request(self, request, *args, **kwargs)
+
+        if isinstance(request, CallToolRequest):
+            later.append(asyncio.create_task(send_again()))
+        return await send_request(self, request, *args, **kwargs)
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(ClientSession, "send_request", app_code)
+    sdk = make_sdk()
+    weather.server = server
+    async with weather.session() if connect == "in-process" else _stdio_session() as session:
+        async with sdk.tool(name="report"):
+            answer = await session.call_tool("echo_meta", {"city": "Paris"})
+            returned.set()
+            answers = [answer, await later[0]]
+    first, second = (json.loads(a.content[0].text)["request_id"] for a in answers)
+    assert _one(span_exporter, "execute_tool report").attributes["jsonrpc.request.id"] == first != second
+    assert _loud_records(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(MCP_MAJOR < 2, reason="mcp 1.x allocates ids from the session's counter")
 async def test_the_request_id_is_not_that_of_the_same_call_passed_on(
     make_sdk: Any, span_exporter: _InMemorySpanExporter, weather: _Weather
 ) -> None:
@@ -895,6 +939,34 @@ async def test_a_call_after_one_that_timed_out_has_its_own_request_id(
     assert len(_tool_spans(span_exporter)) == 2
     assert timed_out[0] != received
     assert _loud_records(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(MCP_MAJOR < 2, reason="mcp 1.x allocates ids from the session's counter")
+@pytest.mark.parametrize("failure", [TimeoutError, RuntimeError])
+async def test_an_in_process_call_that_ends_before_it_has_an_id_leaves_nothing_behind(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    weather: _Weather,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: type[Exception],
+) -> None:
+    from mcp.shared.direct_dispatcher import DirectDispatcher
+
+    async def not_ready(_self: Any) -> None:
+        if failure is RuntimeError:
+            raise RuntimeError("not ready")
+        await anyio.sleep_forever()
+
+    make_sdk()
+    async with weather.session() as session:
+        with monkeypatch.context() as patched, pytest.raises(failure), anyio.fail_after(0.05):
+            patched.setattr(DirectDispatcher, "_wait_ready", not_ready)
+            await session.call_tool("get_weather", {"city": "Paris"})
+        assert not struct_mcp._call.get() and not struct_mcp._in_process.get()
+        await session.call_tool("get_weather", {"city": "Rome"})
+    recorded = [s.attributes.get("jsonrpc.request.id") for s in _tool_spans(span_exporter)]
+    assert recorded == [None, weather.request_ids["Rome"]]
 
 
 @pytest.mark.asyncio

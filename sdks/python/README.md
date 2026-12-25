@@ -501,6 +501,14 @@ span when your global tracer provider records (that span is a child of
 Struct's, so the server stays in the trace). mcp before 1.19 has no `meta`
 parameter: those calls get the span without propagation.
 
+On mcp 2.x your own code, such as client middleware, can send several
+requests during one call. The id is then that of the last attempt at the
+call. The first `tools/call` is an attempt. A later one is too if it asks
+for the same tool in the same session, with the arguments of your call or of
+the attempt before it. Other requests leave the id alone. So if your code
+sends a call twice and returns the first answer, the span has the second
+request's id.
+
 The first MCP call inside a `struct.tool()` scope is recorded on that tool
 span, including its outcome; later calls get child spans. An `isError`
 result is `error.type = tool_error`; a JSON-RPC error records its code in

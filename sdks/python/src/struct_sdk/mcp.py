@@ -70,18 +70,19 @@ _request_id_wrappers: list[tuple[Any, str, Any]] = []
 
 class _Call:
     """A tool call under way: its span, what it asks for, and what the last attempt at
-    it did. The last two are an MCP 2 dispatcher, the tool's name and the arguments."""
+    it did. The last two are an MCP 2 dispatcher, the tool's name and the arguments.
+    All three are None once the call has ended."""
 
     def __init__(self, span: trace.Span, session: Any, name: Any, arguments: Any) -> None:
-        self.span = span
-        self.asked = getattr(session, "_dispatcher", None), name, {} if arguments is None else arguments
+        self.span: Optional[trace.Span] = span
+        self.asked: Any = getattr(session, "_dispatcher", None), name, {} if arguments is None else arguments
         self.attempt: Any = None
 
 
 # The tool call under way in this context, for the request id MCP 2 gives it.
 _call: ContextVar[Optional[_Call]] = ContextVar("struct_mcp_call", default=None)
-# The dispatcher and params of the tools/call that MCP 2 is about to dispatch in process.
-_in_process: ContextVar[Any] = ContextVar("struct_mcp_in_process", default=None)
+# Whether the request MCP 2 is about to dispatch in process is an attempt at that call.
+_in_process: ContextVar[bool] = ContextVar("struct_mcp_in_process", default=False)
 
 
 def patch(sdk: StructSDK) -> None:
@@ -100,7 +101,7 @@ def patch(sdk: StructSDK) -> None:
 def _record_allocated_request_id(request_id: Any) -> None:
     """Put the id of this context's tool call on its span. The last attempt's stays."""
     call = _call.get()
-    if call is None or not call.span.is_recording():
+    if call is None or call.span is None or not call.span.is_recording():
         return
     if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
         call.span.set_attribute("jsonrpc.request.id", str(request_id))
@@ -115,7 +116,7 @@ def _is_attempt(dispatcher: Any, params: Any) -> bool:
     in this context, can pass the call on to another server.
     """
     call = _call.get()
-    if call is None:
+    if call is None or call.span is None:
         return False
     asked = dispatcher, params["name"], params.get("arguments") or {}
     if call.attempt is not None and asked not in (call.attempt, call.asked):
@@ -142,14 +143,13 @@ def _patch_mcp2_request_ids() -> None:
             _record_allocated_request_id(message.id)
 
     def on_send(dispatcher: Any, method: Any, params: Any = None, *_args: Any, **_kwargs: Any) -> None:
-        _in_process.set((dispatcher, params) if method == _METHOD else None)
+        _in_process.set(method == _METHOD and _is_attempt(dispatcher, params))
 
     def on_make_context(
         _dispatcher: Any, _on_progress: Any = None, request_id: Any = None, *_args: Any, **_kwargs: Any
     ) -> None:
-        sent = _in_process.get()
-        _in_process.set(None)  # the server handles the request in this context, and can send its own
-        if sent is not None and _is_attempt(*sent):
+        if _in_process.get():
+            _in_process.set(False)  # the server handles the request in this context, and can send its own
             _record_allocated_request_id(request_id)
 
     _observe(JSONRPCDispatcher, "_write", on_write)
@@ -178,12 +178,19 @@ def _recording_request_id(
     span: trace.Span, session: Any, name: Any, arguments: Any
 ) -> Generator[None, None, None]:
     """``span`` gets the request id of the tool call made in this block."""
-    token = _call.set(_Call(span, session, name, arguments))
+    call = _Call(span, session, name, arguments)
+    token = _call.set(call)
+
+    def end() -> None:
+        # A task started during the call keeps its context. What it sends later isn't the call.
+        call.span = call.asked = call.attempt = None
+        _call.reset(token)  # another context refuses this, and can finalize an abandoned call
+        _in_process.set(False)
+
     try:
         yield
     finally:
-        # An abandoned call can be finalized in another context, which refuses the token.
-        _contain(lambda: _call.reset(token), site="mcp.request_id.reset")
+        _contain(end, site="mcp.request_id.end")
 
 
 def _accepts_meta(call_tool: Any) -> bool:
