@@ -3,6 +3,7 @@ And the filter in ``core`` that leaves out what urllib3 logs about Struct's own 
 
 import ast
 import logging
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
@@ -62,12 +63,17 @@ def test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message(part: 
         log.warning("a message")
 
 
+class _AddsAMethod(logging.Logger):
+    def success(self, msg: str) -> None:
+        self.log(25, msg)
+
+
 class _OldSignature(logging.Logger):
     def _log(self, level, msg, args, exc_info=None, extra=None):  # type: ignore[no-untyped-def,override]
         super()._log(level, msg, args, exc_info, extra)
 
 
-@pytest.mark.parametrize("logger_class", [logging.Logger, _OldSignature])
+@pytest.mark.parametrize("logger_class", [logging.Logger, _AddsAMethod, _OldSignature])
 def test_a_message_of_structs_reaches_the_apps_logger(
     logger_class: type[logging.Logger], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -77,8 +83,28 @@ def test_a_message_of_structs_reaches_the_apps_logger(
 
     [record] = caplog.records
     assert (record.name, record.getMessage()) == (name, "a message")
-    if logger_class is logging.Logger:
-        assert record.funcName == "test_a_message_of_structs_reaches_the_apps_logger"
+    if logger_class is _OldSignature:  # The app's own method, as without own_logger, except on Python 3.10.
+        assert record.funcName == ("_log" if sys.version_info >= (3, 11) else "log")
+    else:
+        assert (record.pathname, record.funcName) == (__file__, "test_a_message_of_structs_reaches_the_apps_logger")
+
+
+def test_a_handler_that_looks_up_the_caller_itself_finds_own_logger() -> None:
+    """The one in loguru's guide does. It has no way to know that ``own_logger`` only passes the message on."""
+    found = []
+
+    class Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            frame: Any = sys._getframe(1)
+            while frame.f_code.co_filename == logging.__file__:
+                frame = frame.f_back
+            found.append((Path(frame.f_code.co_filename).name, frame.f_code.co_name, record.funcName))
+
+    name = f"struct_sdk.{uuid.uuid4()}"
+    logging.getLogger(name).addHandler(Handler())
+    own_logger(name).warning("a message")
+
+    assert found == [("_logging.py", "log", "test_a_handler_that_looks_up_the_caller_itself_finds_own_logger")]
 
 
 def test_what_urllib3_logs_about_structs_requests_is_left_out(caplog: pytest.LogCaptureFixture) -> None:

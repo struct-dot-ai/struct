@@ -71,19 +71,25 @@ logs: they must not keep Struct from starting, lose telemetry, end a Struct thre
 application's call. Log only through `own_logger`, which does this. Let control exceptions such as
 `KeyboardInterrupt` and `SystemExit` through.
 
+Each message names the code in Struct that logged it. From 0.5.36, it can name `log()` in
+`_logging.py` instead in two cases: the application's logger class replaces Python's logging
+methods, or its handler looks up the caller itself, as the one in loguru's guide does.
+
 What OpenTelemetry's exporters and metrics SDK log about Struct's own exports and collections goes
 through it too, to DEBUG under `struct_sdk`, and never straight to the application's handlers. Where
 Struct's reader is the application's only one, what is wrong with the application's own metrics keeps
 its level. Leave out what urllib3 logs about Struct's own exports and polls: moved as well, it would
 reach a handler that sends logs over HTTP, and each upload would cause the next one.
 
-Don't contain the rest: what OpenTelemetry and its instrumentations log while Struct is imported or
-starts, such as a warning about a wrong setting, a filter the application puts before Struct's on one
-of these loggers, and code of the application's that replaces part of Python's logging and raises
-there by itself.
+Don't contain the rest on OpenTelemetry's and urllib3's loggers: what OpenTelemetry and its
+instrumentations log while Struct is imported or starts, such as a warning about a wrong setting, a
+filter the application puts before Struct's, and code of the application's that replaces a method of
+these loggers or the function that makes records, and raises by itself. None of this applies to
+Struct's own messages.
 
 See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
 `test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message`,
+`test_a_message_of_structs_reaches_the_apps_logger`,
 `test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry` and
 `test_an_app_that_sends_its_logs_over_http_does_not_feed_itself`.
 
