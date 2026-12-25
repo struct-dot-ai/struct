@@ -232,6 +232,10 @@ Verified by: [runtime-health.test.ts](../../sdks/node/test/observations/runtime-
 Save built-ins as the runtime loads and access them through the primordials module. Looking them up
 again during capture could dispatch into application code.
 
+The memory shared with worker threads is the exception. `worker-memory.ts` saves the few built-ins it
+uses itself, so that a worker with nothing to capture can load it alone. The primordials module would
+also load `https`, `crypto` and `zlib` there.
+
 See the test `the runtime calls built-ins only through the primordials module`.
 
 Verified by: [primordials.test.ts](../../sdks/node/test/observations/primordials.test.ts)
