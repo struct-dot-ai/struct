@@ -718,7 +718,7 @@ Workers only record. The main thread fetches the Observations, sends what the wo
 - **A worker with its own `execArgv` needs the flag too:** `new Worker(file, { execArgv: ['--import', '@struct-ai/sdk/observations'] })`.
 - **Records carry the main thread's service and environment,** whatever a `struct.init()` in the worker names. That `init()` can add `observationRedactAttributes` for its own thread, or capture nothing there with `observations: false`. The main thread's `observationRedactAttributes` apply in every worker.
 - **Records join a trace only if the worker has one.** The trace of the request that queued a job doesn't reach the worker on its own.
-- **Metrics from workers aren't recorded yet.** The SDK counts these measurements as `worker_thread_metric` ([see how to read the counts](#when-captured-events-are-lost)). An Observation that records only metrics, of a function that only workers run, shows as `unhealthy` with this code.
+- **Metrics count every thread.** Each worker adds up what it measures, and the main thread adds that to the same metrics about once a second. In that second, one worker has room for about 2,900 different label values of a counter, or 350 of a histogram. It drops measurements that need more and counts them as `queue_full`.
 - **The limit on open calls is one for all threads.** Workers together can use up to half of it. At most 256 workers capture at the same time.
 
 The first captured call in a worker takes longer, because it loads the capture code. A worker whose functions have no Observation doesn't load it, and a worker that a library starts for itself, such as the one pino writes logs from, loads nothing extra.
@@ -883,7 +883,7 @@ When an event can't be kept or delivered, the SDK drops it and counts it. `struc
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| `queue_full` | Events came faster than they could leave. Usually one loop captured thousands of them without a pause, and Node can't send until the loop ends. A [worker thread](#worker-threads) can loop, but it holds only 256 KiB until the main thread is free to take them | Pause inside the loop, for example with `await setImmediate()` from `node:timers/promises` every few hundred items. For a worker, keep the main thread free. Or capture less, with a `when` condition or fewer fields |
+| `queue_full` | Events came faster than they could leave. Usually one loop captured thousands of them without a pause, and Node can't send until the loop ends. A [worker thread](#worker-threads) can loop, but it holds only 256 KiB until the main thread is free to take them. For a metric, a worker measured more different label values in a second than it has room for | Pause inside the loop, for example with `await setImmediate()` from `node:timers/promises` every few hundred items. For a worker, keep the main thread free. Or capture less, with a `when` condition or fewer fields. For a metric, use labels with fewer values |
 | `retry_budget` | The SDK retried a batch for up to 60 seconds, but Struct could not be reached or kept answering with an error. Or Struct asked for a longer wait than the time left | Check the network path and the ingest endpoint |
 | `rejected` | Struct refused the batch | Check the key and the ingest endpoint |
 | `encode_failed` | The SDK could not pack a batch, which should not happen | [Open an issue](https://github.com/struct-dot-ai/struct/issues) with your SDK version |

@@ -136,7 +136,7 @@ endpoint needs an API URL.
 Off the main thread, only record. Node passes `--import` and `--require` preloads to worker threads,
 so an app's startup can run `struct.init()` again in a logger's or job pool's worker. It starts no
 runtime there, sends no health condition and writes at most one debug line, so it cannot make a
-working service look unsupported. [SDK-TS-77](#sdk-ts-77--worker-threads-record-and-the-main-thread-does-everything-else)
+working service look unsupported. [SDK-TS-78](#sdk-ts-78--worker-threads-record-and-the-main-thread-does-everything-else)
 covers what a worker records.
 
 See the test `honors the off switches and a remote stop`.
@@ -370,7 +370,7 @@ See the tests `ends a flush once all that waited when it started has arrived, wh
 
 Verified by: [queue-drain.test.ts](../../sdks/node/test/observations/queue-drain.test.ts)
 
-## SDK-TS-77 — Worker threads record, and the main thread does everything else
+## SDK-TS-78 — Worker threads record, and the main thread does everything else
 
 Capture in every worker thread that runs first-party code, from its first call on. The main thread
 owns Observations, limits, delivery and health for all threads: it publishes configuration and polls
@@ -387,11 +387,16 @@ A worker that a library starts loads nothing, since dependencies have no guards.
 code only for a function that has an Observation, and never load what contacts Struct: each worker
 would pay for it in memory and startup time. Apply the main thread's redaction list before the
 first capture, together with one the worker's own `struct.init()` adds. A worker can turn capture off
-for itself, not on for a process that has it off. Until workers can record metrics, count each
-measurement as `worker_thread_metric`.
+for itself, not on for a process that has it off.
+
+Have each worker add up its own metrics, and add those to the main thread's once a second. A function
+called very often then costs the main thread no more than one called once, and the process sends one
+set of points. When a worker has no room for a new series, drop the measurement and count it as
+`queue_full`.
 
 See the tests `captures though it never gets back to its event loop, as in a pool that freezes idle workers`,
-`takes a change of Observations in the middle of one synchronous job, and loses nothing when terminated` and
-`loads nothing in a library's worker, its capture code only once a function has an Observation, and never the network`.
+`takes a change of Observations in the middle of one synchronous job, and loses nothing when terminated`,
+`loads nothing in a library's worker, its capture code only once a function has an Observation, and never the network` and
+`adds what it measures to the main thread's metrics: from a frozen worker, a terminated one and one that ended`.
 
 Verified by: [worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts)

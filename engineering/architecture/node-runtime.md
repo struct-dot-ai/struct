@@ -162,10 +162,19 @@ worker uses a copy only if no later publication had begun to replace it. Then se
 every worker. A guard that finds nothing to do clears its slot and checks the number again, so no
 change is missed.
 
-See the tests `hands a worker whole publications only, however often the main thread replaces them`
-and `keeps every whole record of a worker terminated while it writes`.
+A worker adds up metrics in one of its block's two tables. To read one, the main thread first names
+the other. The worker marks that it is adding before it looks which table is named, so the main
+thread sees that mark, or nothing changes any more in the table it reads. If the worker stopped in
+the middle of adding, read that table another time. Write all numbers of a series in one copy: a
+worker can't be terminated halfway through that.
+
+See the tests `hands a worker whole publications only, however often the main thread replaces them`,
+`keeps every whole record of a worker terminated while it writes` and `miss nothing while the worker
+measures, and are whole when it is terminated`.
 
 Verified by: [worker-records.test.ts](../../sdks/node/test/observations/worker-records.test.ts)
+
+Verified by: [worker-metrics.test.ts](../../sdks/node/test/observations/worker-metrics.test.ts)
 
 ## NODE-HEALTH-1 — Retry Observation health independently
 
