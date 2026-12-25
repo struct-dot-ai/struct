@@ -25,6 +25,7 @@ import {
   type Header,
   type ResourceValue,
   type SpanLink,
+  Encoded,
   EventRecord,
   EXPONENTIAL_HISTOGRAM,
   FLOAT_GAUGE,
@@ -51,6 +52,7 @@ import { Exponential, MAX_SIZE as HISTOGRAM_BUCKETS } from './histogram.js';
 import { MetricCut, type CutDelivery, type FundedFrame } from './metric-cut.js';
 import { compileContext, compileLinks, contributionBytes, fieldBytes, statusBytes, type ReadContext, type ReadLink } from './links.js';
 import { matchesRedaction, type Redaction } from './redaction.js';
+import type { Measured } from '../worker-metrics.js';
 import {
   BOOL,
   FLOAT,
@@ -115,8 +117,8 @@ const I64_MIN = -(2n ** 63n);
 /** SIL's instrument kinds: delta for counters and histograms, cumulative for the others. */
 const COUNTER = 0;
 const UP_DOWN_COUNTER = 1;
-const GAUGE = 2;
-const HISTOGRAM = 3;
+export const GAUGE = 2;
+export const HISTOGRAM = 3;
 const KINDS = { __proto__: null, counter: COUNTER, up_down_counter: UP_DOWN_COUNTER, gauge: GAUGE, histogram: HISTOGRAM } as unknown as Record<string, number | undefined>;
 const ENDED = 0;
 const STOPPED = 1;
@@ -125,6 +127,15 @@ const DISCARD = -1;
 
 /** The active span context as the app's OpenTelemetry API returns it, unvalidated, or null. */
 export type TraceContextReader = () => unknown;
+
+/** Where a worker thread's core puts what the main thread's core queues and counts for both. */
+export interface PassOn {
+  write(record: EventRecord | SpanRecord): void;
+  /** Adds a measurement to its series, for the main thread's instrument. */
+  measure(action: MetricAction, amount: number | bigint, fields: readonly unknown[], at: number): void;
+  /** A refusal, of one definition when `id` (and the same in `hex`) names it. */
+  refuse(reason: string, count: number, id?: Uint8Array, hex?: string): void;
+}
 
 export interface CoreSelection {
   observation: string;
@@ -216,7 +227,7 @@ type OutputMap = number[] | ((fields: readonly unknown[]) => unknown[]);
  * a point of it was sent, the running total or last value of a cumulative instrument, idleness).
  */
 interface Series {
-  attributes: unknown[];
+  attributes: unknown[] | Encoded;
   touched: boolean;
   /** Its first measurement this interval, monotonic nanoseconds. */
   first: number;
@@ -231,6 +242,8 @@ interface Series {
   sent: boolean;
   /** Its first measurement since it was remembered: a cumulative point's start. */
   start: number;
+  /** When a gauge's last value was measured. */
+  last: number;
   /** An up-down counter's running total, or a gauge's last value. */
   total: number | bigint;
   totalFloat: boolean;
@@ -279,7 +292,7 @@ interface MetricCount {
   count: number;
 }
 
-interface MetricAction {
+export interface MetricAction {
   instrument: Instrument | null;
   retired: object | undefined;
   key: string;
@@ -645,6 +658,8 @@ export class Core {
   private queueBytes = 0;
   /** Called when a record leaves enough waiting for a batch of its own; the runtime sends it soon after. */
   onBatchReady: (() => void) | undefined;
+  /** In a worker thread, set for good before anything binds. */
+  passOn: PassOn | undefined;
   /** What the last batch drained carries. */
   contents: BatchContents | undefined;
   /** Whose records were lost since `takeLosses` last asked, by reason. */
@@ -991,10 +1006,14 @@ export class Core {
       for (let m = 0; m < metrics.length; m++) {
         const action = metrics[m];
         const instrument = action.instrument;
-        if (instrument === null) continue;
+        if (instrument === null && this.passOn === undefined) continue;
         const amount = action.duration < 0 ? action.literal : action.duration === 0 ? elapsedNs / 1e9 : saved.round(elapsedNs);
         if (action.nonnegative && amount < 0) {
-          this.refuseMetric(instrument, 'invalid_measurement');
+          this.refuseMeasurement(action);
+          continue;
+        }
+        if (instrument === null) {
+          this.passOn!.measure(action, amount, EMPTY, at);
           continue;
         }
         // A sum goes into its remembered series in place; anything else is the general record.
@@ -1325,15 +1344,13 @@ export class Core {
   /** Adds one measurement to its series, as OpenTelemetry's Python SDK aggregates. */
   private measure(action: MetricAction, fields: unknown[], scope: Scope, at: number): void {
     const instrument = action.instrument;
-    if (instrument === null) return;
+    if (instrument === null && this.passOn === undefined) return;
     if (action.when !== null && action.when(fields, scope) !== true) return;
     if (!hasAll(fields, action.requires)) return;
     const amount = action.field < 0 ? action.literal : (fields[action.field] as number | bigint);
-    if (action.nonnegative && amount < 0) {
-      this.refuseMetric(instrument, 'invalid_measurement');
-      return;
-    }
-    this.record(instrument, action, amount, fields, at);
+    if (action.nonnegative && amount < 0) this.refuseMeasurement(action);
+    else if (instrument === null) this.passOn!.measure(action, amount, fields, at);
+    else this.record(instrument, action, amount, fields, at);
   }
 
   private canFinishRetired(binding: Bound): boolean {
@@ -1361,6 +1378,14 @@ export class Core {
   }
 
   private finishRetired(rules: Rule[], scope: Scope, at: number): void {
+    if (this.passOn !== undefined) {
+      // The main thread adds it if the metric is still there.
+      for (let r = 0; r < rules.length; r++) {
+        const inputs = ruleScope(rules[r], scope), fields = rules[r].capture(inputs), metrics = rules[r].metrics;
+        for (let m = 0; fields !== null && m < metrics.length; m++) this.measure(metrics[m], fields, inputs, at);
+      }
+      return;
+    }
     const delivery = this.cutDelivery, header = this.header;
     if (delivery === undefined || header === undefined || !delivery.canReserveCut() || this.queueTail !== this.queueHead ||
         this.pointsHead < this.points.length || this.frozenCut !== undefined) return;
@@ -1420,7 +1445,7 @@ export class Core {
         if (passed === false) continue;
         rule.captureMetric(inputs, fields, action.attributes);
         if (!hasAll(fields, action.attributes)) continue;
-        const key = metricKey(fields, action.attributes);
+        const key = metricKey(fields, action.attributes, action.masked);
         const current = instrument.series[key] ?? instrument.transient[key];
         const match = current !== undefined && saved.apply(saved.mapHas, ordinary, [current]);
         const kept = late[action.key];
@@ -1480,36 +1505,74 @@ export class Core {
 
   /** Adds an admitted measurement to its series, as OpenTelemetry's Python SDK aggregates. */
   private record(instrument: Instrument, action: MetricAction, amount: number | bigint, fields: readonly unknown[], at: number): void {
-    const attributes = action.attributes;
-    let key = '';
-    let series = attributes.length === 0 ? instrument.plain : null;
-    if (series === null) {
-      key = metricKey(fields, attributes);
-      series = instrument.series[key] ?? instrument.transient[key] ?? null;
+    const key = metricKey(fields, action.attributes, action.masked);
+    this.addMeasurement(instrument, this.seriesFor(instrument, action.key, key, fields, action.attributes, at, 1), action, amount, at);
+  }
+
+  /** Adds what a worker thread measured in one series, as if it had been measured here. */
+  measureWorkers(measured: Measured): void {
+    const { metric, count, first, last, value, histogram } = measured;
+    const instrument = this.instruments[metric];
+    if (instrument === undefined || (instrument.kind === HISTOGRAM) !== (histogram !== null)) {
+      this.refuseWorkers('metric_unregistered', count, hexBytes(metric, 32) ?? undefined);
+      return;
     }
+    const series = this.seriesFor(instrument, metric, measured.key, measured.attributes, EMPTY as number[], first, count);
+    if (instrument.kind === GAUGE && last < series.last) {
+      // Another thread measured the gauge later. If that was in an interval already sent, it is this one's value too.
+      if (!series.touched) {
+        series.touched = true;
+        series.value = series.total;
+        series.float = series.totalFloat;
+      }
+      return;
+    }
+    if (!series.touched || first < series.first) series.first = first;
+    if (!series.sent && first < series.start) series.start = first;
+    series.touched = true;
+    if (instrument.kind === GAUGE) {
+      series.value = value;
+      series.float = measured.float;
+      series.last = last;
+    } else if (histogram === null) {
+      this.addSum(instrument, series, value, measured.float);
+    } else {
+      series.count += count;
+      series.sum += value as number;
+      series.min = saved.min(series.min, histogram.min);
+      series.max = saved.max(series.max, histogram.max);
+      const own = series.histogram as Exponential;
+      own.zero += histogram.zero;
+      own.merge(histogram.scale, histogram.offset, histogram.length, histogram.counts);
+    }
+  }
+
+  /** The series with this key that `count` measurements go to, the first at `at`: one there is, a new one with these fields, or the overflow series. */
+  private seriesFor(instrument: Instrument, metric: string, key: string, fields: readonly unknown[] | Encoded, attributes: readonly number[], at: number, count: number): Series {
+    let series = (key === '' ? instrument.plain : null) ?? instrument.series[key] ?? instrument.transient[key] ?? null;
     const paid = this.paidCut;
-    const reserved = paid?.late[action.key];
+    const reserved = paid?.late[metric];
     const matching = reserved?.key === key && reserved.instrument.generation === instrument.generation ? reserved : undefined;
     if (matching !== undefined) series = matching.series;
     if (series === null || !series.touched || series.historic ||
         (matching !== undefined && !matching.ordinary) || paid?.idleMatches?.has(series)) {
       if (instrument.measured >= MAX_SERIES) {
-        series = this.overflowOf(instrument, at);
+        series = this.overflowOf(instrument, at, count);
       } else {
         if (series === null || (matching !== undefined && instrument.series[key] === undefined && instrument.transient[key] === undefined)) {
-          const values = seriesAttributes(instrument.masked, fields, attributes);
+          const values = fields instanceof Encoded ? fields : seriesAttributes(instrument.masked, fields, attributes);
           if (instrument.count < MAX_SERIES) {
             if (instrument.count + instrument.historicCount >= MAX_SERIES) this.evictHistoric(instrument);
             series ??= newSeries(instrument, values, at);
             instrument.series[key] = series;
             instrument.count++;
-            if (attributes.length === 0) instrument.plain = series;
+            if (key === '') instrument.plain = series;
           } else if (instrument.kind === COUNTER || instrument.kind === HISTOGRAM) {
             // A delta series loses only its continuous start time.
             series ??= newSeries(instrument, values, at);
             instrument.transient[key] = series;
           } else {
-            series = this.overflowOf(instrument, at);
+            series = this.overflowOf(instrument, at, count);
           }
         }
         if (series !== instrument.overflow) {
@@ -1524,7 +1587,7 @@ export class Core {
         }
       }
     }
-    this.addMeasurement(instrument, series, action, amount, at);
+    return series;
   }
 
   private addMeasurement(instrument: Instrument, series: Series, action: MetricAction, amount: number | bigint, at: number): void {
@@ -1536,6 +1599,7 @@ export class Core {
       case GAUGE:
         series.float = action.float;
         series.value = amount;
+        series.last = at;
         return;
       case HISTOGRAM: {
         const measured = saved.Number(amount);
@@ -1566,8 +1630,8 @@ export class Core {
     }
   }
 
-  private overflowOf(instrument: Instrument, at: number): Series {
-    this.refuseMetric(instrument, 'series_limit');
+  private overflowOf(instrument: Instrument, at: number, count: number): Series {
+    this.refuseMetric(instrument, 'series_limit', count);
     if (instrument.overflow === null) {
       const missing: unknown[] = [];
       for (let i = 0; i < instrument.attributes; i++) append(missing, MISSING);
@@ -1606,7 +1670,12 @@ export class Core {
     }
   }
 
-  private offer(record: EventRecord | SpanRecord, bytes: number): void {
+  /** Queues a record, charged as `bytes`, or counts it as lost. */
+  offer(record: EventRecord | SpanRecord, bytes: number): void {
+    if (this.passOn !== undefined) {
+      this.passOn.write(record);
+      return;
+    }
     if (this.queueBytes + bytes > QUEUE_BYTES) {
       this.lose(entryOf(record), 'queue_full', 1);
       return;
@@ -1616,6 +1685,18 @@ export class Core {
     this.queueBytes += bytes;
     this.admitted++;
     if (this.batchReady(false)) this.onBatchReady?.();
+  }
+
+  /** Counts records and measurements a worker thread lost, of `entry` when it could say whose. A metric's are of all with a share in it. */
+  loseWorkers(entry: Entry | undefined, reason: string, count: number): void {
+    if (entry === undefined) this.refuse(reason, count);
+    else this.lose(this.instruments[hexOf32(entry.id)]?.entry ?? entry, reason, count);
+  }
+
+  /** Counts what a worker thread refused. */
+  refuseWorkers(reason: string, count: number, id: Uint8Array | undefined): void {
+    this.refuse(reason, count);
+    if (id !== undefined) this.countDefinition(id, hexOf32(id), reason, count);
   }
 
   /** Events, spans and metric points waiting for a batch. */
@@ -1643,7 +1724,8 @@ export class Core {
   }
 
   private refuse(cause: string, count = 1): void {
-    this.refusedCounts[cause] = (this.refusedCounts[cause] ?? 0) + count;
+    if (this.passOn !== undefined) this.passOn.refuse(cause, count);
+    else this.refusedCounts[cause] = (this.refusedCounts[cause] ?? 0) + count;
   }
 
   /** Counts captured records that will never arrive, and keeps whose they were for `takeLosses`. */
@@ -1674,14 +1756,24 @@ export class Core {
 
   /** A definition's refusal: in the reason's total and in its own diagnostic. */
   private refuseFor(id: Uint8Array, hex: string, cause: string): void {
+    if (this.passOn !== undefined) {
+      this.passOn.refuse(cause, 1, id, hex);
+      return;
+    }
     this.refuse(cause);
     this.countDefinition(id, hex, cause, 1);
   }
 
   /** A metric instrument's refusal: in the reason's total now, and in its own diagnostic at the next collection. */
-  private refuseMetric(instrument: Instrument, cause: string): void {
-    this.refuse(cause);
-    instrument.pending[cause] = (instrument.pending[cause] ?? 0) + 1;
+  private refuseMetric(instrument: Instrument, cause: string, count = 1): void {
+    this.refuse(cause, count);
+    instrument.pending[cause] = (instrument.pending[cause] ?? 0) + count;
+  }
+
+  /** A measurement its instrument can't take. */
+  private refuseMeasurement(action: MetricAction): void {
+    if (action.instrument === null) this.refuseFor(action.entry.id, action.key, 'invalid_measurement');
+    else this.refuseMetric(action.instrument, 'invalid_measurement');
   }
 
   /**
@@ -2783,7 +2875,9 @@ export class Core {
       const ends = rulesOf(null, null, ret, unwind);
       for (let i = 0; i < ends.length; i++) if (!ends[i].plain) fast = false;
     }
-    return { identity, live: true, authority: undefined, revision: observation.revision, open: 0, deadline: undefined, paired, enter, ret, unwind, start, startOutputs, span, terminalRef: 0, resultOnly, outputs: outputsCount, fast, sums: null, metrics, registered: 0 };
+    return { identity, live: true, authority: undefined, revision: observation.revision, open: 0, deadline: undefined, paired, enter, ret, unwind, start, startOutputs, span, terminalRef: 0, resultOnly, outputs: outputsCount, fast, sums: null,
+      // A worker thread has no instruments of its own.
+      metrics: this.passOn === undefined ? metrics : [], registered: 0 };
   }
 
   private spanPlan(parent: 'root' | 'current' | ReadContext, entry: Entry, map: OutputMap, links: ReadLink[] | null): SpanPlan {
@@ -3105,7 +3199,7 @@ export class Core {
   }
 }
 
-function newSeries(instrument: Instrument, attributes: unknown[], at: number): Series {
+function newSeries(instrument: Instrument, attributes: unknown[] | Encoded, at: number): Series {
   return {
     attributes,
     touched: false,
@@ -3119,6 +3213,7 @@ function newSeries(instrument: Instrument, attributes: unknown[], at: number): S
     histogram: instrument.kind === HISTOGRAM ? new Exponential() : null,
     sent: false,
     start: at,
+    last: at,
     total: 0,
     totalFloat: false,
     idle: 0,
@@ -3201,7 +3296,7 @@ function remap(fields: readonly unknown[], map: readonly number[]): unknown[] {
   return out;
 }
 
-function seriesAttributes(masked: readonly boolean[] | null, fields: readonly unknown[], attributes: readonly number[]): unknown[] {
+export function seriesAttributes(masked: readonly boolean[] | null, fields: readonly unknown[], attributes: readonly number[]): unknown[] {
   if (masked === null) return attributes.length === 0 ? EMPTY as unknown[] : remap(fields, attributes);
   const out = blank(masked.length);
   let k = 0;
@@ -3232,8 +3327,11 @@ function hasAll(fields: readonly unknown[], required: readonly number[]): boolea
   return true;
 }
 
-function metricKey(fields: readonly unknown[], attributes: readonly number[]): string {
+/** Names a series in its metric, by its attributes' values. Also by which are masked: a worker thread can mask more of them. */
+export function metricKey(fields: readonly unknown[], attributes: readonly number[], masked: readonly boolean[] | null): string {
+  if (attributes.length === 0) return '';
   let key = '';
+  if (masked !== null) for (let i = 0; i < masked.length; i++) key += masked[i] ? 'x' : '-';
   for (let i = 0; i < attributes.length; i++) {
     const value = fields[attributes[i]];
     if (typeof value === 'string') key += `s${value.length}:${value}`;
