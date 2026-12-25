@@ -184,7 +184,14 @@ nothing on the package's reader, which may be frozen or serve several calls. Lan
 the exception. It is its own reader, and its native methods refuse a stand-in, so Struct's methods go
 on the stream itself.
 
-See the test `reads one piece by hand and loops over the rest`.
+An AI package may return one stream for several calls. Keep one Struct function in place of each
+method, however many calls there are. A call joins it, and leaves when its record ends or the stream
+does, so that a finished call isn't kept. Reads run in the context of the newest call. When two calls
+read one LangChain stream at the same time, nobody can tell whose read it is, so its end ends both.
+What Anthropic's `messages.stream()` returns can be read only once, so it isn't covered.
+
+See the tests `reads one piece by hand and loops over the rest` and
+`each read has its own call's context, and finished calls are freed`.
 
 Verified by: [stream-reader.test.ts](../../sdks/node/test/integrations/stream-reader.test.ts)
 

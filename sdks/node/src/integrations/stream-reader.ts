@@ -1,4 +1,5 @@
 import { runWithStore, type StructContext } from "../context.js";
+import { defaultInternalLogger, safe } from "../core.js";
 
 type Reader = AsyncIterator<unknown>;
 
@@ -22,14 +23,26 @@ export function standIn(reader: Reader, methods: Required<Reader>): Reader {
   return Object.create(reader, Object.getOwnPropertyDescriptors(own)) as Reader;
 }
 
-/** A stand-in for `reader` that reads in `store`, so work it does later keeps its call's context. */
-export function readIn(store: StructContext | undefined, reader: Reader): Reader {
-  return standIn(reader, {
-    next: (...args) => runWithStore(store, () => reader.next(...args)),
-    return: (value) =>
-      runWithStore(store, () => (reader.return ? reader.return(value) : Promise.resolve({ value, done: true }))),
-    throw: (err) => runWithStore(store, () => (reader.throw ? reader.throw(err) : Promise.reject(err))),
-  });
+/**
+ * A stand-in for `reader` that reads in `store`, so work it does later keeps its call's context, and
+ * tells `over` once the reader has ended. If Struct can't make one, the app gets `reader` itself.
+ */
+export function readIn(store: StructContext | undefined, reader: Reader, over?: () => void): Reader {
+  let given = reader;
+  const run = (name: string, step: () => Promise<any>) => {
+    const inStore = () => runWithStore(store, step);
+    return over ? untilOver(name, inStore, over) : inStore();
+  };
+  const make = () => {
+    given = standIn(reader, {
+      next: (...args) => run("next", () => reader.next(...args)),
+      return: (value) =>
+        run("return", () => (reader.return ? reader.return(value) : Promise.resolve({ value, done: true }))),
+      throw: (err) => run("throw", () => (reader.throw ? reader.throw(err) : Promise.reject(err))),
+    });
+  };
+  safe(make, "stream.read_in", defaultInternalLogger);
+  return given;
 }
 
 /**
@@ -47,39 +60,130 @@ export function settle<T>(
   } catch (err) {
     onError(err);
   }
-  return typeof given?.then === "function" ? given.then(onResult, onError) : (onResult(given) as any);
+  if (typeof given?.then !== "function") return onResult(given) as any;
+  // A package's promise may offer more than a plain one. Another library's may have a then() that
+  // returns nothing.
+  return (given instanceof Promise ? given : Promise.resolve(given)).then(onResult, onError);
 }
 
-/** A call that follows a stream until it `isOver`. `follow` puts it around a reader of the stream. */
-interface Call {
-  isOver: () => boolean;
-  follow: (reader: Reader) => Reader;
-}
-
-type Opener = (() => Reader) & { [FOLLOWED]?: Followed };
-
-/** Kept on the opener Struct puts on a stream, where any copy of the SDK in the process finds it. */
-interface Followed {
-  opener: Opener;
-  /** What opened the stream before any call followed it. */
-  own: () => Reader;
-  calls: Call[];
+/**
+ * Answers as `step` does, which runs a stream's method `name`, and tells `over` if that ended the
+ * stream: the last read, a read that failed, and any `return()` or `throw()`.
+ */
+function untilOver<T>(name: string, step: () => Promise<T>, over: () => void): Promise<T> {
+  const tell = (ended: () => boolean) =>
+    safe(() => void (ended() && over()), "stream.over", defaultInternalLogger);
+  return settle(
+    step,
+    (result) => {
+      tell(() => name !== "next" || (result as any)?.done);
+      return result;
+    },
+    (err) => {
+      tell(() => true);
+      throw err;
+    }
+  );
 }
 
 const FOLLOWED = Symbol.for("@struct-ai/sdk.followedStream/1");
 
 /**
- * Lets a call follow every reader the app opens on `stream`. A package may return one stream for
- * several calls. Those that are over come off it, and the others stay, so that each is recorded.
+ * Puts Struct's function in place of `target[name]`, for `call` and those that joined before it, and
+ * returns what takes `call` off again. A package may return one stream for several calls. Each is
+ * followed, and a finished one isn't kept. The function carries what it stands for and its calls,
+ * where any copy of the SDK finds them.
+ *
+ * `make` gets the package's own method and the calls. Another tracer may keep what it returns, so
+ * that must not hold a call.
  */
-export function followStream(stream: AsyncIterable<unknown>, isOver: Call["isOver"], follow: Call["follow"]): void {
-  const open: Opener = stream[Symbol.asyncIterator];
-  const followed = open[FOLLOWED];
-  // Another tracer's wrapper around Struct's opener may carry a copy of what is on it.
-  const { own, calls } = followed?.opener === open ? followed : { own: open.bind(stream), calls: [] };
-  const following = [...calls.filter((call) => !call.isOver()), { isOver, follow }];
+function follow<C>(target: any, name: PropertyKey, call: C, make: (own: any, calls: Set<C>) => any): () => void {
+  const current = target[name];
+  if (typeof current !== "function") return () => undefined;
+  const found = current[FOLLOWED];
+  // Another tracer's wrapper around Struct's function may carry a copy of what is on it.
+  const ours = found?.self === current && typeof found.own === "function" && found.calls instanceof Set;
+  const { own, calls } = ours ? found : { own: current, calls: new Set<C>() };
+  const self = make(own, calls);
+  self[FOLLOWED] = { self, own, calls };
+  // Takes the place of Struct's last function, so that they don't pile up. A property the target
+  // already has keeps its other settings. A new one is hidden, like the method the target inherits.
+  const settings = Object.hasOwn(target, name) ? {} : { configurable: true };
+  Object.defineProperty(target, name, { value: self, writable: true, ...settings });
+  calls.add(call);
+  return () => calls.delete(call);
+}
+
+/** A call that follows the readers of a stream until its record ends. */
+interface Call {
+  /** Puts the call around a reader that the app opens. */
+  follow: (reader: Reader) => Reader;
+  /** The app opened the stream, or couldn't because of `err`. A call that has no reader by then ends. */
+  opened?: (err?: unknown) => void;
+}
+
+/** Opens `stream` as `own` does, and puts the `calls` it has by then around the reader. */
+function openerFor(stream: AsyncIterable<unknown>, own: () => Reader, calls: Set<Call>): () => Reader {
   // The newest call goes innermost, so that the package reads in its context.
-  const opener: Opener = () => following.reduceRight((reader, call) => call.follow(reader), own());
-  opener[FOLLOWED] = { opener, own, calls: following };
-  stream[Symbol.asyncIterator] = opener;
+  const each = (step: (call: Call) => void) => {
+    for (const call of [...calls].reverse()) safe(() => step(call), "stream.follow", defaultInternalLogger);
+  };
+  return () => {
+    let reader: Reader;
+    try {
+      reader = own.call(stream);
+    } catch (err) {
+      each((call) => call.opened?.(err));
+      throw err;
+    }
+    each((call) => {
+      const followed = call.follow(reader);
+      if (typeof followed.next !== "function") throw new TypeError("follow() returned no reader");
+      reader = followed;
+    });
+    each((call) => call.opened?.());
+    return reader;
+  };
+}
+
+/** Lets `call` follow every reader the app opens on `stream`, and returns what takes it off again. */
+export function followStream(stream: AsyncIterable<unknown>, call: Call): () => void {
+  return follow<Call>(stream, Symbol.asyncIterator, call, (own, calls) => openerFor(stream, own, calls));
+}
+
+/** What a call does around one method of a stream that is its own reader, or of the generator behind it. */
+interface MethodCall {
+  /** What the method runs in, if the call sets that. */
+  store?: StructContext;
+  /** The app called the method. */
+  before?: () => void;
+  /** The method ended the stream. */
+  over: () => void;
+}
+
+/**
+ * Runs `own`, a method `name`, for its `calls`. When two of them use one stream at the same time,
+ * nobody can tell whose read it is: it runs in the newest call's context, and the end is for both.
+ */
+function methodFor(name: string, own: (...args: unknown[]) => Promise<unknown>, calls: Set<MethodCall>) {
+  return function (this: unknown, ...args: unknown[]) {
+    if (calls.size === 0) return Reflect.apply(own, this, args);
+    // Not one that joins while the method runs. Its own reads are still to come.
+    const now = [...calls];
+    const each = (step: (call: MethodCall) => void) => {
+      for (const call of now) safe(() => step(call), "stream.method", defaultInternalLogger);
+    };
+    let store: StructContext | undefined;
+    each((call) => {
+      store = call.store;
+      call.before?.();
+    });
+    const run = () => Reflect.apply(own, this, args);
+    return untilOver(name, () => (store ? runWithStore(store, run) : run()), () => each((call) => call.over()));
+  };
+}
+
+/** Lets `call` follow a method of `target`, if it has that, and returns what takes it off again. */
+export function followMethod(target: object, name: "next" | "return" | "throw", call: MethodCall): () => void {
+  return follow<MethodCall>(target, name, call, (own, calls) => methodFor(name, own, calls));
 }

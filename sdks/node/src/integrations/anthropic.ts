@@ -489,12 +489,13 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         fallbackModel = event.content_block.to?.model ?? fallbackModel;
       }
     };
-    let ignoreAbort: (() => void) | undefined;
+    /** Takes the call off its stream, and off the stream's signal. Other calls may get that stream. */
+    const letGo: Array<() => void> = [];
     let finalized = false;
     const finalize = (result: ResponseMessage | undefined, err: unknown) => {
       if (finalized) return;
       finalized = true;
-      safe(() => ignoreAbort?.(), "anthropic.stream.ignore_abort", internalLogger);
+      for (const step of letGo) safe(step, "anthropic.stream.let_go", internalLogger);
       runWithStore(storeSnapshot, () => {
         if (err) {
           if (Object.keys(usage).length > 0) {
@@ -780,13 +781,16 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         const sig = ctrl?.signal;
         if (sig) {
           const onAbort = () => {
-            abortReason = (sig as { reason?: unknown }).reason ?? new Error("aborted");
+            abortReason = new Error("aborted");
+            const readReason = () => {
+              abortReason = (sig as { reason?: unknown }).reason ?? abortReason;
+            };
+            safe(readReason, "anthropic.stream.abort_reason", internalLogger);
             if (iteratorCalls === 0) finalize(undefined, abortReason);
           };
           if (sig.aborted) onAbort();
           else sig.addEventListener("abort", onAbort, { once: true });
-          // Another call may get this stream, and its signal would keep this one in memory.
-          ignoreAbort = () => sig.removeEventListener("abort", onAbort);
+          letGo.push(() => sig.removeEventListener("abort", onAbort));
         }
       } catch {
         // Swallow — no abort-driven finalize wiring for this stream, but
@@ -798,9 +802,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         model?: string;
         stopReason?: string;
       } = {};
+      if (finalized) return raw; // aborted before the app got the stream
       try {
-        followStream(it as AsyncIterable<unknown>, () => finalized, (inner) => {
-          return standIn(inner, {
+        let hasReader = false;
+        const follow = (inner: AsyncIterator<unknown>) => {
+          const reader = standIn(inner, {
             next: (...args) =>
               runWithStore(storeSnapshot, () => {
                 iteratorCalls++;
@@ -837,9 +843,14 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 // being closed OK while the caller receives a rejection.
                 iteratorCalls++;
                 return settle(
-                  () => Promise.resolve(inner.return ? inner.return(v) : { value: v, done: true as const }),
+                  () => (inner.return ? inner.return(v) : Promise.resolve({ value: v, done: true as const })),
                   (res) => {
-                    finalize(accToResponseMessage(acc), undefined); // early break — close OK
+                    let message: ResponseMessage | undefined;
+                    const assemble = () => {
+                      message = accToResponseMessage(acc);
+                    };
+                    safe(assemble, "anthropic.stream.assemble", internalLogger);
+                    finalize(message, undefined); // early break — close OK
                     return res;
                   },
                   (err) => {
@@ -856,7 +867,13 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 return inner.throw ? inner.throw(e) : Promise.reject(e);
               }),
           });
-        });
+          hasReader = true;
+          return reader;
+        };
+        const opened = (err?: unknown) => {
+          if (!hasReader) finalize(undefined, err);
+        };
+        letGo.push(followStream(it as AsyncIterable<unknown>, { follow, opened }));
       } catch {
         // The resolved stream object is frozen/sealed or the property is
         // non-writable — assigning Symbol.asyncIterator threw. A successful
@@ -873,9 +890,9 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     function instrumentSyncIterable(target: {
       [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
     }): void {
-      const originalIter = target[Symbol.asyncIterator]!.bind(target);
       try {
-        target[Symbol.asyncIterator] = () => readIn(storeSnapshot, originalIter());
+        const follow = (reader: AsyncIterator<unknown>) => readIn(storeSnapshot, reader, () => leave());
+        const leave: () => void = followStream(target as AsyncIterable<unknown>, { follow });
       } catch {
         // Same hazard class as instrumentRawStream above: the target is
         // frozen/sealed or the property is non-writable. This call happens
