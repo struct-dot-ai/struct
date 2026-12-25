@@ -79,12 +79,13 @@ import { SDK_VERSION } from "./version.js";
 
 /**
  * Saved at load for shutdown and Observations registration: an app that replaces the timer
- * functions or `Object.defineProperty` later can't make `shutdown()` reject or leave the
- * Observations runtime registered.
+ * functions, the clock or `Object.defineProperty` later can't make `shutdown()` reject, skip its
+ * last flush or leave the Observations runtime registered.
  */
 const savedApply = Reflect.apply;
 const savedSetTimeout = setTimeout;
 const savedClearTimeout = clearTimeout;
+const savedNow = performance.now.bind(performance);
 const savedDefineProperty = Object.defineProperty;
 
 export const DEFAULT_ENDPOINT = "https://ingest.struct.ai";
@@ -1146,8 +1147,11 @@ export class StructSDK {
     // Order matches the previous behavior (logger first, tracer second) so
     // any consumer that depended on relative ordering keeps working.
     const flushAll = async (): Promise<void> => {
-      const until = performance.now() + timeout;
-      const flushHealth = () => this._healthLogs?.processor.flushWithin(Math.max(0, until - performance.now()));
+      const until = savedNow() + timeout;
+      const flushHealth = () => {
+        const left = until - savedNow();
+        return this._healthLogs?.processor.flushWithin(left > 0 ? left : 0);
+      };
       const report = () => {
         const unsent = observations?.reportUnsent();
         void flushHealth();

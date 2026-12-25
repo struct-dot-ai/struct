@@ -384,7 +384,7 @@ it('counts a batch refused after the capture core has stopped', async () => {
   await until(() => f.delivery.status.refused.rejected === 512);
 });
 
-it.skipIf(!supportsLoadTimeTransform(process.versions.node)).each<[string, { then?: string; actions?: string[] }, number, string[]]>([
+it.skipIf(!supportsLoadTimeTransform(process.versions.node)).each<[string, { then?: string; actions?: string[] }, number, string[], boolean?]>([
   ['exits by itself and Struct accepts them', {}, 0, []],
   ['exits by itself and Struct refuses them', { then: '400' }, 0, [rejected]],
   ['exits by itself and Struct never answers', { then: 'hang' }, 0, [abandoned]],
@@ -394,7 +394,10 @@ it.skipIf(!supportsLoadTimeTransform(process.versions.node)).each<[string, { the
   ['calls shutdown() and Struct takes them the second time', { actions: ['503'] }, 4_000, [abandoned, recovered]],
   ['calls shutdown() and Struct never answers', { actions: ['hang'] }, 4_000, [abandoned]],
   ['calls shutdown() and Struct answers just in time', { actions: ['ok:3.4'] }, 4_000, [abandoned, recovered]],
-])('has sent the last events or reported their loss when an app %s', async (_, answers, timeout, reports) => {
+  // The whole object: OpenTelemetry's exporters call `now` on the one they loaded with.
+  ['replaces `performance` with one that throws and exits by itself', {}, 0, ['last log'], true],
+  ['replaces `performance` with one that throws and calls shutdown()', {}, 4_000, ['last log'], true],
+])('has sent the last events or reported their loss when an app %s', async (_, answers, timeout, reports, replaces) => {
   const { api, records } = await fixture();
   const ingest = await OtlpSink.start(answers);
   const app = mkdtempSync(tmpdir() + '/struct-exit-');
@@ -403,6 +406,7 @@ it.skipIf(!supportsLoadTimeTransform(process.versions.node)).each<[string, { the
   writeFileSync(app + '/package.json', '{"name":"@acme/agent"}');
   writeFileSync(app + '/' + file, source);
   const { stdout } = await promisify(execFile)(process.execPath, ['--import', packageDir + 'dist/esm/start.js', '--input-type=module', '-e', `
+    import { performance } from 'node:perf_hooks';
     import { struct } from '${packageDir}dist/esm/index.js';
     import { take } from './${file}';
     const { owner } = globalThis[Symbol.for('struct.observations.runtime/1')];
@@ -413,6 +417,10 @@ it.skipIf(!supportsLoadTimeTransform(process.versions.node)).each<[string, { the
     struct.getTracer().startSpan('checkout').end();
     const last = performance.now();
     process.once('exit', () => console.log(performance.now() - last));
+    if (${replaces}) {
+      struct.getLogger().emit({ body: 'last log' });
+      globalThis.performance = { now() { throw new Error('replaced'); } };
+    }
     if (${timeout} > 0) await struct.shutdown(${timeout});
     clearInterval(alive);
   `], { cwd: app, env: { PATH: process.env.PATH, STRUCT_INGEST_KEY: 'sk-v1.synthetic.test', STRUCT_INGEST_URL: ingest.endpoint,
@@ -423,7 +431,7 @@ it.skipIf(!supportsLoadTimeTransform(process.versions.node)).each<[string, { the
   expect(batches).toEqual(Array(answers.actions?.[0] === '503' ? 2 : 1).fill(numbers(10)));
   expect(ingest.to('/v1/traces')).toHaveLength(1);
   const logs = ingest.to('/v1/logs').flatMap(({ body }) => itemsOf(decodeLogs(body)));
-  expect(logs.map(({ attributes }) => `${attributes['struct.observations.reason']} ${attributes['struct.observations.code']}`)).toEqual(reports);
+  expect(logs.map(({ body, attributes }) => body ?? `${attributes['struct.observations.reason']} ${attributes['struct.observations.code']}`)).toEqual(reports);
 });
 
 it('never drops a batch it had room for, however little gzip saves', async () => {
