@@ -307,6 +307,10 @@ def is_genai_suppressed() -> bool:
     try:
         return bool(owner() if callable(owner) else owner)
     except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
+        # The app's log handler can fail too, or make a provider call of its own.
+        token = _otel_context.attach(_otel_context.set_value(_GENAI_SUPPRESS_KEY, True))
+        _contain_logged(lambda: _suppressed("genai.owner"), site="genai.owner.report")
+        _otel_context.detach(token)
         return True
 
 

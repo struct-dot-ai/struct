@@ -24,6 +24,7 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 
+from struct_sdk import core
 from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations
 
 
@@ -192,10 +193,7 @@ async def test_suppress_genai_detach_on_foreign_task_is_clean(
 def test_a_framework_can_own_only_the_provider_calls_it_makes() -> None:
     from struct_sdk.core import is_genai_suppressed, reset_genai, suppress_genai_token
 
-    def broken() -> bool:
-        raise RuntimeError("never reaches the app's call")
-
-    for owner, suppressed in ((lambda: True, True), (lambda: False, False), (broken, True)):
+    for owner, suppressed in ((lambda: True, True), (lambda: False, False)):
         pair = suppress_genai_token(owner=owner)
         assert is_genai_suppressed() is suppressed
         reset_genai(pair)
@@ -206,6 +204,30 @@ def test_a_framework_can_own_only_the_provider_calls_it_makes() -> None:
     assert is_genai_suppressed() is True
     reset_genai(pair)
     reset_genai(enclosing)
+
+
+def test_an_owner_that_fails_is_logged_at_debug_and_never_reaches_the_app(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken() -> bool:
+        raise RuntimeError("never reaches the app's call")
+
+    class BadHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            asked.append(core.is_genai_suppressed())  # as a provider call of its own would
+            raise OSError("neither does this")
+
+    asked: list[bool] = []
+    monkeypatch.setattr(core, "_first_failure_logged", set())
+    pair = core.suppress_genai_token(owner=broken)
+    with caplog.at_level(logging.DEBUG, logger="struct_sdk"):
+        assert [core.is_genai_suppressed() for _ in range(3)] == [True] * 3
+        assert [(r.levelname, r.exc_info is not None) for r in caplog.records] == [("DEBUG", i == 0) for i in range(3)]
+        monkeypatch.setattr(core.logger, "handlers", [BadHandler()])
+        assert core.is_genai_suppressed() is True
+    assert asked == [True, True]  # for the report and for the handler's own error
+    core.reset_genai(pair)
+    assert core.is_genai_suppressed() is False
 
 
 @pytest.mark.parametrize("oversized", [False, True])

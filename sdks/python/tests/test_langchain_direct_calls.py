@@ -263,7 +263,7 @@ def span_exporter() -> InMemorySpanExporter:
 
 
 @pytest.fixture()
-def app(span_exporter: InMemorySpanExporter) -> Iterator[_App]:
+def app(span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture) -> Iterator[_App]:
     def unpatch() -> None:
         # Each patch stays bound to the SDK that applied it first.
         for integration in (struct_langchain, struct_openai):
@@ -280,8 +280,10 @@ def app(span_exporter: InMemorySpanExporter) -> Iterator[_App]:
         auto_instrument=False,
     )
     sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))  # type: ignore[union-attr]
+    caplog.set_level(logging.DEBUG)
     yield _App()
     unpatch()
+    assert [r.getMessage() for r in caplog.get_records("call") if "Failed to detach context" in r.getMessage()] == []
 
 
 def _recorded(span_exporter: InMemorySpanExporter) -> Counter[str]:
@@ -388,15 +390,8 @@ async def _on_a_thread(app: _App) -> None:
 
 
 _ENDED = [
-    _answered,
-    _answered_for_two_prompts,
-    _answered_by_a_text_model,
-    _streamed_to_the_end,
-    _stream_left_early,
-    _failed,
-    _in_the_same_graph_step,
-    _answered_sync,
-    _two_sync_streams_at_once,
+    _answered, _answered_for_two_prompts, _answered_by_a_text_model, _streamed_to_the_end, _stream_left_early,
+    _failed, _in_the_same_graph_step, _answered_sync, _two_sync_streams_at_once,
 ]
 
 
@@ -410,14 +405,11 @@ _ENDED = [
     ],
 )
 async def test_an_apps_own_call_is_recorded_next_to_langchains(
-    app: _App, span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture, langchain: Any, call: Any
+    app: _App, span_exporter: InMemorySpanExporter, langchain: Any, call: Any
 ) -> None:
-    caplog.set_level(logging.DEBUG)
-
     await langchain(app, call)
 
     assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for) - 1, "direct": 1}
-    assert [r.getMessage() for r in caplog.records if "Failed to detach context" in r.getMessage()] == []
 
 
 async def _cancelled(app: _App) -> None:
@@ -551,15 +543,9 @@ async def test_an_apps_own_call_from_a_callback_is_recorded(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "chat",
-    [
-        _ChatWithItsOwnThreads,
-        _ChatThatChecksBeforeItStartsAThread,
-        _ChatThatChecksOnItsOwnThread,
-        _ChatThatStreamsElsewhere,
-    ],
-)
+@pytest.mark.parametrize("chat", [
+    _ChatWithItsOwnThreads, _ChatThatChecksBeforeItStartsAThread, _ChatThatChecksOnItsOwnThread, _ChatThatStreamsElsewhere,
+])
 @pytest.mark.parametrize("run", _RUNS)
 async def test_a_langchain_models_request_is_recorded_once(
     app: _App, span_exporter: InMemorySpanExporter, run: Any, chat: Any
@@ -611,16 +597,10 @@ async def test_a_langchain_models_request_is_recorded_once_after_a_callbacks_lan
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("chat", "run"),
-    [
-        (_ChatThatContinues, _stream),
-        (_ChatThatContinues, _astream),
-        (_ChatThatContinuesOnItsOwnThreads, _stream),
-        (_ChatThatContinuesOnItsOwnThreads, _astream),
-        (_ChatThatContinuesInAThread, _astream),
-    ],
-)
+@pytest.mark.parametrize(("chat", "run"), [
+    *itertools.product([_ChatThatContinues, _ChatThatContinuesOnItsOwnThreads], [_stream, _astream]),
+    (_ChatThatContinuesInAThread, _astream),
+])
 async def test_a_second_request_in_a_streamed_answer_is_langchains(
     app: _App, span_exporter: InMemorySpanExporter, chat: Any, run: Any
 ) -> None:
@@ -638,9 +618,8 @@ async def test_a_second_request_in_a_streamed_answer_is_langchains(
 @pytest.mark.parametrize("chat", [_ChatThatContinues, _ChatThatContinuesOnItsOwnThreads])
 @pytest.mark.parametrize("how", ["stream", "astream"])
 async def test_two_streamed_answers_at_once_are_two_calls(
-    app: _App, span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture, how: str, chat: Any, ends_first: int
+    app: _App, span_exporter: InMemorySpanExporter, how: str, chat: Any, ends_first: int
 ) -> None:
-    caplog.set_level(logging.DEBUG)
     answers = [getattr(app.langchain(chat), how)("hi") for _ in range(2)]
     for answer in answers:
         await anext(answer) if how == "astream" else next(answer)
@@ -657,14 +636,9 @@ async def test_two_streamed_answers_at_once_are_two_calls(
     assert _recorded(span_exporter) == {"langchain": 2, "direct": 2}
     tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in span_exporter.get_finished_spans()]
     assert sorted(tokens) == [10, 10, 20, 20]
-    assert [r.getMessage() for r in caplog.records if "Failed to detach context" in r.getMessage()] == []
 
 
-def test_a_streamed_answer_can_end_where_it_did_not_start(
-    app: _App, span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.DEBUG)
-
+def test_a_streamed_answer_can_end_where_it_did_not_start(app: _App, span_exporter: InMemorySpanExporter) -> None:
     # A web framework can read each piece of an ordinary stream on another thread.
     pieces = app.langchain().stream("hi")
     with ThreadPoolExecutor(1) as pool:
@@ -678,7 +652,6 @@ def test_a_streamed_answer_can_end_where_it_did_not_start(
     assert trace.get_current_span() is trace.INVALID_SPAN
 
     assert _recorded(span_exporter) == {"langchain": 2}
-    assert [r.getMessage() for r in caplog.records if "Failed to detach context" in r.getMessage()] == []
 
 
 @pytest.mark.asyncio
