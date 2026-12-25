@@ -5,6 +5,7 @@
  *
  * What the worker can't pass on it counts, by reason and definition, in the block itself. So the
  * main thread learns of every lost record even when the block is full or the worker is terminated.
+ * The modules a worker loads (`worker-link.ts`) arrive in the same order.
  */
 import { append, saved, utf8, viewLength } from './primordials.js';
 import { drawRandom } from './core/core.js';
@@ -23,17 +24,14 @@ import {
   writeLinks,
   Writer,
 } from './core/codec.js';
-import { type Block, COUNT_ROWS, RING_BYTES } from './worker-memory.js';
+import { RING_BYTES } from '../worker-threads.js';
+import { type Block, COUNT_ROWS, MESSAGE_HEAD_BYTES, MODULE, SPARE_BYTES } from './worker-memory.js';
 
 const ENTRY = 0;
 const ROW = 1;
 const EVENT = 2;
 const SPAN = 3;
-/** A message starts with its kind and its whole length. */
-const HEAD_BYTES = 5;
 
-/** Kept free of records, so what a count means can still be written once records no longer fit. */
-const SPARE_BYTES = 16 * 1024;
 /** Entries a worker names by number. Past them it numbers from 0 again. */
 const MAX_ENTRIES = 4096;
 /** What the main thread's queue is charged for a record beside its bytes. */
@@ -57,7 +55,8 @@ export class RecordWriter {
   private readonly rows = { __proto__: null } as unknown as Record<string, number | undefined>;
   private rowCount = LOST_UNNAMED + 1;
 
-  constructor(private readonly block: Block) {}
+  /** `onFull`: called with each record while more than half of the block waits to be read. */
+  constructor(private readonly block: Block, private readonly onFull?: () => void) {}
 
   /** Passes a record on, or counts it as lost. */
   write(record: EventRecord | SpanRecord): void {
@@ -65,7 +64,9 @@ export class RecordWriter {
     try {
       if (record instanceof SpanRecord) this.span(record);
       else this.event(record);
-      if (this.send(SPARE_BYTES)) return;
+      const sent = this.send(SPARE_BYTES);
+      if (this.block.pending() > RING_BYTES / 2) this.onFull?.();
+      if (sent) return;
       reason = this.out.n > RING_BYTES - SPARE_BYTES ? 'record_too_large' : 'queue_full';
     } catch (error) {
       if (error === NO_ROOM) reason = 'queue_full';
@@ -202,6 +203,14 @@ export class RecordWriter {
 const NO_ROOM = { noRoom: true };
 const UNREADABLE = { unreadable: true };
 
+/** A module a worker loaded: its functions, guarded and not. */
+export interface WorkerModule {
+  file: string;
+  sites: { symbol: string; line: number | null; params: (string | null)[]; async: boolean; kind: string }[];
+  unguarded: { symbol: string; reason: string }[];
+}
+type ModuleText = [file: string, sites: [string, number | null, (string | null)[], boolean, string][], skipped: [string, string][]];
+
 /** What the main thread does with what a worker passed on. */
 export interface RecordTarget {
   /** Whether the queue takes another record. What it can't take yet stays in the worker's block. */
@@ -210,15 +219,31 @@ export interface RecordTarget {
   /** Counts lost records of an entry, or of none that is known. */
   lose(entry: Entry | undefined, reason: string, count: number): void;
   refuse(reason: string, count: number, id: Uint8Array | undefined): void;
+  /** Takes one part of a module's listing, for `readModule`. */
+  module(id: string, part: number, listing: string): void;
+}
+
+/** What a worker's messages so far have defined: later ones, and its counts, refer to it by number. */
+export interface Defined {
+  entries: Record<number, Entry | undefined>;
+  rows: ((target: RecordTarget, count: number) => void)[];
+}
+
+export function nothingDefined(): Defined {
+  return {
+    entries: { __proto__: null } as unknown as Defined['entries'],
+    rows: [(target, count) => target.lose(undefined, 'queue_full', count)],
+  };
 }
 
 export class RecordReader {
-  private readonly entries = { __proto__: null } as unknown as Record<number, Entry | undefined>;
-  private readonly rows: ((target: RecordTarget, count: number) => void)[] = [
-    (target, count) => target.lose(undefined, 'queue_full', count),
-  ];
+  private readonly entries: Defined['entries'];
+  private readonly rows: Defined['rows'];
 
-  constructor(readonly block: Block) {}
+  constructor(readonly block: Block, defined = nothingDefined()) {
+    this.entries = defined.entries;
+    this.rows = defined.rows;
+  }
 
   /**
    * Takes what the worker wrote, in order, while `target` has room. True when nothing is left. A
@@ -235,7 +260,7 @@ export class RecordReader {
         from.at = at;
         from.end = length;
         const kind = from.u8(), size = from.u32();
-        if (size < HEAD_BYTES || size > length - at) throw UNREADABLE;
+        if (size < MESSAGE_HEAD_BYTES || size > length - at) throw UNREADABLE;
         from.end = next = at + size;
         this.message(from, kind, size + RECORD_OVERHEAD, target);
       } catch {
@@ -267,6 +292,9 @@ export class RecordReader {
       target.offer(this.event(from), charge);
     } else if (kind === SPAN) {
       target.offer(this.span(from), charge);
+    } else if (kind === MODULE) {
+      const part = from.u32(), id = from.text(from.u32());
+      target.module(id, part, from.text(from.end - from.at));
     } else {
       throw UNREADABLE;
     }
@@ -305,6 +333,21 @@ export class RecordReader {
     }
     return new SpanRecord(traceId, parentSpanId, flags, start, duration, completion, status, message, contributions, ids, traceState);
   }
+}
+
+/** The module whose functions `worker-link.ts` listed in these parts. */
+export function readModule(listings: readonly string[]): WorkerModule {
+  const module: WorkerModule = { file: '', sites: [], unguarded: [] };
+  for (let l = 0; l < listings.length; l++) {
+    const listing = saved.parseJson(listings[l]) as ModuleText;
+    const sites = listing[1], skipped = listing[2];
+    module.file = listing[0];
+    for (let i = 0; i < sites.length; i++) {
+      append(module.sites, { symbol: sites[i][0], line: sites[i][1], params: sites[i][2], async: sites[i][3], kind: sites[i][4] });
+    }
+    for (let i = 0; i < skipped.length; i++) append(module.unguarded, { symbol: skipped[i][0], reason: skipped[i][1] });
+  }
+  return module;
 }
 
 const float = new Float64Array(1);
@@ -356,8 +399,8 @@ class Reader {
     return out;
   }
 
-  text(): string {
-    const count = this.varint(), at = this.take(count);
+  text(count = this.varint()): string {
+    const at = this.take(count);
     return count === 0 ? '' : utf8(saved.apply(saved.typedArraySubarray, this.bytes, [at, at + count]) as Uint8Array);
   }
 

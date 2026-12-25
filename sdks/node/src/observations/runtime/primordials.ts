@@ -19,15 +19,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import * as https from 'node:https';
-import * as net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { hrtime } from 'node:process';
 import { Readable } from 'node:stream';
 import { TextDecoder, TextEncoder, types } from 'node:util';
 import * as zlib from 'node:zlib';
-
-import { httpModule as http } from './node-http.js';
 
 const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const apply = Reflect.apply;
@@ -69,7 +65,7 @@ function timerUnref(): ((this: unknown) => unknown) | undefined {
 const getPrototypeOfSaved = Object.getPrototypeOf;
 
 /** A getter saved from `target`'s own `key`, or undefined. */
-function getterOf(target: object | undefined, key: PropertyKey): ((this: unknown) => unknown) | undefined {
+export function getterOf(target: object | undefined, key: PropertyKey): ((this: unknown) => unknown) | undefined {
   try {
     return target === undefined ? undefined : (getOwnPropertyDescriptor(target, key)?.get as ((this: unknown) => unknown) | undefined);
   } catch {
@@ -189,6 +185,8 @@ export const saved = Object.freeze({
   atomicsAdd: Atomics.add,
   atomicsExchange: Atomics.exchange,
   atomicsCompareExchange: Atomics.compareExchange,
+  atomicsNotify: Atomics.notify,
+  atomicsWaitAsync: (Atomics as { waitAsync?: (words: Int32Array, index: number, value: number) => { value: unknown } }).waitAsync,
   typedArraySet: (Object.getPrototypeOf(Uint8Array.prototype) as { set: (array: ArrayLike<number>, offset?: number) => void }).set,
   // Unlike the constructors above, subarray consults constructor/Symbol.species; built-in tampering is unsupported.
   typedArraySubarray: (Object.getPrototypeOf(Uint8Array.prototype) as { subarray: (begin?: number, end?: number) => Uint8Array }).subarray,
@@ -235,17 +233,10 @@ export const saved = Object.freeze({
   bufferSubarray: Buffer.prototype.subarray,
   bufferIndexOf: Buffer.prototype.indexOf,
   bufferToString: Buffer.prototype.toString,
-  // HTTP, sockets and cancellation.
-  httpRequest: http.request,
-  httpsRequest: https.request,
-  clientRequestEnd: http.ClientRequest.prototype.end,
-  clientRequestDestroy: http.ClientRequest.prototype.destroy,
-  incomingMessageDestroy: http.IncomingMessage.prototype.destroy,
-  incomingMessageHeaders: getterOf(http.IncomingMessage.prototype, 'headers') as (this: unknown) => unknown,
+  // Responses, URLs and cancellation. `http-primordials.ts` has the rest of HTTP.
   emitterOn: EventEmitter.prototype.on,
   // Starts a response's flow without the live `resume` that `Readable.prototype.on('data')` calls.
   readableResume: Readable.prototype.resume,
-  socketUnref: net.Socket.prototype.unref,
   URL,
   urlProtocol: getterOf(URL.prototype, 'protocol') as (this: unknown) => string,
   urlHostname: getterOf(URL.prototype, 'hostname') as (this: unknown) => string,

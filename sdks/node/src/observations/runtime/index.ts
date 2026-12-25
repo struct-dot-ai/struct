@@ -11,8 +11,9 @@
  * - this is the main thread.
  *
  * Off the main thread it returns before any other check: a worker thread that re-runs the app's
- * startup (Node passes `--import`/`--require` to workers, as in pino's transport thread) neither
- * captures nor reports health, so it can't make a working service look unsupported.
+ * startup (Node passes `--import`/`--require` to workers, as in pino's transport thread) polls,
+ * sends and reports nothing, so it can't make a working service look unsupported. It captures for
+ * the main thread's runtime once it loads a file of the app's own (`worker-link.ts`).
  *
  * It checks the conditions it can without the runtime first, and loads the runtime and its
  * capture core only when they hold.
@@ -23,6 +24,9 @@ import type { Clocks } from './freshness.js';
 import type { HealthLogger } from './health.js';
 import type { TraceContextReader } from './core/core.js';
 import type { HttpSend } from './http.js';
+import { snapshotRedaction } from './core/redaction.js';
+// `http.ts` loads with the runtime: this saves what it uses before the app can replace it.
+import './http-primordials.js';
 import { loadRuntime } from './load.js';
 import { execRegExp, saved, startsWith, trimTrailingSlashes } from './primordials.js';
 import type { ObservationsRuntime } from './runtime.js';
@@ -31,6 +35,7 @@ import {
   observationsSwitchedOff,
   resolveObservationPollIntervalMs,
 } from '../options.js';
+import { connectThreads, peekThreads } from '../worker-threads.js';
 
 export type { ObservationsRuntime } from './runtime.js';
 
@@ -77,7 +82,10 @@ export type NotStarted =
   | 'not_configured'
   | 'no_api_url'
   | 'unsupported_node'
+  /** The main thread's runtime captures here. */
   | 'worker_thread'
+  /** A worker thread started before the main thread loaded the SDK, or without its flags. */
+  | 'worker_not_connected'
   | 'not_started';
 
 /**
@@ -120,12 +128,30 @@ export function resolveApiUrl(
   }
 }
 
+/**
+ * `init()` in a worker thread. The first one that wants Observations decides for the thread, as on
+ * the main thread, where it gets the runtime.
+ */
+function joinMainThread(options: StartObservationsOptions): NotStarted {
+  connectThreads();
+  const threads = peekThreads();
+  if (threads === undefined) return 'worker_not_connected';
+  if (threads.own === undefined || threads.own.off) {
+    threads.own = {
+      off: options.observations === false,
+      redaction: snapshotRedaction(options.observationRedactAttributes),
+      traceContext: options.readObservationTraceContext,
+    };
+  }
+  return 'worker_thread';
+}
+
 /** Starts the runtime, or says why not. Never throws. */
 export function startObservations(
   options: StartObservationsOptions
 ): { runtime: ObservationsRuntime } | { notStarted: NotStarted } {
   try {
-    if (!isMainThread) return { notStarted: 'worker_thread' };
+    if (!isMainThread) return { notStarted: joinMainThread(options) };
     // primordials: start-up configuration the app's own init call reads, not a built-in the runtime calls
     const env = options.env ?? process.env;
     if (options.observations === false || observationsSwitchedOff(env.STRUCT_OBSERVATIONS)) return { notStarted: 'disabled' };
@@ -142,6 +168,7 @@ export function startObservations(
         ? options.intervalMs
         : resolveObservationPollIntervalMs(options.observationPollIntervalMs, env[OBSERVATIONS_POLL_INTERVAL_ENV]);
     const effectiveOptions = options.intervalMs !== undefined ? options : { ...options, intervalMs };
+    connectThreads();
     const runtime = loadRuntime().startRuntime(effectiveOptions, apiUrl);
     return runtime === undefined ? { notStarted: 'not_started' } : { runtime };
   } catch {

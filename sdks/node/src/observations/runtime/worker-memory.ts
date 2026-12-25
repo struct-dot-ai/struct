@@ -4,56 +4,122 @@
  * job pool parks idle workers in `Atomics.wait`), or be terminated. Neither side waits for the other.
  *
  * One growable `SharedArrayBuffer` holds a control area and up to `MAX_BLOCKS` blocks. A worker
- * claims a block and is the only writer of its records, guard slots and counts. The main thread
- * reads the records, sets the slots, and frees the block once the worker has ended, for the next
- * worker to use. Address space is reserved up front; pages take memory once written.
+ * claims a block and is the only writer of its messages and counts. The main thread reads them,
+ * sets the block's guard slots when something changed, and frees the block once the worker has
+ * ended, for the next worker to use. Address space is reserved up front; pages take memory once
+ * written. A second buffer holds the configuration the main thread publishes.
  */
-import { append, saved } from './primordials.js';
+import {
+  BLOCK_BYTES,
+  BLOCK_SLOTS,
+  CONTROL_BYTES,
+  ENDED,
+  freeBlock,
+  HEADER_WORDS,
+  MAX_BLOCKS,
+  OWNER,
+  PARENT,
+  RING_BYTES,
+  type Threads,
+} from '../worker-threads.js';
+import type { Freshness } from './freshness.js';
 
-const CONTROL_BYTES = 4096;
-/** Worker threads that can capture at once. */
-export const MAX_BLOCKS = 256;
-/** A worker's records waiting for the main thread to read them. A power of two. */
-export const RING_BYTES = 256 * 1024;
-/** Guard slots in a block: as many functions as one process guards. */
-export const BLOCK_SLOTS = 100_000;
-
-const HEADER_WORDS = 1024;
 /** Counts in a block: how often a worker refused or lost something, by a row it defines. */
 export const COUNT_ROWS = 960;
 const RING_AT = HEADER_WORDS * 4;
 const SLOTS_AT = RING_AT + RING_BYTES;
-export const BLOCK_BYTES = SLOTS_AT + BLOCK_SLOTS * 4;
 
-/** A block's header words. `HEAD` and `TAIL` count bytes read and written, and wrap at 2^32. */
-const OWNER = 0;
-const HEAD = 1;
-const TAIL = 2;
-const SLOTS = 3;
+/** More of a block's header words. `HEAD` and `TAIL` count bytes read and written, and wrap at 2^32. */
+const HEAD = 3;
+const TAIL = 4;
+const SLOTS = 5;
+/** What the worker's open calls hold, by kind. */
+const HELD = 8;
 const COUNTS = HEADER_WORDS - COUNT_ROWS;
+
+/** What open calls hold that all threads share limits of: the calls, their pairs, and bytes of start values and spans. */
+export const CALLS = 0;
+export const PAIRS = 1;
+export const START_BYTES = 2;
+export const SPAN_BYTES = 3;
+
+/** Contained faults before capture turns off for the process. */
+export const MAX_FAULTS = 10;
+
+/** The control area's words. The publication being written is `WRITING`; `VERSION` is the last whole one. */
+const VERSION = 0;
+const WRITING = 1;
+const CALL = 2;
+const FAULTS = 3;
+/** Workers that can't capture: every block was held, or the capture code didn't load. */
+const UNSERVED = 4;
+/** Successful polls so far, and when the last one was, in milliseconds that wrap at 2^32. */
+const POLLS = 5;
+const POLL_WALL = 6;
+const POLL_MONOTONIC = 7;
+/** Where the last two publications are: offset, then the sizes of their targets and three parts. */
+const PUBLISHED = 16;
+const PUBLISHED_WORDS = 5;
+
+/** A message starts with its kind and its whole length. The kinds of a record's messages are in `worker-records.ts`. */
+export const MESSAGE_HEAD_BYTES = 5;
+/** The message with some of a module's functions, from `worker-link.ts`. */
+export const MODULE = 4;
+/** Kept free of records and modules, so what a count means can still be written once they no longer fit. */
+export const SPARE_BYTES = 16 * 1024;
+
+/** What `publish` wrote, copied out. */
+export interface Publication {
+  descriptor: Uint8Array;
+  /** Empty when nothing is to be captured. */
+  payload: Uint8Array;
+  extras: Uint8Array;
+}
+
+// Saved here rather than in `primordials.ts`, which loads much more: a worker with nothing to
+// capture loads this file.
+const { add, compareExchange, exchange, load, notify, store } = Atomics;
+const { waitAsync } = Atomics as { waitAsync?: (words: Int32Array, index: number, value: number) => { value: unknown } };
+const { apply } = Reflect;
+const { min } = Math;
+const Bytes = Uint8Array, Words = Int32Array, asNumber = Number;
+const { set, subarray } = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
+const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get as (this: Uint8Array) => number;
+const sharedLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')!.get as (this: SharedArrayBuffer) => number;
+const { grow } = SharedArrayBuffer.prototype as { grow?: (this: SharedArrayBuffer, length: number) => void };
+const { charCodeAt } = String.prototype;
+const { now: wallNow } = Date;
+const { bigint: monotonicNow } = process.hrtime;
+const NOTHING = new Uint8Array(0);
 
 export class Block {
   private readonly words: Int32Array;
   private readonly ring: Uint8Array;
 
   constructor(private readonly shared: SharedArrayBuffer, private readonly base: number) {
-    this.words = new saved.Int32Array(shared, base, HEADER_WORDS);
-    this.ring = new saved.Uint8Array(shared, base + RING_AT, RING_BYTES);
+    this.words = new Words(shared, base, HEADER_WORDS);
+    this.ring = new Bytes(shared, base + RING_AT, RING_BYTES);
   }
 
   /** The thread that holds this block, or 0. */
   get owner(): number {
-    return saved.atomicsLoad(this.words, OWNER);
+    return load(this.words, OWNER);
   }
 
-  claim(thread: number): boolean {
-    return saved.atomicsCompareExchange(this.words, OWNER, 0, thread) === 0;
+  /** Whether that thread has ended: nothing more is written. */
+  get ended(): boolean {
+    return load(this.words, ENDED) === 1;
+  }
+
+  claim(thread: number, parent: number): boolean {
+    if (compareExchange(this.words, OWNER, 0, thread) !== 0) return false;
+    store(this.words, PARENT, parent);
+    return true;
   }
 
   /** Clears the block for its next owner. Only once its worker has ended. */
   free(): void {
-    for (let i = OWNER + 1; i < HEADER_WORDS; i++) this.words[i] = 0;
-    saved.atomicsStore(this.words, OWNER, 0);
+    freeBlock(this.words);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -67,42 +133,51 @@ export class Block {
     const tail = this.words[TAIL];
     if (this.pending() + count + spare > RING_BYTES) return false;
     const at = tail & (RING_BYTES - 1);
-    const first = saved.min(count, RING_BYTES - at);
+    const first = min(count, RING_BYTES - at);
     copy(message, 0, this.ring, at, first);
     copy(message, first, this.ring, 0, count - first);
-    saved.atomicsStore(this.words, TAIL, (tail + count) | 0);
+    store(this.words, TAIL, (tail + count) | 0);
     return true;
   }
 
   /** Bytes written and not read yet. */
   pending(): number {
-    return (saved.atomicsLoad(this.words, TAIL) - saved.atomicsLoad(this.words, HEAD)) | 0;
+    return (load(this.words, TAIL) - load(this.words, HEAD)) | 0;
   }
 
   /** `count` more guard slots, all set, so each function's first call asks for its Observations. */
   takeSlots(count: number): Int32Array | undefined {
     const used = this.words[SLOTS];
     if (used + count > BLOCK_SLOTS) return undefined;
-    const slots = new saved.Int32Array(this.shared, this.base + SLOTS_AT + used * 4, count);
-    for (let i = 0; i < count; i++) saved.atomicsStore(slots, i, 1);
-    saved.atomicsStore(this.words, SLOTS, used + count);
+    const slots = new Words(this.shared, this.base + SLOTS_AT + used * 4, count);
+    for (let i = 0; i < count; i++) store(slots, i, 1);
+    store(this.words, SLOTS, used + count);
     return slots;
   }
 
   count(row: number, by: number): void {
-    saved.atomicsAdd(this.words, COUNTS + row, by);
+    add(this.words, COUNTS + row, by);
+  }
+
+  /** What the worker's open calls hold of `kind` from now on. */
+  hold(kind: number, amount: number): void {
+    this.words[HELD + kind] = amount;
   }
 
   // ---------------------------------------------------------------------------------------------
   // The main thread's side
 
+  held(kind: number): number {
+    return this.words[HELD + kind];
+  }
+
   /** A copy of everything written and not read yet: whole messages, in order. */
   unread(): Uint8Array {
     const head = this.words[HEAD];
     const count = this.pending();
-    const out = new saved.Uint8Array(count);
+    const out = new Bytes(count);
     const at = head & (RING_BYTES - 1);
-    const first = saved.min(count, RING_BYTES - at);
+    const first = min(count, RING_BYTES - at);
     copy(this.ring, at, out, 0, first);
     copy(this.ring, 0, out, first, count - first);
     return out;
@@ -110,84 +185,242 @@ export class Block {
 
   /** Gives the first `count` unread bytes back to the worker. */
   release(count: number): void {
-    saved.atomicsStore(this.words, HEAD, (this.words[HEAD] + count) | 0);
+    store(this.words, HEAD, (this.words[HEAD] + count) | 0);
   }
 
-  /** Sets every guard slot, so the worker looks at the shared state at its next guarded call. */
+  /** Sets every guard slot, so each function's next call looks at the shared state. */
   wake(): void {
-    const used = saved.atomicsLoad(this.words, SLOTS);
-    const slots = new saved.Int32Array(this.shared, this.base + SLOTS_AT, used);
-    for (let i = 0; i < used; i++) saved.atomicsStore(slots, i, 1);
+    const used = load(this.words, SLOTS);
+    const slots = new Words(this.shared, this.base + SLOTS_AT, used);
+    for (let i = 0; i < used; i++) store(slots, i, 1);
   }
 
   /** A row's count since the last call. */
   takeCount(row: number): number {
-    return this.words[COUNTS + row] === 0 ? 0 : saved.atomicsExchange(this.words, COUNTS + row, 0);
+    return this.words[COUNTS + row] === 0 ? 0 : exchange(this.words, COUNTS + row, 0);
   }
 }
 
 export class WorkerMemory {
-  private readonly known: Block[] = [];
+  private readonly blocks = { __proto__: null } as unknown as Record<number, Block>;
+  private known = 0;
+  private readonly shared: SharedArrayBuffer;
+  private readonly config: SharedArrayBuffer;
+  private readonly control: Int32Array;
+  /** The poll `renew` last copied. */
+  private polls = 0;
 
-  constructor(readonly shared: SharedArrayBuffer) {}
-
-  /** The memory, or undefined where this process can't reserve it. */
-  static reserve(): SharedArrayBuffer | undefined {
-    if (saved.sharedGrow === undefined) return undefined;
-    try {
-      return new (saved.SharedArrayBuffer as new (length: number, options: { maxByteLength: number }) => SharedArrayBuffer)(
-        CONTROL_BYTES,
-        { maxByteLength: CONTROL_BYTES + MAX_BLOCKS * BLOCK_BYTES }
-      );
-    } catch {
-      return undefined;
-    }
+  constructor(threads: Pick<Threads, 'shared' | 'config'>) {
+    this.shared = threads.shared;
+    this.config = threads.config;
+    this.control = new Words(this.shared, 0, CONTROL_BYTES / 4);
   }
 
-  /** A block for `thread`: one an ended worker gave back, or a new one. Undefined when all are held. */
-  claim(thread: number): Block | undefined {
-    for (let i = 0; i < MAX_BLOCKS; i++) {
-      if (!this.reach(i)) return undefined;
+  /** A block for `thread`: one an ended worker gave back, or a new one. Undefined, and counted, when all are held. */
+  claim(thread: number, parent = 0): Block | undefined {
+    for (let i = 0; i < MAX_BLOCKS && reach(this.shared, CONTROL_BYTES + (i + 1) * BLOCK_BYTES); i++) {
       const block = this.block(i);
-      if (block.claim(thread)) return block;
+      if (block.claim(thread, parent)) return block;
     }
+    this.unserved();
     return undefined;
   }
 
-  /** Every block a worker holds. */
-  held(): Block[] {
-    const out: Block[] = [];
-    const length = saved.apply(saved.sharedLength, this.shared, []) as number;
-    for (let i = 0; CONTROL_BYTES + (i + 1) * BLOCK_BYTES <= length; i++) {
+  /** Counts a worker that can't capture. */
+  unserved(): void {
+    add(this.control, UNSERVED, 1);
+  }
+
+  /** How many workers couldn't since the last call. */
+  takeUnserved(): number {
+    return exchange(this.control, UNSERVED, 0);
+  }
+
+  /** How many blocks there are, held or not. */
+  get size(): number {
+    return (apply(sharedLength, this.shared, []) - CONTROL_BYTES) / BLOCK_BYTES;
+  }
+
+  block(index: number): Block {
+    for (; this.known <= index; this.known++) this.blocks[this.known] = new Block(this.shared, CONTROL_BYTES + this.known * BLOCK_BYTES);
+    return this.blocks[index];
+  }
+
+  /**
+   * Whether open calls may hold `total` of `kind` in the worker that has `own`, or without it on the
+   * main thread. All threads share `limit`, and workers together hold at most half of it: so the
+   * main thread always has the other half, whatever its workers do.
+   */
+  allows(kind: number, total: number, limit: number, own?: Block): boolean {
+    if (own === undefined && total <= limit / 2) return true;
+    const size = this.size;
+    for (let i = 0; i < size; i++) {
       const block = this.block(i);
-      if (block.owner !== 0) append(out, block);
+      if (block !== own) total += block.held(kind);
     }
-    return out;
+    return total <= (own === undefined ? limit : limit / 2);
   }
 
-  private block(index: number): Block {
-    for (let i = this.known.length; i <= index; i++) append(this.known, new Block(this.shared, CONTROL_BYTES + i * BLOCK_BYTES));
-    return this.known[index];
+  // ---------------------------------------------------------------------------------------------
+  // Configuration
+
+  /** The last whole publication's number: 0 before the first. */
+  version(): number {
+    return load(this.control, VERSION);
   }
 
-  /** Grows the memory to hold block `index`. Another thread may do it first. */
-  private reach(index: number): boolean {
-    const end = CONTROL_BYTES + (index + 1) * BLOCK_BYTES;
-    const long = (): boolean => (saved.apply(saved.sharedLength, this.shared, []) as number) >= end;
-    if (long()) return true;
-    try {
-      saved.apply(saved.sharedGrow as (length: number) => void, this.shared, [end]);
-    } catch {
-      return long();
+  /**
+   * Publishes what workers capture by, and has each function ask for it at its next call. An empty
+   * payload stops capture. `targets` are the `targetHash` of every function it names. False when
+   * there is no room for it, which stops capture and counts as a worker that can't.
+   */
+  publish(publication: Publication, targets: readonly number[]): boolean {
+    const { control } = this;
+    const version = this.version() + 1;
+    const last = slotOf(version - 1), slot = slotOf(version);
+    const parts = [publication.descriptor, publication.payload, publication.extras];
+    const hashBytes = targets.length * 4;
+    let size = hashBytes;
+    for (let i = 0; i < 3; i++) size += apply(viewLength, parts[i], []);
+    // Beside the last one, which a worker may be reading.
+    let at = control[last];
+    if (size <= at) at = 0;
+    else {
+      for (let i = 1; i < PUBLISHED_WORDS; i++) at += control[last + i];
+      at = (at + 3) & ~3;
     }
+    if (!reach(this.config, at + size)) {
+      this.unserved();
+      this.stop();
+      return false;
+    }
+    // Read-modify-writes, here and in `published`: on ARM too, no part of the copying passes them.
+    exchange(control, WRITING, version);
+    control[slot] = at;
+    control[slot + 1] = hashBytes;
+    const hashes = new Words(this.config, at, targets.length);
+    for (let i = 0; i < targets.length; i++) hashes[i] = targets[i];
+    at += hashBytes;
+    for (let i = 0; i < 3; i++) {
+      const count = apply(viewLength, parts[i], []);
+      copy(parts[i], 0, new Bytes(this.config, at, count), 0, count);
+      control[slot + 2 + i] = count;
+      at += count;
+    }
+    store(control, VERSION, version);
+    const blocks = this.size;
+    for (let i = 0; i < blocks; i++) this.block(i).wake();
     return true;
   }
+
+  /** Publishes that nothing is to be captured. */
+  stop(): void {
+    this.publish({ descriptor: NOTHING, payload: NOTHING, extras: NOTHING }, []);
+  }
+
+  /** Lets a function's guard sleep until something later than `version` is published. */
+  rest(slots: Int32Array, index: number, version: number): void {
+    store(slots, index, 0);
+    // It may have been, and set the slot, just before.
+    if (this.version() !== version) store(slots, index, 1);
+  }
+
+  /** Whether publication `version` names a function with this hash. */
+  targets(version: number, hash: number): boolean {
+    const slot = slotOf(version), count = this.control[slot + 1] / 4;
+    const hashes = new Words(this.config, this.control[slot], count);
+    for (let i = 0; i < count; i++) if (hashes[i] === hash) return true;
+    return false;
+  }
+
+  /** A copy of publication `version`, or undefined when a later one has begun to replace it. */
+  published(version: number): Publication | undefined {
+    const { control } = this;
+    const slot = slotOf(version);
+    let at = control[slot] + control[slot + 1];
+    const part = (index: number): Uint8Array => {
+      const count = control[slot + 2 + index], start = at;
+      at += count;
+      if (at > apply(sharedLength, this.config, [])) return NOTHING;
+      const out = new Bytes(count);
+      copy(new Bytes(this.config, start, count), 0, out, 0, count);
+      return out;
+    };
+    const out = { descriptor: part(0), payload: part(1), extras: part(2) };
+    return add(control, WRITING, 0) - version < 2 ? out : undefined;
+  }
+
+  /** A poll succeeded when `freshness` was renewed. */
+  polled(freshness: Freshness): void {
+    if (freshness.wallAt === undefined) return;
+    store(this.control, POLL_WALL, freshness.wallAt | 0);
+    store(this.control, POLL_MONOTONIC, freshness.monotonicAt | 0);
+    add(this.control, POLLS, 1);
+  }
+
+  /** Renews a worker's `freshness` when a poll succeeded since the last call. True when one did. */
+  renew(freshness: Freshness): boolean {
+    const { control } = this;
+    const polls = load(control, POLLS);
+    if (polls === this.polls) return false;
+    this.polls = polls;
+    const wall = wallNow(), monotonic = asNumber(monotonicNow()) / 1e6;
+    freshness.wallAt = freshness.wallSeen = wall - (((wall | 0) - load(control, POLL_WALL)) | 0);
+    freshness.monotonicAt = monotonic - (((monotonic | 0) - load(control, POLL_MONOTONIC)) | 0);
+    return true;
+  }
+
+  /** Adds `by` errors in the SDK itself. How many workers have had since `resetFaults`. */
+  faults(by = 0): number {
+    return add(this.control, FAULTS, by) + by;
+  }
+
+  resetFaults(): void {
+    store(this.control, FAULTS, 0);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Asking the main thread to read
+
+  callMain(): void {
+    if (exchange(this.control, CALL, 1) === 0) notify(this.control, CALL);
+  }
+
+  /** Settles once a worker calls. It never keeps the process running. Undefined where Node can't wait for it. */
+  called(): Promise<unknown> | undefined {
+    if (waitAsync === undefined) return undefined;
+    store(this.control, CALL, 0);
+    return waitAsync(this.control, CALL, 0).value as Promise<unknown>;
+  }
+}
+
+/** Identifies a function to workers that hold no configuration yet. Two may share a hash. */
+export function targetHash(module: string, symbol: string): number {
+  let hash = 0;
+  const text = `${module}\u0000${symbol}`;
+  for (let i = 0; i < text.length; i++) hash = (hash * 31 + (apply(charCodeAt, text, [i]) as number)) | 0;
+  return hash;
+}
+
+function slotOf(version: number): number {
+  return PUBLISHED + (version & 1) * PUBLISHED_WORDS;
+}
+
+/** Grows the memory to `end` bytes. Another thread may do it first. */
+function reach(memory: SharedArrayBuffer, end: number): boolean {
+  if (apply(sharedLength, memory, []) >= end) return true;
+  try {
+    apply(grow as (length: number) => void, memory, [end]);
+  } catch {
+    return apply(sharedLength, memory, []) >= end;
+  }
+  return true;
 }
 
 function copy(from: Uint8Array, start: number, to: Uint8Array, at: number, count: number): void {
   if (count < 64) {
     for (let i = 0; i < count; i++) to[at + i] = from[start + i];
   } else {
-    saved.apply(saved.typedArraySet, to, [saved.apply(saved.typedArraySubarray, from, [start, start + count]), at]);
+    apply(set, to, [apply(subarray, from, [start, start + count]), at]);
   }
 }

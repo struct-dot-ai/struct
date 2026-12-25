@@ -133,11 +133,11 @@ and an API URL. Either `observations: false` or `STRUCT_OBSERVATIONS` set to off
 prevents startup. Require one owner of the guard registry and shared accounting. A custom ingest
 endpoint needs an API URL.
 
-Off the main thread, check nothing else and start nothing. Node passes `--import` and `--require`
-preloads to worker threads, so an app's startup can run `struct.init()` again in a logger's or job
-pool's worker. That worker sends no health condition and writes at most one debug line, so it
-cannot make a working service look unsupported. See
-[worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts).
+Off the main thread, only record. Node passes `--import` and `--require` preloads to worker threads,
+so an app's startup can run `struct.init()` again in a logger's or job pool's worker. It starts no
+runtime there, sends no health condition and writes at most one debug line, so it cannot make a
+working service look unsupported. [SDK-TS-77](#sdk-ts-77--worker-threads-record-and-the-main-thread-does-everything-else)
+covers what a worker records.
 
 See the test `honors the off switches and a remote stop`.
 
@@ -180,7 +180,8 @@ Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts
 
 ## SDK-TS-55 — Open calls are bounded, and a call outlives no runtime or binding
 
-Admit at most 4,096 open guarded calls before retaining any values. Excess calls still execute
+Admit at most 4,096 open guarded calls in all threads before retaining any values. Worker threads
+together hold at most half of them, so they never take the main thread's. Excess calls still execute
 normally. A stopped runtime or retired binding cannot resume capture from an old call.
 
 See the test `caps the calls open at once, before holding any value; refused calls run as written`.
@@ -209,7 +210,8 @@ Verified by: [runtime-transport.test.ts](../../sdks/node/test/observations/runti
 
 ## SDK-TS-58 — A core that stops withdraws its native identity
 
-After ten JavaScript core faults, disable capture for the process and report the failure. Drop the
+After ten JavaScript core faults, in one thread or several, disable capture for the process and
+report the failure. Drop the
 native identity, validator and base artifact from the next configuration request to force a fresh
 capability decision.
 
@@ -367,3 +369,29 @@ See the tests `ends a flush once all that waited when it started has arrived, wh
 `has sent the last events or reported their loss when an app %s`.
 
 Verified by: [queue-drain.test.ts](../../sdks/node/test/observations/queue-drain.test.ts)
+
+## SDK-TS-77 — Worker threads record, and the main thread does everything else
+
+Capture in every worker thread that runs first-party code, from its first call on. The main thread
+owns Observations, limits, delivery and health for all threads: it publishes configuration and polls
+to shared memory and reads there what workers recorded. A worker acts only when it loads a file or
+runs a guarded function. It has no timer, no request and no message to wait for, so a pool that
+freezes idle workers, one long synchronous job and a terminated worker lose nothing.
+
+Never make the app wait. When a worker's 256 KiB are full, drop new records and count them by reason
+and definition as the main thread does. Read what an ended worker left, then give its memory and its
+share of the limits to the next one. An Observation is healthy once any thread loaded its function,
+and stays so after that worker ends.
+
+A worker that a library starts loads nothing, since dependencies have no guards. Load the capture
+code only for a function that has an Observation, and never load what contacts Struct: each worker
+would pay for it in memory and startup time. Apply the main thread's redaction list before the
+first capture, together with one the worker's own `struct.init()` adds. A worker can turn capture off
+for itself, not on for a process that has it off. Until workers can record metrics, count each
+measurement as `worker_thread_metric`.
+
+See the tests `captures though it never gets back to its event loop, as in a pool that freezes idle workers`,
+`takes a change of Observations in the middle of one synchronous job, and loses nothing when terminated` and
+`loads nothing in a library's worker, its capture code only once a function has an Observation, and never the network`.
+
+Verified by: [worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts)

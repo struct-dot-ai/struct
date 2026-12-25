@@ -1,10 +1,11 @@
 /**
- * The load hook's two lazily used neighbours: the transform module, loaded in the transform thread
- * or on the first module the app's thread has to transform itself, and the transform thread's
- * entry file. tshy builds `load-local-cjs.cts` in place of this file for CommonJS. In the ESM build
- * the load is `require(esm)`, which every Node line the hook installs on supports; when an app
- * turns that off (`--no-require-module`), it loads the package's CommonJS build of the same module.
- * Either copy records diagnostics on the same global symbols.
+ * What the load hook and a worker thread load only when they need it: the transform module, loaded
+ * in the transform thread or on the first module the app's thread has to transform itself; the
+ * transform thread's entry file; and a worker's part of the runtime. tshy builds
+ * `load-local-cjs.cts` in place of this file for CommonJS. In the ESM build the load is
+ * `require(esm)`, which every Node line the hook installs on supports; when an app turns that off
+ * (`--no-require-module`), it loads the package's CommonJS build of the same module. Either copy
+ * records diagnostics on the same global symbols.
  */
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -13,14 +14,26 @@ import { fileURLToPath } from 'node:url';
 const here: string = import.meta.url;
 const requireLocal = createRequire(here);
 
-/** The transform thread's entry file. */
-export const TRANSFORM_THREAD_ENTRY = fileURLToPath(new URL('./transform-thread-entry.js', here));
+/** The transform thread's entry file. Asked for when needed: a bundler may set `import.meta.url` to a path, which is no base for a URL. */
+export const transformThreadEntry = (): string => fileURLToPath(new URL('./transform-thread-entry.js', here));
 
-export function loadTransformModule(): typeof import('./load-transform.js') {
+function load<T>(esm: () => unknown, commonJs: () => unknown): T {
   try {
-    return requireLocal('./load-transform.js') as typeof import('./load-transform.js');
+    return esm() as T;
   } catch (error) {
     if ((error as { code?: unknown } | null)?.code !== 'ERR_REQUIRE_ESM') throw error;
-    return requireLocal('../../commonjs/observations/load-transform.js') as typeof import('./load-transform.js');
+    return commonJs() as T;
   }
 }
+
+export const loadTransformModule = (): typeof import('./load-transform.js') =>
+  load(() => requireLocal('./load-transform.js'), () => requireLocal('../../commonjs/observations/load-transform.js'));
+
+export const loadWorkerLink = (): typeof import('./runtime/worker-link.js') =>
+  load(() => requireLocal('./runtime/worker-link.js'), () => requireLocal('../../commonjs/observations/runtime/worker-link.js'));
+
+export const loadTraceContext = (): typeof import('./runtime/trace-context.js') =>
+  load(() => requireLocal('./runtime/trace-context.js'), () => requireLocal('../../commonjs/observations/runtime/trace-context.js'));
+
+export const loadWorkerRuntime = (): typeof import('./runtime/worker-runtime.js') =>
+  load(() => requireLocal('./runtime/worker-runtime.js'), () => requireLocal('../../commonjs/observations/runtime/worker-runtime.js'));
