@@ -725,9 +725,8 @@ class _ModelCall:
                 call.before = other.before
 
     def __call__(self) -> list[Any]:
-        """The ``chat`` spans of the LangChain calls that this provider call can be for: none if
-        one of them has no span. There are several only when nothing tells which prompt of a batch
-        it answers."""
+        """The ``chat`` spans of the LangChain calls that this provider call can be for: several if nothing
+        tells which prompt of a batch it answers, none if one of them has no span."""
         running, manager = _langchain_code(sys._getframe(1))
         if running == "callback":
             return []

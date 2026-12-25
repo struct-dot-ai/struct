@@ -332,9 +332,8 @@ def suppress_genai_token(
     task-affinity-safe detach.
 
     The framework owns every provider call in the window, and its current span is the ``chat``
-    span that covers them. Otherwise pass ``owner``: that span, or a function that is asked at
-    each call for a list of the spans that can cover it, empty if the app is making the call.
-    The function's key can stay in the context after the window, where it gives no span.
+    span that covers them. Otherwise pass ``owner``: that span, or a function asked at each call for the
+    spans that can cover it. It gives none for the app's own call, or after the window, where its key can stay.
     """
     if _otel_context.get_value(_GENAI_SUPPRESS_KEY) is True:
         owner = None  # an enclosing framework already owns every call

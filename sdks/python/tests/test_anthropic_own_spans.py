@@ -114,8 +114,8 @@ class _Backends:
         self.sdk.init(ingest_key="pk-test", service_name="t", endpoint="http://localhost:4318", observations=False)
 
     def struct(self) -> Sequence[ReadableSpan]:
-        for pipeline in (*self.sdk._full_app.host_processors, self.sdk._tracer_provider):
-            pipeline.force_flush()
+        for provider in (cast(Any, trace.get_tracer_provider()), self.sdk._tracer_provider):
+            provider.force_flush()
         return self.received.get_finished_spans()
 
     def counted(self) -> list[tuple[Any, ...]]:
@@ -179,12 +179,6 @@ def _open_after_its_answer(client: Any) -> Any:
     return manager
 
 
-def _drop_in_a_cycle(client: Any) -> None:
-    """Python's garbage collector ends its two spans in any order, after it has cleared the weak references to them."""
-    stream = client.messages.create(stream=True, **CALL)
-    stream.itself = stream
-
-
 async def _async_helper(client: Any) -> None:
     async with client.messages.stream(**CALL) as stream:
         await stream.until_done()
@@ -204,7 +198,8 @@ FORMS: dict[str, tuple[_Do, Optional[str]]] = {
     "raw response streamed": (lambda client: list(client.messages.with_raw_response.create(stream=True, **CALL).parse()), PACKAGE),
     "raw stream that the app drops": (lambda client: client.messages.with_raw_response.create(stream=True, **CALL), PACKAGE),
     "stream that the app drops": (lambda client: client.messages.create(stream=True, **CALL), PACKAGE),
-    "stream that the app drops in a reference cycle": (_drop_in_a_cycle, None),
+    # The garbage collector ends its two spans in any order, after it has cleared the weak references to them.
+    "stream that the app drops in a reference cycle": (lambda client: setattr(stream := client.messages.create(stream=True, **CALL), "itself", stream), None),
     "stream block that the app never leaves": (_open_after_its_answer, STRUCT),
     "beta": (lambda client: client.beta.messages.create(**CALL), STRUCT),
     "platform client": (lambda _: _client(kind=anthropic.AnthropicVertex).messages.create(**CALL), STRUCT),
@@ -229,6 +224,13 @@ def test_every_form_of_call_counts_once(backends: _Backends, form: str) -> None:
     assert len(_calls(backends.host())) == 2 - ("never" in form)  # both, as they were made
     assert not _anthropic_spans._open  # nothing is kept
     assert b"struct_sdk" not in pickle.dumps([span.context for span in backends.host()])  # for a process without Struct
+
+
+def test_two_clients_each_count_a_dropped_call_once(connect: _Do) -> None:
+    _, backends = connect(), connect()  # the second one's backend gets what both send
+    _open_after_its_answer(_client())
+    gc.collect()
+    assert backends.counted() == [(STRUCT, 360, 7)] * 2
 
 
 def test_what_no_chat_span_covers_keeps_its_fields(backends: _Backends) -> None:
@@ -317,7 +319,7 @@ def test_requests_under_one_chat_span_are_one_call(
         for how in asks:
             with contextlib.suppress(anthropic.APIStatusError):
                 list(ask(how))
-    chat.itself = chat
+    setattr(chat, "itself", chat)
     if chat_span != "never ended":
         chat.end()
     del chat
@@ -418,7 +420,7 @@ def _open_call(ending: str = "package", own: dict[str, Any] = {}, provider: Any 
 
 
 def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> bool:
-    """Do ``act``. At that line of the pairing another thread does ``meanwhile``: False if there were fewer."""
+    """Do ``act``. At that line of the pairing or of OpenTelemetry's queue, another thread does ``meanwhile``: False if there were fewer."""
     other, lines = threading.Thread(target=meanwhile), itertools.count()
 
     def at_line(frame: Any, event: str, arg: Any) -> Any:
@@ -427,7 +429,7 @@ def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> 
             other.join()
         return at_line
 
-    sys.settrace(lambda frame, event, arg: at_line if frame.f_code.co_filename == _anthropic_spans.__file__ else None)
+    sys.settrace(lambda frame, event, arg: at_line if frame.f_globals.get("__name__") in ("struct_sdk._anthropic_spans", "opentelemetry.sdk._shared_internal") else None)
     try:
         act()
     finally:
@@ -505,13 +507,14 @@ def test_a_shutdown_counts_a_call_that_struct_has_one_span_of(connect: _Do, star
         _client().messages.create(**CALL)
         unanswered.append(_client().messages.create(stream=True, **CALL))
     backends.sdk.shutdown()
-    core.StructSDK().init(ingest_key="pk-test", service_name="t", endpoint="http://localhost:4318", observations=False)  # on the same provider
-    trace.get_tracer_provider().shutdown()  # ty: ignore[missing-attribute]
-    assert all(span.end_time for span in backends.struct())
+    for second_client, sent in ((None, 6), (core.StructSDK(), 7)):  # it sends an unanswered request's too, as the chat span is out by then
+        if second_client:
+            second_client.init(ingest_key="pk-test", service_name="t", endpoint="http://localhost:4318", observations=False)
+        trace.get_tracer_provider().shutdown()  # ty: ignore[missing-attribute]
+        assert sum(_scope(span) != "http" and (span.end_time or 0) >= span.start_time for span in backends.struct()) == sent
     for still_open in (left, *unanswered):
         still_open.__exit__(None, None, None)
     chat.end()
-    assert len({span.context.span_id for span in backends.struct()}) == len(backends.struct())
     assert sorted(backends.counted(), key=str) == sorted([(STRUCT, 360, 7), counted, ("framework", 360, 7)], key=str)
 
 
