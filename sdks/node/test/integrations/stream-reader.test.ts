@@ -169,15 +169,18 @@ it.each(["langchain-core-v0", "@langchain/core"])("a model's generator in %s off
   expect(contexts).toEqual(["the call", true]);
 });
 
-it("the app gets LangChain's own generator if asking what it has fails", async () => {
-  const generator = new Proxy(newReader(), { has: broken });
+it("a model may give no generator, or one that won't say what it has", async () => {
+  const contexts: unknown[] = [];
+  const generator = new Proxy(newReader({ onRead: () => contexts.push(isGenAiSuppressed()) }), { has: broken });
   class BaseChatModel {
-    _streamIterator() {
-      return generator;
+    _streamIterator(gives: unknown) {
+      return gives as Reader;
     }
   }
   langchain.patchChatModelsCopy((await setupBoth()).sdk, { BaseChatModel });
-  expect(await read(new BaseChatModel()._streamIterator())).toEqual(events);
+  expect(await read(new BaseChatModel()._streamIterator(generator))).toEqual(events);
+  expect(new Set(contexts)).toEqual(new Set([true]));
+  expect(new BaseChatModel()._streamIterator(undefined)).toBe(undefined);
 });
 
 const lost = new Error("connection lost");
@@ -285,7 +288,8 @@ const broken = (): never => {
   throw new Error("broken");
 };
 const unasked = (behavior: Behavior) => streamOver(() => new Proxy(newReader(behavior), { has: broken }));
-const brokenCalls = [undefined, {}, { get follow() { return broken(); } }, { follow: broken, opened: broken }, { follow: () => ({}) }];
+const readerless = () => streamOver(() => 5 as never);
+const brokenCalls = [undefined, {}, { get follow() { return broken(); } }, { follow: broken, end: broken }, { follow: () => ({}) }];
 
 /** What opens the stream has a record on it that Struct didn't put there. */
 function withRecord(behavior: Behavior, record: object): Stream {
@@ -299,7 +303,9 @@ describe.each<[string, (behavior: Behavior) => unknown, { inputTokens: unknown[]
   ["in a promise, and next() answers at once", async (behavior) => streamOver(() => newReader({ ...behavior, atOnce: true })), { inputTokens: [7] }],
   ["in a promise, and looking up throw() on its reader fails", async (behavior) => streamOver(() => Object.defineProperty(newReader(behavior), "throw", { get: broken })), { inputTokens: [7] }],
   ["without a promise, and asking what its reader has fails", unasked, { inputTokens: [] }],
-  ["in a promise, and asking what its reader has fails", async (behavior) => unasked(behavior), { inputTokens: [undefined] }],
+  ["in a promise, and asking what its reader has fails", async (behavior) => unasked(behavior), { inputTokens: [7] }],
+  ["without a promise, and its reader is a number", readerless, { inputTokens: [] }],
+  ["in a promise, and its reader is a number", async () => readerless(), { inputTokens: [undefined] }],
   ["in a promise, and opening it fails", async () => streamOver(broken), { inputTokens: [undefined] }],
   ["in a promise, and it is sealed", async (behavior) => Object.seal(streamOver(() => newReader(behavior))), { inputTokens: [7] }],
   ["in a promise, with a forged record and calls that don't work", async (behavior) => withRecord(behavior, { calls: new Set(brokenCalls) }), { inputTokens: [7] }],
@@ -429,8 +435,9 @@ class ReusableStream {
   return(value?: unknown) {
     return this.generator.return!(value);
   }
-  throw(error: unknown) {
-    return this.generator.throw!(error);
+  async throw(error: unknown): Promise<never> {
+    await this.generator.return!();
+    throw error;
   }
   [Symbol.asyncIterator]() {
     return this;
@@ -438,6 +445,8 @@ class ReusableStream {
 }
 
 interface SharedLangchain {
+  /** `call()` is a chain's `stream()`, not a model's. */
+  chain?: boolean;
   /** The calls go through each copy of Struct in turn. */
   copies?: number;
   /** Whether LangChain reports the end of a run before the last read has answered. */
@@ -447,9 +456,9 @@ interface SharedLangchain {
   wrap?: (stream: Stream) => Stream;
 }
 
-/** `call()` is LangChain's `model.stream()`. Every call gets one stream. */
+/** `call()` is LangChain's `model.stream()`, or a chain's. Every call gets one stream. */
 function sharedLangchain(sdk: StructSDK, behavior: Behavior, options: SharedLangchain = {}) {
-  const { copies = 1, ends = true, wrap = (stream) => stream } = options;
+  const { chain = false, copies = 1, ends = true, wrap = (stream) => stream } = options;
   const { streamFrom = (generator) => ReusableStream.fromAsyncGenerator(generator) } = options;
   const handler = langchain.getLangchainHandler()!;
   const source = newReader(behavior);
@@ -473,7 +482,6 @@ function sharedLangchain(sdk: StructSDK, behavior: Behavior, options: SharedLang
     },
     // LangChain reports nothing when an app stops a stream early.
     return: (value: unknown) => (runs.splice(0), source.return!(value)),
-    throw: (error: unknown) => (runs.splice(0), source.throw!(error)),
   };
   langchain.patchStreamCopy(sdk, { IterableReadableStream: ReusableStream });
   const stream = streamFrom(generator);
@@ -486,11 +494,12 @@ function sharedLangchain(sdk: StructSDK, behavior: Behavior, options: SharedLang
         return wrap(stream);
       }
     }
-    copy.patchChatModelsCopy(sdk, { BaseChatModel });
+    (chain ? copy.patchRunnablesCopy : copy.patchChatModelsCopy)(sdk, { BaseChatModel });
     return new BaseChatModel();
   });
   let calls = 0;
-  return { handler, stream, reportEnd, call: (signal?: unknown) => models[calls++ % copies]!.stream(signal) };
+  const call = (signal?: unknown) => models[calls++ % copies]!.stream(signal);
+  return { handler, stream, generator, reportEnd, call };
 }
 
 type Calls = (behavior: Behavior, copies: number, sdk: StructSDK) => () => Promise<Stream>;
@@ -501,6 +510,7 @@ const langchainGets = (options: SharedLangchain): Calls => (behavior, copies, sd
   sharedLangchain(sdk, behavior, { copies, ...options }).call;
 
 const manyCalls = 50;
+const sessions = Array.from({ length: manyCalls }, (_, call) => `session ${call}`);
 const tracedInEveryCall = (manyCalls * (manyCalls + 1)) / 2;
 
 /** `use` gets the stream that `open` gives in a session. The result refers to a part of that call's context. */
@@ -522,8 +532,6 @@ describe.each([
   ["one copy of Struct", 1],
   ["two copies of Struct in turn", 2],
 ])("many calls through %s, one after the other", (_how, copies) => {
-  const sessions = Array.from({ length: manyCalls }, (_, call) => `session ${call}`);
-
   // The other tracer has wrapped the stream once in the first call, twice in the second and 50 times in the last.
   describe.each<[string, Calls, { tracerOpens?: number; tracerReads?: boolean; layers?: number; records?: "answers" | "calls" | "nothing"; canEndRuns?: boolean }]>([
     ["the same reader", anthropicGets((behavior, reader = newReader(behavior)) => () => streamOver(() => reader)), {}],
@@ -569,6 +577,102 @@ describe.each([
       expect(tracerCalls).toBe(tracerOpens);
       await expectFreed(contexts);
     });
+  });
+});
+
+/** A stream that several calls get. */
+interface Shared {
+  stream: Stream;
+  /** The generator behind LangChain's stream. */
+  generator?: object;
+  call: (signal?: AbortSignal) => Promise<Stream>;
+  /** LangChain reports the end of every open run. */
+  reportEnd?: () => void;
+}
+type From = (sdk: StructSDK, behavior: Behavior, options: SharedLangchain) => Shared;
+
+const sharedAnthropic = (wrap: typeof promised): From => (_sdk, behavior, { streamFrom = (reader) => streamOver(() => reader) }) => {
+  const stream = streamFrom(newReader(behavior));
+  return { stream, call: createFrom(wrap(() => stream)) };
+};
+const langchainFrom = (given: SharedLangchain): From => (sdk, behavior, options) => sharedLangchain(sdk, behavior, { ...given, ...options });
+const withGenerator = (change: (generator: Reader) => Reader) => ({ streamFrom: (generator: Reader) => ReusableStream.fromAsyncGenerator(change(generator)) });
+
+/** Something that ends the calls on a stream. */
+interface Way {
+  how: string;
+  behavior?: Behavior;
+  options?: SharedLangchain;
+  happens: (shared: Shared, controllers: AbortController[]) => unknown;
+}
+const reads: Way[] = endings.map(({ how, recorded, fails, ...ending }) => ({ how: `the app ${how}`, behavior: { fails }, happens: ({ stream }) => read(stream, ending) }));
+const [readsToTheEnd, , , aReadFails] = reads as [Way, Way, Way, Way];
+const noReader: Way[] = [
+  { how: "it won't open", options: { streamFrom: () => streamOver(broken) }, happens: ({ stream }) => read(stream) },
+  { how: "its reader is a number", options: { streamFrom: readerless }, happens: ({ stream }) => read(stream) },
+];
+const aborted: Way = { how: "it is aborted", happens: (_shared, controllers) => controllers.forEach((controller) => controller.abort()) };
+const lateEnd: Way = {
+  how: "LangChain reports the end, after the last read",
+  options: { ends: false },
+  happens: async ({ stream, reportEnd }) => (await read(stream), reportEnd!()),
+};
+const noEnd: Way = {
+  how: "the app calls return() after the last read, and LangChain doesn't report the end",
+  options: { ends: false },
+  happens: async ({ stream }) => (await read(stream), (stream as Reader).return!()),
+};
+
+/** How many calls Struct's functions still have on `targets`, and how many abort listeners are left. */
+function left(targets: unknown[], controllers: AbortController[] = []): number {
+  const functions = targets.flatMap((target) => [Symbol.asyncIterator, "next", "return", "throw"].map((name) => target && Object.getOwnPropertyDescriptor(target, name)?.value));
+  const calls = functions.map((one) => one?.[Symbol.for("@struct-ai/sdk.followedStream/1")]?.calls.size ?? 0);
+  return [...calls, ...controllers.map(({ signal }) => getEventListeners(signal, "abort").length)].reduce((sum, count) => sum + count);
+}
+
+describe.each<[string, From, Way[]]>([
+  ["Anthropic's stream in a promise", sharedAnthropic(promised), [...noReader, ...reads, aborted]],
+  ["Anthropic's stream without a promise", sharedAnthropic(direct), [...noReader, ...reads]],
+  ["a LangChain model's stream", langchainFrom({}), [...noReader, ...reads, aborted, lateEnd, noEnd]],
+  ["a LangChain model's stream over a frozen generator", langchainFrom(withGenerator(Object.freeze)), [...reads, aborted, lateEnd]],
+  ["a LangChain chain's stream", langchainFrom({ chain: true }), [...reads, aborted, lateEnd, noEnd]],
+  ["a LangChain chain's stream over a generator with a broken throw()", langchainFrom({ chain: true, ...withGenerator((generator) => Object.defineProperty(generator, "throw", { get: broken })) }), [...reads, aborted, lateEnd, noEnd]],
+  // Struct can't see an app stop that one early.
+  ["a LangChain chain's stream over a frozen generator", langchainFrom({ chain: true, ...withGenerator(Object.freeze) }), [readsToTheEnd, aReadFails, aborted, lateEnd]],
+])("many calls that all got %s", (_kind, from, ways) => {
+  it.each(ways)("are off it once $how", async ({ behavior = {}, options = {}, happens }) => {
+    const shared = from((await setupBoth()).sdk, behavior, options);
+    const controllers = sessions.map(() => new AbortController());
+    const contexts: Array<WeakRef<object>> = [];
+    for (const [n, session] of sessions.entries()) {
+      contexts.push(await callIn(session, () => shared.call(controllers[n]!.signal), async () => undefined));
+    }
+    if ("controller" in shared.stream) controllers.push(shared.stream.controller as AbortController);
+    const on = () => left([shared.stream, shared.generator], controllers);
+    expect(on()).toBeGreaterThanOrEqual(manyCalls);
+    await happens(shared, controllers);
+    expect(on()).toBe(0);
+    await expectFreed(contexts);
+    // The app still has the stream.
+    expect(on()).toBe(0);
+  });
+
+  it.each<[string, (shared: Shared) => unknown]>([
+    ["never reads it", () => undefined],
+    ["reads it to the end, and LangChain never reports that", ({ stream }) => read(stream)],
+  ])("go with it if the app %s", async (_how, use) => {
+    const controllers = sessions.map(() => new AbortController());
+    const contexts: Array<WeakRef<object>> = [];
+    await (async () => {
+      const shared = from((await setupBoth()).sdk, {}, { ends: false });
+      for (const [n, session] of sessions.entries()) {
+        contexts.push(await callIn(session, () => shared.call(controllers[n]!.signal), async () => undefined));
+      }
+      await use(shared);
+    })();
+    await expectFreed(contexts);
+    // The app still has the signals.
+    expect(controllers).toHaveLength(manyCalls);
   });
 });
 
@@ -676,19 +780,12 @@ describe("LangChain calls that share a stream", () => {
     expect(generator.next).toBe(next);
   });
 
-  it("take their abort listener off even if Struct can't follow the generator", async () => {
-    const streamFrom = (generator: Reader) => ReusableStream.fromAsyncGenerator(Object.freeze(generator));
-    const { call } = sharedLangchain((await setupBoth()).sdk, {}, { streamFrom });
-    const { signal } = new AbortController();
-    expect(await read(await call(signal))).toEqual(events);
-    expect(getEventListeners(signal, "abort")).toEqual([]);
-  });
-
-  it.each(endings)("don't show the app an error in Struct's own cleanup when it $how", async (ending) => {
-    const { handler, call } = sharedLangchain((await setupBoth()).sdk, { fails: ending.fails });
+  it.each(endings.flatMap((ending) => [{ ...ending, of: "model" }, { ...ending, of: "chain" }]))("of a $of don't show the app an error in Struct's own cleanup when it $how", async ({ of, ...ending }) => {
+    const { handler, stream, generator, call } = sharedLangchain((await setupBoth()).sdk, { fails: ending.fails }, { chain: of === "chain" });
     const signal = { aborted: false, addEventListener: () => undefined, removeEventListener: broken };
     expect(await read(await call(signal), ending)).toEqual(expected(ending));
     expect(handler.openRuns).toBe(0);
+    expect(left([stream, generator])).toBe(0);
   });
 });
 

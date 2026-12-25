@@ -11,7 +11,13 @@ type Reader = AsyncIterator<unknown>;
  */
 export function standIn(reader: Reader, methods: Required<Reader>): Reader {
   const own: Reader & Partial<AsyncIterable<unknown>> = { ...methods };
-  if (Symbol.asyncIterator in reader) {
+  let loops = false;
+  try {
+    loops = Symbol.asyncIterator in reader;
+  } catch {
+    // Some proxies refuse to say. The stand-in inherits from them all the same.
+  }
+  if (loops) {
     // Anthropic's reader returns itself by name, not `this`, once the package's own tracing is on.
     // A loop over the rest would go around the stand-in.
     own[Symbol.asyncIterator] = function (this: Reader) {
@@ -25,24 +31,19 @@ export function standIn(reader: Reader, methods: Required<Reader>): Reader {
 
 /**
  * A stand-in for `reader` that reads in `store`, so work it does later keeps its call's context, and
- * tells `over` once the reader has ended. If Struct can't make one, the app gets `reader` itself.
+ * tells `over` once the reader has ended.
  */
 export function readIn(store: StructContext | undefined, reader: Reader, over?: () => void): Reader {
-  let given = reader;
   const run = (name: string, step: () => Promise<any>) => {
     const inStore = () => runWithStore(store, step);
     return over ? untilOver(name, inStore, over) : inStore();
   };
-  const make = () => {
-    given = standIn(reader, {
-      next: (...args) => run("next", () => reader.next(...args)),
-      return: (value) =>
-        run("return", () => (reader.return ? reader.return(value) : Promise.resolve({ value, done: true }))),
-      throw: (err) => run("throw", () => (reader.throw ? reader.throw(err) : Promise.reject(err))),
-    });
-  };
-  safe(make, "stream.read_in", defaultInternalLogger);
-  return given;
+  return standIn(reader, {
+    next: (...args) => run("next", () => reader.next(...args)),
+    return: (value) =>
+      run("return", () => (reader.return ? reader.return(value) : Promise.resolve({ value, done: true }))),
+    throw: (err) => run("throw", () => (reader.throw ? reader.throw(err) : Promise.reject(err))),
+  });
 }
 
 /**
@@ -97,7 +98,7 @@ const FOLLOWED = Symbol.for("@struct-ai/sdk.followedStream/1");
  * `make` gets the package's own method and the calls. Another tracer may keep what it returns, so
  * that must not hold a call.
  */
-function follow<C>(target: any, name: PropertyKey, call: C, make: (own: any, calls: Set<C>) => any): () => void {
+function follow<C extends object>(target: any, name: PropertyKey, call: C, make: (own: any, calls: Set<C>) => any): () => void {
   const current = target[name];
   if (typeof current !== "function") return () => undefined;
   const found = current[FOLLOWED];
@@ -111,15 +112,20 @@ function follow<C>(target: any, name: PropertyKey, call: C, make: (own: any, cal
   const settings = Object.hasOwn(target, name) ? {} : { configurable: true };
   Object.defineProperty(target, name, { value: self, writable: true, ...settings });
   calls.add(call);
-  return () => calls.delete(call);
+  // Only the target keeps its calls. An abort signal or an open run may outlive it.
+  const weakCalls = new WeakRef(calls);
+  const weakCall = new WeakRef(call);
+  return () => weakCalls.deref()?.delete(weakCall.deref()!);
 }
 
 /** A call that follows the readers of a stream until its record ends. */
 interface Call {
-  /** Puts the call around a reader that the app opens. */
+  /** Puts the call around a reader that the app opens. That reader then ends it. */
   follow: (reader: Reader) => Reader;
-  /** The app opened the stream, or couldn't because of `err`. A call that has no reader by then ends. */
-  opened?: (err?: unknown) => void;
+  /** Ends a call that got no reader: opening failed with `err`, or Struct can't follow what the app got. */
+  end: (err?: unknown) => void;
+  /** Whether the app has a reader that the call follows. */
+  followed?: boolean;
 }
 
 /** Opens `stream` as `own` does, and puts the `calls` it has by then around the reader. */
@@ -128,20 +134,22 @@ function openerFor(stream: AsyncIterable<unknown>, own: () => Reader, calls: Set
   const each = (step: (call: Call) => void) => {
     for (const call of [...calls].reverse()) safe(() => step(call), "stream.follow", defaultInternalLogger);
   };
+  const endUnfollowed = (err?: unknown) => each((call) => call.followed || call.end(err));
   return () => {
     let reader: Reader;
     try {
       reader = own.call(stream);
     } catch (err) {
-      each((call) => call.opened?.(err));
+      endUnfollowed(err);
       throw err;
     }
     each((call) => {
       const followed = call.follow(reader);
       if (typeof followed.next !== "function") throw new TypeError("follow() returned no reader");
       reader = followed;
+      call.followed = true;
     });
-    each((call) => call.opened?.());
+    endUnfollowed();
     return reader;
   };
 }

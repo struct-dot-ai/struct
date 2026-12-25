@@ -804,9 +804,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       } = {};
       if (finalized) return raw; // aborted before the app got the stream
       try {
-        let hasReader = false;
-        const follow = (inner: AsyncIterator<unknown>) => {
-          const reader = standIn(inner, {
+        const follow = (inner: AsyncIterator<unknown>) =>
+          standIn(inner, {
             next: (...args) =>
               runWithStore(storeSnapshot, () => {
                 iteratorCalls++;
@@ -867,13 +866,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 return inner.throw ? inner.throw(e) : Promise.reject(e);
               }),
           });
-          hasReader = true;
-          return reader;
-        };
-        const opened = (err?: unknown) => {
-          if (!hasReader) finalize(undefined, err);
-        };
-        letGo.push(followStream(it as AsyncIterable<unknown>, { follow, opened }));
+        const end = (err?: unknown) => finalize(undefined, err);
+        letGo.push(followStream(it as AsyncIterable<unknown>, { follow, end }));
       } catch {
         // The resolved stream object is frozen/sealed or the property is
         // non-writable — assigning Symbol.asyncIterator threw. A successful
@@ -891,8 +885,9 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
     }): void {
       try {
-        const follow = (reader: AsyncIterator<unknown>) => readIn(storeSnapshot, reader, () => leave());
-        const leave: () => void = followStream(target as AsyncIterable<unknown>, { follow });
+        const end = () => leave();
+        const follow = (reader: AsyncIterator<unknown>) => readIn(storeSnapshot, reader, end);
+        const leave: () => void = followStream(target as AsyncIterable<unknown>, { follow, end });
       } catch {
         // Same hazard class as instrumentRawStream above: the target is
         // frozen/sealed or the property is non-writable. This call happens
