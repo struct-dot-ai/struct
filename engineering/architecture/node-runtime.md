@@ -12,6 +12,7 @@ covers:
   - sdks/node/src/observations/transform/**
   - sdks/node/src/observations/load*.ts
   - sdks/node/src/observations/transform-thread*.ts
+  - sdks/node/src/observations/worker-threads.ts
   - sdks/node/src/otel-factories.ts
   - sdks/node/src/otel-bindings.cjs
   - sdks/node/src/private-trace.cjs
@@ -145,6 +146,28 @@ See the tests `shares one preload SDK and stops polling on application shutdown 
 and `drains preload-owned spans at natural exit with $response ingest`.
 
 Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+## NODE-RUNTIME-12 — Share memory with worker threads without locks
+
+A worker thread of the app can be terminated between any two instructions. So neither it nor the main
+thread ever locks the memory they share, or waits for the other to use it.
+
+Give each worker one block. It alone writes messages and counts there, and publishes a message by
+moving the end once all its bytes are in place. The main thread alone reads them, sets guard slots,
+and frees a block only once its worker has ended. Two workers never write to the same place, except
+for numbers they add to atomically.
+
+Publish configuration beside the last one, which a worker may still be copying, and number it. A
+worker uses a copy only if no later publication had begun to replace it. Then set the guard slots of
+every worker. A guard that finds nothing to do clears its slot and checks the number again, so no
+change is missed. In the same way, the main thread first asks to be woken by a worker's call and then
+looks for messages.
+
+See the tests `keeps every whole message of a worker terminated while it writes, and counts those with
+no room`, `hands a worker whole publications only, however often the main thread replaces them` and
+`misses no call of a worker, when the main thread first asks for one and then looks`.
+
+Verified by: [worker-memory.test.ts](../../sdks/node/test/observations/worker-memory.test.ts)
 
 ## NODE-HEALTH-1 — Retry Observation health independently
 
