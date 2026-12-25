@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.request
@@ -182,29 +183,39 @@ def test_an_app_that_goes_on_after_the_stop_is_still_covered(real_otlp_export: N
     assert arrived(ingest)[0] == 2
 
 
-def test_an_ingest_that_never_answers_costs_one_timeout_and_never_blocks_the_loop(real_otlp_export: None) -> None:
-    with socket.create_server(("127.0.0.1", 0)) as silent:
-        sdk = StructSDK()
-        sdk.init(
-            "pk-test", endpoint=f"http://127.0.0.1:{silent.getsockname()[1]}", auto_instrument=False,
-            observations=False, shutdown_timeout_seconds=1.0,
-        )
-        sdk._tracer_provider.get_tracer("app").start_span("work").end()
-        server = uvicorn_with(shutdown=shutdown, _captured_signals=[signal.SIGTERM])
+def test_an_ingest_that_never_answers_costs_one_timeout_and_never_blocks_the_loop(
+    real_otlp_export: None, ingest: LoopbackServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    measured = threading.Event()
+    handler = ingest.http.RequestHandlerClass
+    answer = handler.do_POST
+    monkeypatch.setattr(handler, "do_POST", lambda request: measured.wait(30) and answer(request))
+    sdk = StructSDK()
+    sdk.init(
+        "pk-test", endpoint=ingest.url, auto_instrument=False, observations=False, shutdown_timeout_seconds=1.0
+    )
+    sdk._tracer_provider.get_tracer("app").start_span("work").end()
+    server = uvicorn_with(shutdown=shutdown, _captured_signals=[signal.SIGTERM])
 
-        async def stop() -> int:
-            turns = 0
-            stopping = asyncio.ensure_future(server.shutdown())
-            while not stopping.done():
-                await asyncio.sleep(0.01)
-                turns += 1
-            return turns
+    async def stop() -> int:
+        turns = 0
+        stopping = asyncio.ensure_future(server.shutdown())
+        while not stopping.done():
+            await asyncio.sleep(0.01)
+            turns += 1
+        return turns
 
+    try:
         began = time.monotonic()
         turns = asyncio.run(stop())
         waited = time.monotonic() - began
         sdk.shutdown()  # As the app's own handler or ``atexit`` may do next.
         took = time.monotonic() - began
+    finally:
+        measured.set()
+        for thread in threading.enumerate():
+            if thread.name in ("struct-sdk-flush", "struct-sdk-shutdown"):
+                thread.join(10)
 
     assert turns > 10
     assert 0.9 < waited <= took < 1.8
