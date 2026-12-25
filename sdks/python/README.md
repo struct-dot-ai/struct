@@ -561,12 +561,12 @@ instrumentation skips its own to avoid duplicates. A model call that your own
 code makes has its own span, also between the pieces of a streamed LangChain
 answer and in a LangChain callback.
 
-Struct can miss a call you make on a new task or thread that inherits the context of
-an unfinished LangChain call. `asyncio.gather`, `asyncio.to_thread` and, before Python
-3.12, `asyncio.wait_for` pass it on, as does any new thread with `struct-sdk[auto]`.
-This happens between the pieces of a streamed answer, in callbacks that set `run_inline`
-and, on threads, in callbacks of a sync method such as `invoke`. Calls from other
-callbacks, and on threads without that context, have a span. A LangChain call stays
+Struct can miss a call you make on a new task or thread that inherits the context of an
+unfinished LangChain call. `asyncio.gather`, `asyncio.to_thread` and, before Python 3.12,
+`asyncio.wait_for` pass it on. So does the threading instrumentation of `struct-sdk[auto]`,
+to any new thread. This happens between the pieces of a streamed answer, in callbacks that
+set `run_inline` and, on threads, in callbacks of a sync method such as `invoke`. Calls from
+other callbacks, and on threads without that context, have a span. A LangChain call stays
 unfinished if a callback refuses it or, before `langchain-core` 1.9.2, if it is cancelled.
 
 Two kinds of custom LangChain model can have more than one span for a call, and
