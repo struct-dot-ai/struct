@@ -5,15 +5,17 @@
  */
 export const CONTROL_BYTES = 4096;
 export const MAX_BLOCKS = 256;
-/** A block: header words, the worker's messages for the main thread, and its guard slots. */
+/** A block: header words, the worker's messages for the main thread, its guard slots, and two tables of what it measured. */
 export const HEADER_WORDS = 1024;
 export const RING_BYTES = 256 * 1024;
 /** Guard slots in a block: as many functions as the main thread guards. */
 export const BLOCK_SLOTS = 100_000;
-export const BLOCK_BYTES = HEADER_WORDS * 4 + RING_BYTES + BLOCK_SLOTS * 4;
+export const TABLE_BYTES = 512 * 1024;
+export const BLOCK_BYTES = HEADER_WORDS * 4 + RING_BYTES + BLOCK_SLOTS * 4 + 2 * TABLE_BYTES;
 
-/** A block's first header word: the thread that holds it, or 0. */
+/** Two of a block's header words: the thread that holds it, or 0, and whether that one has ended. */
 export const OWNER = 0;
+export const ENDED = 12;
 
 const { store } = Atomics;
 const { apply } = Reflect;

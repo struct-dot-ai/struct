@@ -1,7 +1,7 @@
 import type { CutCredit } from '../delivery.js';
 import { append } from '../primordials.js';
 import { MAX_BATCH_BYTES, MAX_DEFINITIONS, metricEntryBytes, metricFrameBase, metricPointBytes,
-  type BatchContents, type Entry, type Header, type PointRecord } from './codec.js';
+  type BatchContents, type Encoded, type Entry, type Header, type PointRecord } from './codec.js';
 
 export interface CutDelivery {
   reserveCut(sizes: readonly number[]): CutCredit | undefined;
@@ -28,7 +28,7 @@ export class MetricCut {
     this.base = metricFrameBase(header);
   }
 
-  include(entry: Entry, buckets: number, attributes?: readonly unknown[]): FundedFrame | undefined {
+  include(entry: Entry, buckets: number, attributes?: readonly unknown[] | Encoded): FundedFrame | undefined {
     let frame = this.frames.length === 0 ? undefined : this.frames[this.frames.length - 1];
     const record = metricPointBytes(entry.signature, buckets, attributes);
     const dictionary = this.entrySizes[entry.key] ??= metricEntryBytes(entry);

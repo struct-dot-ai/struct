@@ -7,7 +7,7 @@
  * main thread learns of every lost record even when the block is full or the worker is terminated.
  */
 import { append, saved, utf8, viewLength } from './primordials.js';
-import { drawRandom } from './core/core.js';
+import { drawRandom, type MetricAction, type PassOn } from './core/core.js';
 import {
   Encoded,
   type EncodedContribution,
@@ -25,6 +25,7 @@ import {
 } from './core/codec.js';
 import { RING_BYTES } from '../worker-threads.js';
 import { type Block, COUNT_ROWS, MESSAGE_HEAD_BYTES, SPARE_BYTES } from './worker-memory.js';
+import { MetricWriter } from './worker-metrics.js';
 
 const ENTRY = 0;
 const ROW = 1;
@@ -46,7 +47,8 @@ const REFUSED = 1;
 /** The first row needs no definition: what was lost or refused when there was no room to say whose, or why. */
 const UNNAMED = 0;
 
-export class RecordWriter {
+export class RecordWriter implements PassOn {
+  private readonly metrics: MetricWriter;
   private readonly out = new Writer(1024);
   private readonly part = new Writer(1024);
   private entries = { __proto__: null } as unknown as Record<string, number | undefined>;
@@ -55,7 +57,9 @@ export class RecordWriter {
   private rowCount = UNNAMED + 1;
 
   /** `onFull`: called with each record while more than half of the block waits to be read. */
-  constructor(private readonly block: Block, private readonly onFull?: () => void) {}
+  constructor(private readonly block: Block, private readonly onFull?: () => void) {
+    this.metrics = new MetricWriter(block);
+  }
 
   /** Passes a record on, or counts it as lost. */
   write(record: EventRecord | SpanRecord): void {
@@ -71,6 +75,13 @@ export class RecordWriter {
       if (error === NO_ROOM) reason = 'queue_full';
     }
     this.lose(record instanceof SpanRecord ? record.contributions[0].entry : record.entry, reason);
+  }
+
+  /** Adds a measurement to its series, or counts it as lost. */
+  measure(action: MetricAction, amount: number | bigint, fields: readonly unknown[], at: number): void {
+    const added = this.metrics.add(action, amount, fields, at);
+    if (this.block.filling) this.onFull?.();
+    if (!added) this.lose(action.entry, 'queue_full');
   }
 
   /** Counts a refusal, of one definition when `id` (and the same in `hex`) names it. */

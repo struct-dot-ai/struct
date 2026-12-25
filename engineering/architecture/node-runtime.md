@@ -171,6 +171,14 @@ poll number before writing the two times and again afterwards. A worker takes th
 number is even, and still the same once it has read both. Otherwise it leaves them to its next call. So
 no poll is taken over twice, which could start configuration again that had expired since.
 
+A worker adds up metrics in one of its block's two tables. To read one, the main thread first names
+the other. The worker marks that it is adding before it looks which table is named, so the main
+thread sees that mark, or nothing changes any more in the table it reads. If the worker stopped in
+the middle of adding, read that table another time. The same if it has a metric that the main thread
+doesn't know yet, as long as the worker has functions left to tell of. Look for that only after naming
+the other table: until then, the worker can load another function and measure there. Write all numbers
+of a series in one copy: a worker can't be terminated halfway through that.
+
 At a limit, refuse at once and count what is lost:
 
 - Up to 256 workers have a block. One that finds none captures nothing and adds itself to the count of
@@ -195,10 +203,12 @@ had`, `hands a worker whole publications only, however often the main thread rep
 `lets a worker hold less at once, and never takes back what another one got meanwhile`,
 `lets configuration go stale in a worker when it does on the main thread, by either clock`,
 `takes each poll over once and whole, wherever the next comes in between, so none starts expired
-configuration again` and
-`misses no call of a worker, when the main thread first asks for one and then looks`.
+configuration again`, `misses no call of a worker, when the main thread first asks for one and then
+looks` and `miss nothing while the worker measures, and are whole when it is terminated`.
 
 Verified by: [worker-memory.test.ts](../../sdks/node/test/observations/worker-memory.test.ts)
+
+Verified by: [worker-metrics.test.ts](../../sdks/node/test/observations/worker-metrics.test.ts)
 
 ## NODE-HEALTH-1 — Retry Observation health independently
 
