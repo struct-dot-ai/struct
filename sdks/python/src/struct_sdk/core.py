@@ -285,7 +285,8 @@ def _ambient_pending_tool_calls() -> _PendingToolCallQueue:
 # instrument, the handler attaches this key to the OTel context for the
 # duration of the call.  The provider-SDK wrapper checks ``is_genai_suppressed()``
 # at entry and, when True, runs the original call to completion WITHOUT creating
-# a duplicate span.  On exit the handler detaches the key via ``reset_genai()``.
+# a duplicate span.  The handler never detaches its key, whose ``owner`` knows when the
+# call is over; the other integrations detach theirs via ``reset_genai()``.
 #
 # This replaces the fragile ``_current_langchain_chat_span`` enrich contextvar
 # (which required the provider wrapper to set attributes on a span it didn't own,
@@ -302,19 +303,34 @@ def is_genai_suppressed() -> bool:
     """Return True if a framework layer (e.g. LangChain handler) already owns
     the chat span for the current call — provider SDK patches should skip
     creating their own span."""
-    return bool(_otel_context.get_value(_GENAI_SUPPRESS_KEY))
+    owner: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
+    try:
+        return bool(owner() if callable(owner) else owner)
+    except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
+        # The app's log handler can fail too, or make a provider call of its own.
+        token = _otel_context.attach(_otel_context.set_value(_GENAI_SUPPRESS_KEY, True))
+        _contain_logged(lambda: _suppressed("genai.owner"), site="genai.owner.report")
+        _otel_context.detach(token)
+        return True
 
 
-def suppress_genai_token(*, owns_provider_stamp: bool = False) -> "tuple[Token[_OtelContext], Optional[asyncio.Task[Any]]]":
+def suppress_genai_token(
+    *, owns_provider_stamp: bool = False, owner: Optional[Callable[[], bool]] = None
+) -> "tuple[Token[_OtelContext], Optional[asyncio.Task[Any]]]":
     """Attach the suppression key to the current OTel context.
 
     Returns ``(token, enter_task)`` that MUST be passed to ``reset_genai()`` when
-    the suppression window ends. The suppression window spans TWO LangChain
-    callbacks (``on_chat_model_start`` -> ``on_llm_end``) that LangGraph can
-    schedule on DIFFERENT asyncio tasks, so the enter-task travels with the token
-    for a task-affinity-safe detach.
+    the suppression window ends. A window can span two framework callbacks that run
+    on DIFFERENT asyncio tasks, so the enter-task travels with the token for a
+    task-affinity-safe detach.
+
+    The framework owns every provider call in the window, unless it passes
+    ``owner``: that is asked at each call whether the framework is making it. Its key
+    can stay in the context after the window, where ``owner`` answers no.
     """
-    context = _otel_context.set_value(_GENAI_SUPPRESS_KEY, True)
+    if _otel_context.get_value(_GENAI_SUPPRESS_KEY) is True:
+        owner = None  # an enclosing framework already owns every call
+    context = _otel_context.set_value(_GENAI_SUPPRESS_KEY, owner or True)
     if owns_provider_stamp:
         context = _otel_context.set_value(_PROVIDER_STAMP_OWNED_KEY, True, context)
     token = _otel_context.attach(context)

@@ -12,6 +12,7 @@ these tests don't need a live LangGraph to verify it — they just pass UUIDs.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import types
 import uuid
@@ -892,10 +893,23 @@ class TestChatSuppression:
         run = uuid.uuid4()
         handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run,
                                     invocation_params={"model": "claude-x"})
-        assert is_genai_suppressed() is True   # provider patch would skip here
+        # On another thread, a provider patch would skip here.
+        assert asyncio.run(asyncio.to_thread(is_genai_suppressed)) is True
         handler.on_llm_end(_fake_llm_response("hi"), run_id=run)
         assert is_genai_suppressed() is False   # reset cleanly, no exception
         assert len(_find_spans(span_exporter, "chat claude-x")) == 1
+
+    def test_a_call_on_another_thread_is_the_models_until_every_prompt_has_ended(
+        self, handler: StructCallbackHandler
+    ) -> None:
+        from struct_sdk.core import is_genai_suppressed
+        first, last = uuid.uuid4(), uuid.uuid4()
+        for run in (first, last):
+            handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run)
+        handler.on_llm_end(_fake_llm_response("hi"), run_id=last)
+        assert asyncio.run(asyncio.to_thread(is_genai_suppressed)) is True
+        handler.on_llm_error(ValueError(), run_id=first)
+        assert asyncio.run(asyncio.to_thread(is_genai_suppressed)) is False
 
     def test_provider_id_wins_over_run_id(
         self, handler: StructCallbackHandler, span_exporter: InMemorySpanExporter

@@ -73,9 +73,36 @@ Verified by: [test_provider_detection.py](../../sdks/python/tests/test_provider_
 Prefer the enclosing manual agent, then LangChain, then direct provider instrumentation. Attach
 children to the existing owner so a single invocation yields one span at each level.
 
-See the test `test_struct_agent_wrap_yields_single_invoke_agent`.
+A LangChain chat model's span covers the provider requests the model makes. A request the
+application makes itself has its own span: from a callback, between the pieces of a streamed answer
+or after the call. The call stack tells the two apart. It doesn't show who started a task or thread.
+On one that inherited the LangChain call's context, a request with no LangChain code on its stack
+counts as the model's until that call ends. Without that context, it is the application's. LangChain
+runs an async call's callbacks in tasks of their own, unless they set `run_inline`. Requests from
+those tasks, and from what they start, are the application's too.
+
+An async call to a text-only model can also have a provider span, the only one with its tokens.
+
+Two kinds of custom model are exceptions. Some of their requests have spans of their own, and tokens
+can count twice:
+
+- A model that sends from a background task it keeps between calls, once the call that started the
+  task has ended.
+- A model that makes several requests for one streamed answer, when the application reads the pieces
+  in separate contexts, such as on different threads, or finishes the answer after a span of its own
+  that was open at the start has ended.
+
+See the tests `test_struct_agent_wrap_yields_single_invoke_agent`,
+`test_an_apps_own_call_is_recorded_next_to_langchains`,
+`test_an_apps_own_call_from_a_callback_is_recorded`,
+`test_a_langchain_models_request_is_recorded_once`,
+`test_a_second_request_in_a_streamed_answer_is_langchains`,
+`test_two_streamed_answers_at_once_are_two_calls` and
+`test_a_models_own_worker_has_spans_of_its_own_once_that_call_has_ended`.
 
 Verified by: [test_langchain.py](../../sdks/python/tests/test_langchain.py)
+
+Verified by: [test_langchain_direct_calls.py](../../sdks/python/tests/test_langchain_direct_calls.py)
 
 ## SDK-PY-11 — The mode decides where message content goes
 

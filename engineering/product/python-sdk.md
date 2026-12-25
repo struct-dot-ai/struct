@@ -87,8 +87,11 @@ context. Close the span without reporting a detach error.
 
 See `test_agent_teardown_on_foreign_task_does_not_log_detach_error` and
 `test_agent_stream_disconnect_during_pending_read` for a disconnect while waiting for another chunk.
+See `test_a_streamed_answer_can_end_where_it_did_not_start` for a LangChain answer read on several threads.
 
 Verified by: [test_context_lifecycle.py](../../sdks/python/tests/test_context_lifecycle.py)
+
+Verified by: [test_langchain_direct_calls.py](../../sdks/python/tests/test_langchain_direct_calls.py)
 
 ## SDK-PY-26 — Full-app mode decides each signal on its own
 
