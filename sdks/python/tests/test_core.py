@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import sys
 import threading
 import types
@@ -96,14 +97,11 @@ class TestStructSDKInit:
         assert sdk._initialized
         assert traced == ["ai_one", "ai_two"]
 
-    @pytest.mark.parametrize(
-        ("setting", "wrong"),
-        [
-            ("OTEL_RESOURCE_ATTRIBUTES", "team=payments,"),
-            ("OTEL_TRACES_SAMPLER", "sometimes"),
-            ("OTEL_EXPORTER_OTLP_HEADERS", "api-key:none"),
-        ],
-    )
+    @pytest.mark.parametrize(("setting", "wrong"), [
+        ("OTEL_RESOURCE_ATTRIBUTES", "team=payments,"),
+        ("OTEL_TRACES_SAMPLER", "sometimes"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "api-key:none"),
+    ])
     def test_a_log_handler_that_raises_on_a_wrong_opentelemetry_setting_does_not_cut_init_short(
         self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
         failing_log_handler: Callable[..., None], setting: str, wrong: str,
@@ -120,6 +118,50 @@ class TestStructSDKInit:
         resource = sdk._tracer_provider.resource.attributes
         assert (resource["service.name"], resource["team"]) == ("checkout", "payments")
         assert any(r.levelno == logging.WARNING and r.name.startswith("opentelemetry") for r in caplog.records)
+
+    def test_a_service_name_that_opentelemetry_puts_before_the_environments_stays(self, monkeypatch: pytest.MonkeyPatch):
+        """OTEL_EXPERIMENTAL_RESOURCE_DETECTORS can list a detector that finds one after "otel"."""
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "checkout")
+        found = core.Resource({"service.name": "my-site"})
+        monkeypatch.setattr(core.Resource, "create", lambda attributes: found)
+
+        assert core._build_resource(None, None, None).attributes["service.name"] == "my-site"
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+    def test_only_struct_is_spared_a_logging_error_while_opentelemetry_reads_the_environment_for_it(
+        self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch
+    ):
+        """OpenTelemetry reads it on a thread of its own and reports a wrong value there, on a logger that
+        the app's other threads can use as well, and so can a process forked meanwhile."""
+        logger = logging.getLogger("opentelemetry.sdk.resources")
+        this_thread, reading, asked = threading.get_ident(), threading.Event(), threading.Event()
+
+        def fails(record: logging.LogRecord) -> bool:
+            if threading.get_ident() != this_thread:
+                reading.set()
+                asked.wait(10)
+            raise RuntimeError("the app's log filter failed")
+
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "checkout")
+        monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=payments,")
+        monkeypatch.setattr(logger, "filters", [*logger.filters, fails])
+        start = threading.Thread(target=sdk.init, args=("pk-test",), kwargs={"endpoint": "http://localhost:4318"})
+        start.start()
+        assert reading.wait(10)
+        lost, child = True, os.fork()
+        try:
+            logger.warning("a message of the app's own, from both processes")
+        except RuntimeError:
+            lost = False
+        finally:
+            if child == 0:
+                os._exit(lost)
+        lost_in_child = os.waitpid(child, 0)[1]
+        asked.set()
+        start.join()
+        assert (lost, lost_in_child) == (False, 0) and sdk._tracer_provider is not None
+        resource = sdk._tracer_provider.resource.attributes
+        assert (resource["service.name"], resource["team"]) == ("checkout", "payments")
 
     def test_get_tracer_before_init_raises(self, sdk: StructSDK):
         with pytest.raises(RuntimeError, match="Call struct.init"):

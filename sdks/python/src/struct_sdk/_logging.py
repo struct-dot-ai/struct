@@ -2,10 +2,8 @@
 
 The app's log handlers and filters run inside every message Struct logs, and inside those that
 OpenTelemetry and urllib3 log while Struct works. Struct logs through ``own_logger``, and
-``contain`` puts a filter on a logger of the other two.
-
-Nothing of Struct's, OpenTelemetry's or urllib3's is imported here: OpenTelemetry already logs while
-it is being imported.
+``contain`` puts a filter on a logger of the other two. None of the three is imported here:
+OpenTelemetry already logs while it is being imported.
 """
 
 from __future__ import annotations
@@ -16,17 +14,11 @@ import logging
 from collections.abc import Generator
 from typing import Any, Optional, cast
 
-# None outside Struct's own work: its import, start, exports, collections, polls and shutdown.
-# Inside it, whether OpenTelemetry's records about it move to DEBUG under struct_sdk (True) or stay
-# in the app's logs (False).
+# None outside Struct's own work: its import, start, exports, collections, polls and shutdown. Inside
+# it, whether OpenTelemetry's records about it move to DEBUG under struct_sdk or stay in the app's logs.
 in_struct_export: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
     "struct_sdk_in_struct_export", default=None
 )
-
-# Not empty while OpenTelemetry detects a resource for Struct. It does that on threads of its own,
-# which don't get the context variable.
-_detecting: set[object] = set()
-_DETECTION_LOGGER = "opentelemetry.sdk.resources"
 
 # Where OpenTelemetry's batch processors report a full queue, by release.
 _BATCH_PROCESSOR_LOGGERS = (
@@ -90,9 +82,8 @@ class _StructExportDiagnostics(logging.Filter):
 
     Struct's exporters log retries at WARNING and dropped batches at ERROR into the host's logs, and
     OpenTelemetry's metrics SDK logs an ERROR for a host callback that raises while Struct's reader
-    collects. Those faults are already handled, so records from Struct's own export and collection
-    activity move to DEBUG under struct_sdk; records from the host's own exporters and readers pass
-    through."""
+    collects. Those faults are already handled, so these records move to DEBUG under struct_sdk; those
+    from the host's own exporters and readers pass through."""
 
     def __init__(self, source: logging.Logger) -> None:
         super().__init__()
@@ -100,15 +91,16 @@ class _StructExportDiagnostics(logging.Filter):
         self._moved_as: Optional[str] = None
         if source.name.startswith(_METRICS_SDK_LOGGERS):
             self._moved_as = "OpenTelemetry metrics"
+        elif source.name == "opentelemetry.sdk.resources":
+            self._moved_as = "OpenTelemetry resource"
         elif source.name.startswith("opentelemetry.exporter") or source.name in _BATCH_PROCESSOR_LOGGERS:
             self._moved_as = "OTLP exporter"
-        self._detects = source.name == _DETECTION_LOGGER
         self._reported = False
 
     @_part_of_logging
     def filter(self, record: logging.LogRecord) -> bool:
         moves = in_struct_export.get()
-        if moves is None and not (self._detects and _detecting):
+        if moves is None:
             return True
         token = in_struct_export.set(None)  # The app's handlers aren't Struct's work.
         try:
@@ -143,25 +135,13 @@ def contain(source: logging.Logger) -> None:
 
 
 @contextlib.contextmanager
-def detecting_resource() -> Generator[None]:
-    """Around what has OpenTelemetry detect a resource for Struct."""
-    one = object()
-    _detecting.add(one)
-    try:
-        yield
-    finally:
-        _detecting.discard(one)
-
-
-@contextlib.contextmanager
 def importing() -> Generator[None]:
     """Around what Struct imports. OpenTelemetry reads some of its settings while it is being
     imported, and reports wrong ones on loggers it has only just made."""
-    for name in ("opentelemetry.context", "opentelemetry.propagate", _DETECTION_LOGGER):
+    for name in ("opentelemetry.context", "opentelemetry.propagate", "opentelemetry.sdk.resources"):
         contain(logging.getLogger(name))
     token = in_struct_export.set(False)
     try:
-        with detecting_resource():
-            yield
+        yield
     finally:
         in_struct_export.reset(token)

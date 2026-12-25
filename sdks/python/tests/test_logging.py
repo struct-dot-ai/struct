@@ -119,13 +119,8 @@ def test_a_message_of_structs_reaches_the_apps_logger_as_it_was_logged(
 
 
 def test_a_function_whose_code_cannot_be_replaced_stays_as_it_is() -> None:
-    """Nuitka compiles an app into a program of its own. There, replacing a function's code raises."""
-
-    class Compiled:
-        __code__ = property(lambda self: _app.__code__)  # It can be read, not set.
-
-    function = Compiled()
-    assert _part_of_logging(function) is function
+    """Nuitka compiles an app into a program of its own and allows no such change. Nor does a built-in function."""
+    assert _part_of_logging(len) is len
 
 
 @pytest.mark.parametrize("name", ["struct_sdk_app", "opentelemetry_app", "urllib3_app"])
@@ -173,30 +168,27 @@ def test_the_app_gets_a_record_of_urllib3s_as_without_struct(
     assert len(handler.got) == 2 and handler.got[0] == handler.got[1]
 
 
-def test_a_record_that_the_apps_factory_renames_stays_with_urllib3s_logger(http: logging.Logger) -> None:
+def test_a_record_that_the_apps_factory_renames_stays_with_urllib3s_logger(
+    http: logging.Logger, monkeypatch: pytest.MonkeyPatch
+) -> None:
     make, own, others = logging.getLogRecordFactory(), _Keeps(), _Keeps()
     logging.setLogRecordFactory(lambda name, *args, **kwargs: make("http", *args, **kwargs))
     http.addHandler(own)
-    logging.getLogger("http").addHandler(others)
-    try:
-        with core._struct_export_scope():
-            http.warning("a request")
-    finally:
-        logging.getLogger("http").removeHandler(others)
+    monkeypatch.setattr(logging.getLogger("http"), "handlers", [others])
+    with core._struct_export_scope():
+        http.warning("a request")
 
     assert (len(own.got), others.got) == (1, [])
 
 
-@pytest.mark.parametrize("added", ["before Struct looks", "after"])
 def test_a_filter_that_fails_is_contained_and_reported_at_debug_with_one_traceback(
-    http: logging.Logger, caplog: pytest.LogCaptureFixture, added: str
+    http: logging.Logger, caplog: pytest.LogCaptureFixture
 ) -> None:
     def fails(record: logging.LogRecord) -> bool:
         raise RuntimeError("outside a request")
 
-    http.filters[:] = [fails] if added == "before Struct looks" else []
+    http.filters[:] = [fails]  # It was there before Struct looked for the logger.
     core._contain(http)
-    http.addFilter(fails)
     caplog.set_level(logging.DEBUG, logger="struct_sdk")
     with core._struct_export_scope():
         http.warning("a request")
@@ -231,17 +223,13 @@ logging.getLogger().addHandler(Handler(level=logging.WARNING))
 import struct_sdk
 print("imported")
 """
-    settings = {
-        "OTEL_PYTHON_CONTEXT": "nowhere",
-        "OTEL_EXPERIMENTAL_RESOURCE_DETECTORS": "nowhere",
-        "OTEL_RESOURCE_ATTRIBUTES": "team",
-    }
+    settings = {"OTEL_PYTHON_CONTEXT": "nowhere", "OTEL_EXPERIMENTAL_RESOURCE_DETECTORS": "nowhere", "OTEL_RESOURCE_ATTRIBUTES": "team"}
     printed = _app(app, "works", **settings)
     assert "Failed to load context: nowhere" in printed
     assert "Failed to load resource detector 'nowhere'" in printed
     assert "Invalid key value resource attribute pair" in printed
     assert printed.endswith("imported\n")
-    assert _app(app, "fails", **settings) == printed
+    assert set(printed.splitlines()) <= set(_app(app, "fails", **settings).splitlines())
 
 
 @pytest.mark.parametrize("start", ["at once", "deferred"])

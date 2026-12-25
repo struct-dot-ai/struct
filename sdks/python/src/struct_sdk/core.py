@@ -81,7 +81,6 @@ from requests.adapters import HTTPAdapter
 
 from struct_sdk._fork_safe_http import fork_safe_session
 from struct_sdk._logging import contain as _contain
-from struct_sdk._logging import detecting_resource as _detecting_resource
 from struct_sdk._logging import in_struct_export as _in_struct_export
 from struct_sdk._logging import own_logger
 from struct_sdk._otel_logs import (
@@ -1436,17 +1435,21 @@ def _build_resource(
         )
         if value is not None
     }
-    with _detecting_resource():
-        resource = Resource.create(explicit)
-    detected = {key: value for key, value in _detected_attributes().items() if key not in resource.attributes}
+    resource = Resource.create(explicit)
+    # OpenTelemetry read the environment on a thread of its own, where an error in the app's logging
+    # isn't contained and loses the values. Its reports would be repeated here, so they go to DEBUG.
+    with _struct_export_scope():
+        given = OTELResourceDetector().detect().attributes
+    found = {**_detected_attributes(), **given}
+    detected = {key: value for key, value in found.items() if key not in resource.attributes}
     if detected:
         resource = Resource(detected).merge(resource)
     attributes = resource.attributes
     defaults: dict[str, Any] = {}
-    # Resource.create fills a missing name with OpenTelemetry's "unknown_service";
-    # only a name nobody gave is replaced.
-    if not service_name and "service.name" not in OTELResourceDetector().detect().attributes:
-        defaults["service.name"] = "default-agent"
+    # Resource.create fills a missing name with OpenTelemetry's "unknown_service".
+    name = given.get("service.name")
+    if not service_name and (name is None or name and str(attributes["service.name"]).startswith("unknown_service")):
+        defaults["service.name"] = name or "default-agent"
     if "service.version" not in attributes:
         defaults["service.version"] = "0.0.0"
     # Either key fills the other, and an empty one counts as missing, as conditions read it;
