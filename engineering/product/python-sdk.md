@@ -74,11 +74,19 @@ messages. Everywhere else, such as on another thread at that moment or in a chil
 exceptions reach the application as usual. Let control exceptions such as `KeyboardInterrupt` and
 `SystemExit` through: a handler that raises `SystemExit` on a Struct thread still ends that thread.
 
+One of those other threads is OpenTelemetry's: it reads `OTEL_SERVICE_NAME` and
+`OTEL_RESOURCE_ATTRIBUTES` there while Struct starts. If a handler raises on its warning about a
+wrong value, Struct starts without what the two variables say.
+
 Log Struct's own messages only through `own_logger`, which contains an error in any part of the
 application's logging. On OpenTelemetry's and urllib3's loggers, contain errors with a logging
-filter that runs the application's filters and handlers itself. Don't replace a logger's class or its
-functions. If the application replaces one, such as a logger's `handle`, or the record factory, with
-code that raises on its own on one of these loggers, Struct doesn't contain that.
+filter that runs the application's filters and handlers itself. Each export, collection and poll
+puts that filter back in first place if the application has put one before it. Don't replace a
+logger's class or its functions. If the application replaces one, such as a logger's `handle`, or
+the record factory, with code that raises on its own on one of these loggers, Struct doesn't contain
+that. If a `filter` or `handle` of its own there can still change or reject a record that the filters
+accepted, only that code decides what a handler gets. Leave out what such a logger says about
+Struct's own requests, and let its other records through without containing errors.
 
 Logging that works must give the application what it would without this containment: each record
 once, through the logger that made it, and with the code that logged it still in its place on the

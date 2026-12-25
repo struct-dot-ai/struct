@@ -215,26 +215,30 @@ def test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry
     assert ingest.answered == [503, 200]
 
 
-def test_a_log_handler_that_raises_is_contained_when_the_app_has_its_own_handle_on_urllib3s_logger(
-    scripted: Callable[..., _ScriptedIngest], monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
+@pytest.mark.parametrize("part", ["handle", "filter", "filters"])
+def test_an_error_is_contained_whatever_the_app_puts_on_urllib3s_logger_after_an_export(
+    part: str, scripted: Callable[..., _ScriptedIngest], monkeypatch: pytest.MonkeyPatch,
+    failing_log_handler: Callable[..., None],
 ) -> None:
-    """Also when the app puts it there after an export and adds no logger. It gets every record once.
-    Outside Struct's exports a log handler that raises still raises."""
+    """Its own ``handle``, its own ``filter`` method, or a filter that raises before Struct's. The app adds
+    no logger. Each part gets every record once, and outside Struct's exports the error is the app's."""
     http, seen = logging.getLogger("urllib3.connectionpool"), []
 
-    def handle(record: logging.LogRecord) -> None:
+    def own(record: logging.LogRecord) -> Any:
         seen.append(record.getMessage())
-        logging.Logger.handle(http, record)
+        if part == "filters":
+            raise RuntimeError("the app's log filter failed")
+        return getattr(logging.Logger, part)(http, record)
 
     assert _export("traces", scripted("ok").endpoint)[0]
-    monkeypatch.setattr(http, "handle", handle)
+    monkeypatch.setitem(vars(http), part, [own, *http.filters] if part == "filters" else own)
     failing_log_handler(None)
     ingest = scripted("503:0", "ok")
 
     assert _export("traces", ingest.endpoint)[0]
     assert ingest.answered == [503, 200]
     assert sum("POST" in message for message in seen) == 2
-    with pytest.raises(RuntimeError, match="the app's log handler failed"):
+    with pytest.raises(RuntimeError, match="the app's log (handler|filter) failed"):
         http.debug("a request of the app's own")
 
 

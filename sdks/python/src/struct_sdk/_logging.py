@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import logging
+import sys
 from collections.abc import Generator
 from typing import Any, Optional, cast
 
@@ -19,17 +20,7 @@ from typing import Any, Optional, cast
 in_struct_export: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
     "struct_sdk_in_struct_export", default=None
 )
-
-# Where OpenTelemetry's batch processors report a full queue, by release.
-_BATCH_PROCESSOR_LOGGERS = (
-    "opentelemetry.sdk._shared_internal",
-    "opentelemetry.sdk.trace.export",
-    "opentelemetry.sdk._logs._internal.export",
-    "opentelemetry.sdk.logs._internal.export",
-)
-# Where the metrics SDK reports a collection: a callback that raised, a reader
-# shut down twice or never registered.
-_METRICS_SDK_LOGGERS = "opentelemetry.sdk.metrics"
+_LOGGINGS_FILE = logging.addLevelName.__code__.co_filename
 
 
 def _part_of_logging(function: Any) -> Any:
@@ -37,7 +28,7 @@ def _part_of_logging(function: Any) -> Any:
     between the code that logged and the app's handlers. Python finds that code by skipping logging's
     own frames, and so do handlers that look for it themselves, such as the one in loguru's guide."""
     with contextlib.suppress(Exception):  # Nuitka, for one, lets nobody replace a function's code.
-        function.__code__ = function.__code__.replace(co_filename=logging.addLevelName.__code__.co_filename)
+        function.__code__ = function.__code__.replace(co_filename=_LOGGINGS_FILE)
     return function
 
 
@@ -82,19 +73,13 @@ class _StructExportDiagnostics(logging.Filter):
 
     Struct's exporters log retries at WARNING and dropped batches at ERROR into the host's logs, and
     OpenTelemetry's metrics SDK logs an ERROR for a host callback that raises while Struct's reader
-    collects. Those faults are already handled, so these records move to DEBUG under struct_sdk; those
-    from the host's own exporters and readers pass through."""
+    collects. Those faults are already handled, so records from a logger with ``moved_as`` move to
+    DEBUG under struct_sdk; those from the host's own exporters and readers pass through."""
 
-    def __init__(self, source: logging.Logger) -> None:
+    def __init__(self, source: logging.Logger, moved_as: Optional[str]) -> None:
         super().__init__()
-        self._source = source  # A record's name can be another: the app's record factory sets it.
-        self._moved_as: Optional[str] = None
-        if source.name.startswith(_METRICS_SDK_LOGGERS):
-            self._moved_as = "OpenTelemetry metrics"
-        elif source.name == "opentelemetry.sdk.resources":
-            self._moved_as = "OpenTelemetry resource"
-        elif source.name.startswith("opentelemetry.exporter") or source.name in _BATCH_PROCESSOR_LOGGERS:
-            self._moved_as = "OTLP exporter"
+        self.source = source  # A record's name can be another: the app's record factory sets it.
+        self._moved_as = moved_as
         self._reported = False
 
     @_part_of_logging
@@ -102,18 +87,25 @@ class _StructExportDiagnostics(logging.Filter):
         moves = in_struct_export.get()
         if moves is None:
             return True
+        moved_as = moves and self._moved_as
+        asked = sys._getframe(2).f_code  # What called the logger's ``filter``, which called this.
+        route = (asked.co_filename, asked.co_name, getattr(self.source.filter, "__func__", None))
+        if not moved_as and route != (_LOGGINGS_FILE, "handle", logging.Filterer.filter):
+            # A ``filter`` or ``handle`` of the app's own comes before the handlers. It may yet change or reject
+            # the record, so none can have it now. A record about Struct's requests goes to none at all.
+            return not moves
         token = in_struct_export.set(None)  # The app's handlers aren't Struct's work.
         try:
             others = logging.Filterer()
-            others.filters = self._source.filters[self._source.filters.index(self) + 1 :]
+            others.filters = self.source.filters[self.source.filters.index(self) + 1 :]
             kept = others.filter(record)
             if isinstance(kept, logging.LogRecord):  # From Python 3.12 a filter can replace it.
                 record = kept
-            if kept and moves and self._moved_as:
+            if kept and moved_as:
                 self._move(record)
             elif kept:
                 # Not Logger.handle: Python 3.13.4 and 3.13.5 ignore a call inside another one.
-                self._source.callHandlers(record)
+                self.source.callHandlers(record)
         except Exception:
             self._report()
         finally:
@@ -125,13 +117,25 @@ class _StructExportDiagnostics(logging.Filter):
 
     def _report(self) -> None:
         first, self._reported = not self._reported, True
-        _logger.debug("Struct SDK suppressed a logging error on %s", self._source.name, exc_info=first)
+        _logger.debug("Struct SDK suppressed a logging error on %s", self.source.name, exc_info=first)
 
 
-def contain(source: logging.Logger) -> None:
-    """Put the filter on ``source``, before any of the app's."""
-    if not any(isinstance(each, _StructExportDiagnostics) for each in source.filters):
-        source.filters.insert(0, _StructExportDiagnostics(source))
+_contained_by: dict[int, _StructExportDiagnostics] = {}  # By the logger's id: a filter keeps its logger.
+
+
+def contain(source: logging.Logger, moved_as: Optional[str] = None) -> None:
+    """Put the filter on ``source``, before any of the app's, or back there."""
+    own = _contained_by.setdefault(id(source), _StructExportDiagnostics(source, moved_as))
+    if own not in source.filters:
+        source.filters.insert(0, own)
+    elif at := source.filters.index(own):
+        # In one step: another thread going through the list then skips no filter of the app's.
+        source.filters[: at + 1] = [own, *source.filters[:at]]
+
+
+def displaced() -> bool:
+    """Whether the app has put a filter of its own before one of these, or taken one off."""
+    return any([own.source.filters[:1] != [own] for own in list(_contained_by.values())])
 
 
 @contextlib.contextmanager

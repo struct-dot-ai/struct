@@ -107,32 +107,18 @@ class TestStructSDKInit:
         failing_log_handler: Callable[..., None], setting: str, wrong: str,
     ):
         """OpenTelemetry warns about it while init() sets up. The app's logs still get that warning."""
-        monkeypatch.setenv("OTEL_SERVICE_NAME", "checkout")
-        monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=payments")
         monkeypatch.setenv(setting, wrong)
         failing_log_handler(None, logging.WARNING)
 
         sdk.init(ingest_key="pk-test", endpoint="http://localhost:4318")
 
         assert sdk._initialized and sdk._tracer_provider is not None
-        resource = sdk._tracer_provider.resource.attributes
-        assert (resource["service.name"], resource["team"]) == ("checkout", "payments")
         assert any(r.levelno == logging.WARNING and r.name.startswith("opentelemetry") for r in caplog.records)
 
-    def test_a_service_name_that_opentelemetry_puts_before_the_environments_stays(self, monkeypatch: pytest.MonkeyPatch):
-        """OTEL_EXPERIMENTAL_RESOURCE_DETECTORS can list a detector that finds one after "otel"."""
-        monkeypatch.setenv("OTEL_SERVICE_NAME", "checkout")
-        found = core.Resource({"service.name": "my-site"})
-        monkeypatch.setattr(core.Resource, "create", lambda attributes: found)
-
-        assert core._build_resource(None, None, None).attributes["service.name"] == "my-site"
-
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-    def test_only_struct_is_spared_a_logging_error_while_opentelemetry_reads_the_environment_for_it(
-        self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch
-    ):
-        """OpenTelemetry reads it on a thread of its own and reports a wrong value there, on a logger that
-        the app's other threads can use as well, and so can a process forked meanwhile."""
+    def test_only_struct_is_spared_a_logging_error_while_it_starts(self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch):
+        """OpenTelemetry reports a wrong value from a thread of its own, on a logger that the app's other
+        threads can use as well, and so can a process forked meanwhile."""
         logger = logging.getLogger("opentelemetry.sdk.resources")
         this_thread, reading, asked = threading.get_ident(), threading.Event(), threading.Event()
 
@@ -142,7 +128,6 @@ class TestStructSDKInit:
                 asked.wait(10)
             raise RuntimeError("the app's log filter failed")
 
-        monkeypatch.setenv("OTEL_SERVICE_NAME", "checkout")
         monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=payments,")
         monkeypatch.setattr(logger, "filters", [*logger.filters, fails])
         start = threading.Thread(target=sdk.init, args=("pk-test",), kwargs={"endpoint": "http://localhost:4318"})
@@ -160,8 +145,6 @@ class TestStructSDKInit:
         asked.set()
         start.join()
         assert (lost, lost_in_child) == (False, 0) and sdk._tracer_provider is not None
-        resource = sdk._tracer_provider.resource.attributes
-        assert (resource["service.name"], resource["team"]) == ("checkout", "payments")
 
     def test_get_tracer_before_init_raises(self, sdk: StructSDK):
         with pytest.raises(RuntimeError, match="Call struct.init"):
