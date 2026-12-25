@@ -203,6 +203,117 @@ def _only(exporter: _Exporter) -> ReadableSpan:
     return spans[0]
 
 
+@pytest.mark.parametrize("how", ["ordinary", "streamed", "stream helper"])
+def test_a_declined_attempt_counts_under_the_model_that_answered(exporter: _Exporter, how: str) -> None:
+    """Anthropic's own totals leave out an attempt that a first model declined partway."""
+    attempt = {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    usage = {
+        "input_tokens": 11, "output_tokens": 7, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 0,
+        "output_tokens_details": {"thinking_tokens": 3},
+        "iterations": [
+            {**attempt, "type": "message", "model": "claude-first", "input_tokens": 5, "output_tokens": 2},
+            {**attempt, "type": "fallback_message", "model": "claude-second", "input_tokens": 11, "output_tokens": 7,
+             "cache_read_input_tokens": 300},
+            {**attempt, "type": "compaction", "input_tokens": 900, "output_tokens": 90},
+        ],
+    }
+    fallback = {"type": "fallback", "from": {"model": "claude-first"}, "to": {"model": "claude-second"}}
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-second", "content": [fallback],
+               "stop_reason": "end_turn", "stop_sequence": None, "usage": usage}
+    if how == "ordinary":
+        answer = httpx.Response(200, json=message)
+    else:
+        start = {**message, "model": "claude-first", "content": [], "stop_reason": None,
+                 "usage": {"input_tokens": 5, "output_tokens": 1}}
+        body = b"".join((
+            _event("message_start", {"message": start}),
+            _event("content_block_start", {"index": 0, "content_block": fallback}),
+            _event("content_block_stop", {"index": 0}),
+            _event("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": usage}),
+            _event("message_stop", {}),
+        ))
+        answer = httpx.Response(200, headers=_SSE, content=body)
+    _sdk(exporter, ContentCaptureMode.NONE)
+    http = httpx.Client(transport=httpx.MockTransport(lambda request: answer))
+    # Fallback models need the beta API.
+    messages = anthropic.Anthropic(api_key="test-not-real", http_client=http).beta.messages
+    ask: dict[str, Any] = {"model": "claude-first", "messages": _KWARGS["messages"], "max_tokens": 64}
+    counts = {"input_tokens": 5 + 11 + 300, "output_tokens": 2 + 7, "cache_read.input_tokens": 300,
+              "reasoning.output_tokens": 3}
+    if how == "stream helper":
+        with messages.stream(**ask) as events:
+            events.until_done()
+        # The helper keeps the thinking count from anthropic 0.122.0 on.
+        if getattr(events.get_final_message().usage, "output_tokens_details", None) is None:
+            del counts["reasoning.output_tokens"]
+    else:
+        result = messages.create(**ask, stream=how == "streamed")
+        if how == "streamed":
+            list(result)
+    attributes = _only(exporter).attributes or {}
+    assert attributes["gen_ai.response.model"] == "claude-second"
+    assert {key.removeprefix("gen_ai.usage."): value for key, value in attributes.items() if "usage" in key} == counts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_async", "ending"),
+    [(False, "closed"), (False, "failed"), (True, "closed"), (True, "failed"), (True, "cancelled")],
+)
+async def test_a_stream_cut_off_after_a_fallback_keeps_what_arrived(
+    sdk: StructSDK, exporter: _Exporter, is_async: bool, ending: str
+) -> None:
+    class Cancelled(_AsyncBody):
+        async def __aiter__(self) -> Any:
+            async for chunk in super().__aiter__():
+                yield chunk
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+
+    fallback = {"type": "fallback", "from": {"model": "claude-first"}, "to": {"model": "claude-second"}}
+    events = [
+        _event("message_start", {"message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-first", "content": [],
+            "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": 5, "output_tokens": 2, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 4},
+        }}),
+        _event("content_block_start", {"index": 0, "content_block": fallback}),
+        _event("content_block_stop", {"index": 0}),
+    ]
+    if ending == "cancelled":
+        body: Any = Cancelled(events)
+    else:
+        body = (_AsyncBody if is_async else _SyncBody)([*events, b""], fail_after=3 if ending == "failed" else None)
+    stream = _create_over(sdk, body)(**_KWARGS)
+    received = []
+    try:
+        if is_async:
+            stream = await stream
+            async for event in stream:
+                received.append(event.type)
+                if ending == "closed" and len(received) == 3:
+                    await stream.close()
+        else:
+            for event in stream:
+                received.append(event.type)
+                if ending == "closed" and len(received) == 3:
+                    stream.close()
+    except (httpx.ReadError, asyncio.CancelledError) as error:
+        failure = type(error).__name__
+    else:
+        failure = None
+
+    assert received == ["message_start", "content_block_start", "content_block_stop"]
+    assert failure == {"closed": None, "failed": "ReadError", "cancelled": "CancelledError"}[ending]
+    assert body.closes == 1
+    attributes = _only(exporter).attributes or {}
+    assert attributes.get("error.type") == failure
+    assert attributes["gen_ai.response.model"] == "claude-second"
+    assert {key.removeprefix("gen_ai.usage."): value for key, value in attributes.items() if "usage" in key} == {
+        "input_tokens": 5 + 20 + 4, "output_tokens": 2, "cache_read.input_tokens": 20, "cache_creation.input_tokens": 4,
+    }
+
+
 def _assert_full_response(span: ReadableSpan) -> None:
     a = span.attributes or {}
     assert span.kind == SpanKind.CLIENT

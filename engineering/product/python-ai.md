@@ -142,9 +142,25 @@ uncached tokens plus 300 read from cache and 40 written total 360. OpenAI alread
 cached count. Keep reasoning as a subcount of output, adding it to xAI Chat Completions totals that
 exclude it.
 
-See the test `test_early_break_then_close_ends_once_with_what_arrived`.
+When an Anthropic model declines a request and a fallback model answers, the main counts cover only
+the model that answered. Where the answer has `usage.iterations`, add up every `message` and
+`fallback_message` entry instead, under the name of the model that answered. A stream that is
+declined partway starts with the other model's name, and its `fallback` block gives this one. If it
+is cut off after that, keep this name and the counts that arrived. A cost worked out from the sum is
+an estimate, because Anthropic doesn't bill every declined attempt and the models' prices can differ.
+
+Anthropic's own stream helpers limit this. The regular `messages.stream()` drops the list, so its
+calls keep the answering model's counts under the name of the model that declined. Both `stream()`
+helpers drop thinking tokens, a subcount of the output, before `anthropic` 0.122.0.
+
+See the tests `test_early_break_then_close_ends_once_with_what_arrived`,
+`test_a_declined_attempt_counts_under_the_model_that_answered`,
+`test_a_stream_cut_off_after_a_fallback_keeps_what_arrived` and
+`test_an_anthropic_call_counts_a_declined_attempt_in_its_one_span`.
 
 Verified by: [test_anthropic_raw_stream.py](../../sdks/python/tests/test_anthropic_raw_stream.py)
+
+Verified by: [test_ag2.py](../../sdks/python/tests/test_ag2.py)
 
 ## SDK-PY-18 — Claude Agent telemetry environment
 
