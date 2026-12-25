@@ -12,12 +12,10 @@ these tests don't need a live LangGraph to verify it — they just pass UUIDs.
 
 from __future__ import annotations
 
-import contextvars
 import threading
 import types
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Sequence
+from typing import Any, Sequence
 from unittest.mock import MagicMock
 
 import pytest
@@ -888,9 +886,12 @@ class TestRetriever:
 # ---------------------------------------------------------------------------
 
 
-def _on_another_thread(check: Callable[[], bool]) -> bool:
+def _on_another_thread(check: Any) -> bool:
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
     with ThreadPoolExecutor(1) as pool:
-        return pool.submit(contextvars.copy_context().run, check).result()
+        return pool.submit(copy_context().run, check).result()
 
 
 class TestChatSuppression:
@@ -907,11 +908,13 @@ class TestChatSuppression:
     def test_a_call_on_another_thread_is_the_models_until_every_prompt_has_ended(
         self, handler: StructCallbackHandler
     ) -> None:
+        from contextvars import copy_context
+
         from struct_sdk.core import is_genai_suppressed
         first, last = uuid.uuid4(), uuid.uuid4()
         for run in (first, last):
             handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run)
-        during = contextvars.copy_context()
+        during = copy_context()
         assert during.run(_on_another_thread, is_genai_suppressed) is True
         handler.on_llm_end(_fake_llm_response("hi"), run_id=last)
         assert during.run(_on_another_thread, is_genai_suppressed) is True

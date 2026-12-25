@@ -1094,14 +1094,13 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         # Attach the OTel suppression key so any provider-SDK instrumentation
         # (anthropic, etc.) running under LangChain skips creating a duplicate
         # span — the handler already owns the ``chat <model>`` span.
-        # The token is saved on the RunState so on_llm_end / on_llm_error can
-        # detach it via reset_genai().
+        # Nothing detaches it: a stream can end in another context, or after a later
+        # call has started in this one, and its ``_ModelCall`` knows when it is over.
         from struct_sdk.core import suppress_genai_token
-        enrich_token = None
         try:
-            enrich_token = suppress_genai_token(owner=_ModelCall(self._runs, key))
+            suppress_genai_token(owner=_ModelCall(self._runs, key))
         except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
-            enrich_token = None
+            pass
 
         self._runs[key] = _RunState(
             span=span,
@@ -1110,7 +1109,6 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
             nearest_agent_session_id=self._inherited_agent_session_id(parent_key),
             nearest_agent_span=self._inherited_agent_span(parent_key),
             kind="llm",
-            enrich_token=enrich_token,
             forced_tool_name=_forced_tool_name(invocation),
         )
 
@@ -1144,28 +1142,12 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         parent_run_id: Optional[UUID] = None,
         **kwargs: Any,
     ) -> None:
-        from struct_sdk.core import _safe, reset_genai
+        from struct_sdk.core import _safe
 
         r = self._runs.pop(str(run_id), None)
         if not r or not r.span:
-            # Even if the span was never created (telemetry-disabled fallback),
-            # we still need to detach the suppression token so it doesn't
-            # leak into the next operation in this task.
-            if r is not None and r.enrich_token is not None:
-                _safe(
-                    lambda: reset_genai(r.enrich_token),
-                    site="langchain.on_llm_end.reset_suppress",
-                )
             return
         span = r.span
-
-        # Detach the OTel suppression key BEFORE ending the span so the
-        # provider-SDK window is cleanly closed before we finalize the span.
-        if r.enrich_token is not None:
-            _safe(
-                lambda: reset_genai(r.enrich_token),
-                site="langchain.on_llm_end.reset_suppress",
-            )
 
         def set_response_attrs() -> None:
             generations = getattr(response, "generations", None) or []
@@ -1224,20 +1206,10 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         parent_run_id: Optional[UUID] = None,
         **kwargs: Any,
     ) -> None:
-        from struct_sdk.core import _safe, reset_genai
+        from struct_sdk.core import _safe
 
         r = self._runs.pop(str(run_id), None)
-        if not r:
-            return
-        # Always detach the suppression token, even when there's no span —
-        # leaving it attached would suppress the provider's span for the next
-        # operation in this task.
-        if r.enrich_token is not None:
-            _safe(
-                lambda: reset_genai(r.enrich_token),
-                site="langchain.on_llm_error.reset_suppress",
-            )
-        if not r.span:
+        if not r or not r.span:
             return
         span = r.span
         _safe(lambda: _record_error(span, error, self._sdk),
@@ -1686,12 +1658,6 @@ class _RunState:
         "nearest_agent_session_id",
         "nearest_agent_span",
         "kind",
-        # Only set on LLM / chat runs. Holds the OTel context token returned
-        # by ``suppress_genai_token()`` so on_llm_end / on_llm_error can
-        # detach it via ``reset_genai()``. The suppression key tells
-        # provider-SDK instrumentations (anthropic, openai, etc.)
-        # "a framework layer owns the chat span — skip creating a duplicate."
-        "enrich_token",
         # On chat runs: the tool name a forced ``tool_choice`` pins (i.e.
         # ``with_structured_output``). A tool_call matching it is structured
         # output, not an agentic tool call. See _forced_tool_name.
@@ -1713,7 +1679,6 @@ class _RunState:
         nearest_agent_session_id: Optional[str],
         nearest_agent_span: Optional[trace.Span],
         kind: str,
-        enrich_token: Any = None,
         forced_tool_name: Optional[str] = None,
         context_token: Any = None,
     ) -> None:
@@ -1723,7 +1688,6 @@ class _RunState:
         self.nearest_agent_session_id = nearest_agent_session_id
         self.nearest_agent_span = nearest_agent_span
         self.kind = kind
-        self.enrich_token = enrich_token
         self.forced_tool_name = forced_tool_name
         self.context_token = context_token
 

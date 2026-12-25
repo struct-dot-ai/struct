@@ -29,6 +29,8 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langgraph.graph import END, START, MessagesState, StateGraph
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -198,6 +200,34 @@ class _ChatThatContinuesInAThread(_ChatThatContinues):
     """Streams only synchronously, so LangChain's async API runs it in threads."""
 
     _astream = BaseChatModel._astream
+
+
+class _Worker:
+    """A background task that makes every request it is asked for, until it is cancelled."""
+
+    def __init__(self, ask: Callable[..., Awaitable[Any]]) -> None:
+        self.jobs: asyncio.Queue[Any] = asyncio.Queue()
+        self.task = asyncio.create_task(self._work(ask))
+
+    async def _work(self, ask: Callable[..., Awaitable[Any]]) -> None:
+        while True:
+            reply, model = await self.jobs.get()
+            reply.set_result(await ask(model))
+
+    async def ask(self, model: str) -> Any:
+        reply = asyncio.get_running_loop().create_future()
+        self.jobs.put_nowait((reply, model))
+        return await reply
+
+
+class _ChatWithAWorker(_Chat):
+    """Makes every request on one background task, which its first call starts."""
+
+    worker: Any = None
+
+    async def _aask(self, messages: Any, **more: Any) -> Any:
+        self.worker = self.worker or _Worker(self.provider.aask)
+        return await self.worker.ask(messages[0].content)
 
 
 class _App:
@@ -581,3 +611,86 @@ async def test_a_second_request_in_a_streamed_answer_is_langchains(
     assert _recorded(span_exporter) == {"langchain": 1, "direct": asked_for.count("direct")}
     tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in span_exporter.get_finished_spans()]
     assert sum(tokens) == 10 * len(asked_for)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends_first", [0, 1])
+@pytest.mark.parametrize("chat", [_ChatThatContinues, _ChatThatContinuesOnItsOwnThreads])
+@pytest.mark.parametrize("how", ["stream", "astream"])
+async def test_two_streamed_answers_at_once_are_two_calls(
+    app: _App, span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture, how: str, chat: Any, ends_first: int
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    answers = [getattr(app.langchain(chat), how)("hi") for _ in range(2)]
+    for answer in answers:
+        await anext(answer) if how == "astream" else next(answer)
+    for answer in (answers[ends_first], answers[1 - ends_first]):
+        if how == "astream":
+            async for _ in answer:
+                pass
+            await app.direct()
+        else:
+            list(answer)
+            app.direct_sync()
+
+    assert Counter(app.provider.asked_for) == {"hi": 4, "direct": 2}
+    assert _recorded(span_exporter) == {"langchain": 2, "direct": 2}
+    tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in span_exporter.get_finished_spans()]
+    assert sorted(tokens) == [10, 10, 20, 20]
+    assert [r.getMessage() for r in caplog.records if "Failed to detach context" in r.getMessage()] == []
+
+
+def test_a_streamed_answer_can_end_where_it_did_not_start(
+    app: _App, span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+
+    # A web framework can read each piece of an ordinary stream on another thread.
+    pieces = app.langchain().stream("hi")
+    with ThreadPoolExecutor(1) as pool:
+        while pool.submit(contextvars.copy_context().run, next, pieces, None).result() is not None:
+            pass
+
+    with TracerProvider().get_tracer("app").start_as_current_span("step"):
+        pieces = app.langchain().stream("hi")
+        next(pieces)
+    list(pieces)
+    assert trace.get_current_span() is trace.INVALID_SPAN
+
+    assert _recorded(span_exporter) == {"langchain": 2}
+    assert [r.getMessage() for r in caplog.records if "Failed to detach context" in r.getMessage()] == []
+
+
+# --- a task that outlives the call it was started in -------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_apps_own_worker_is_recorded_once_that_call_has_ended(
+    app: _App, span_exporter: InMemorySpanExporter
+) -> None:
+    pieces = app.langchain().astream("hi")
+    await anext(pieces)
+    worker = _Worker(app.provider.aask)
+    async for _ in pieces:
+        pass
+    await worker.ask("direct")
+    await app.langchain().ainvoke("hi")
+    await worker.ask("direct")
+    worker.task.cancel()
+
+    assert _recorded(span_exporter) == {"langchain": 2, "direct": 2}
+
+
+@pytest.mark.asyncio
+async def test_a_models_own_worker_has_spans_of_its_own_once_that_call_has_ended(
+    app: _App, span_exporter: InMemorySpanExporter
+) -> None:
+    # The exception in SDK-PY-10: nothing tells this worker apart from an app's.
+    model = app.langchain(_ChatWithAWorker)
+    await model.ainvoke("hi")
+    assert _recorded(span_exporter) == {"langchain": 1}
+
+    await model.ainvoke("hi")
+    model.worker.task.cancel()
+
+    assert _recorded(span_exporter) == {"langchain": 2, "hi": 1}
