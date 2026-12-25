@@ -5,10 +5,12 @@
  * takes effect in the next such call. What it captures and refuses goes into the worker's block.
  */
 import { SDK_VERSION } from '../../version.js';
-import { Core, TOKEN_SPAN } from './core/core.js';
+import { loadTraceContext } from '../load-local.js';
+import type { OwnOptions } from '../worker-threads.js';
+import { Core, TOKEN_SPAN, type TraceContextReader } from './core/core.js';
 import type { Redaction } from './core/redaction.js';
 import type { ClockSample } from './core/temporary.js';
-import { saved, setItems, toJson, utf8, viewLength } from './primordials.js';
+import { append, saved, setItems, toJson, utf8, viewLength } from './primordials.js';
 import { incarnationOf, type ModuleRecord, newEpoch, ObservationsRuntime, type Package } from './runtime.js';
 import type { WorkerLink } from './worker-link.js';
 import { type Block, CALLS, MAX_FAULTS, PAIRS, type Publication, SPAN_BYTES, START_BYTES } from './worker-memory.js';
@@ -18,27 +20,37 @@ import { RecordWriter } from './worker-records.js';
 const COPY_ATTEMPTS = 10;
 const NO_CORE = { noCore: true };
 const NOT_TAKEN = { notTaken: true };
+/** Where every copy of `@opentelemetry/api` in the thread keeps what the app registered with it. */
+const OTEL_API = Symbol.for('opentelemetry.js.api.1');
 
 export class WorkerRuntime extends ObservationsRuntime {
   private readonly records: RecordWriter;
-  /** The publication this captures by, and whether a later one couldn't be taken. */
+  /** The publication this captures by, what `struct.init()` in this worker had asked for then, and whether later ones couldn't be taken. */
   private version = 0;
+  private own: OwnOptions | undefined;
   private failed = false;
   /** What the core masks, as JSON. */
   private masks = '';
+  /** The active span's context. There is none until the app registers with OpenTelemetry, so its API loads only then. */
+  private readonly readActive: TraceContextReader = () => {
+    if (!(OTEL_API in globalThis)) return null;
+    this.readTrace = loadTraceContext().activeTraceContext;
+    return this.readTrace();
+  };
+  private readTrace: TraceContextReader = this.readActive;
   /** Async endings the reaction cap refused, as far as counted. */
   private capped = 0;
 
   constructor(private readonly link: WorkerLink, private readonly block: Block) {
     super({
-      traceContext: () => null,
+      traceContext: () => this.readTrace(),
       sdkVersion: SDK_VERSION,
       // Nothing is polled, sent or reported from here.
       apiUrl: '', apiKey: '', endpoint: '', service: '', environment: '', resource: [], logger: () => undefined,
     });
     const { memory } = link;
     this.records = new RecordWriter(block, () => memory.callMain());
-    const core = new Core(() => null, newEpoch() * TOKEN_SPAN);
+    const core = new Core(() => this.readTrace(), newEpoch() * TOKEN_SPAN);
     core.passOn = this.records;
     core.room = { hold: (kind, total, limit) => memory.hold(block, kind, total, limit) };
     if (core.configure({ resource: [] }) !== null) throw NO_CORE;
@@ -84,9 +96,9 @@ export class WorkerRuntime extends ObservationsRuntime {
   /** Catches up with the main thread. */
   private look(): void {
     try {
-      const { memory } = this.link;
+      const { memory, threads } = this.link;
       const polled = memory.renew(this.freshness);
-      if (memory.version() !== this.version && (polled || !this.failed)) this.update();
+      if ((memory.version() !== this.version || threads.own !== this.own) && (polled || !this.failed)) this.update();
       if (polled) this.renewed();
     } catch {
       // What is bound may be what was just turned off. So this captures nothing, as with stale
@@ -97,22 +109,25 @@ export class WorkerRuntime extends ObservationsRuntime {
     }
   }
 
-  /** Captures by the last publication. */
+  /** Captures by the last publication, and by what `struct.init()` in this worker asked for. */
   private update(): void {
-    const { memory } = this.link;
+    const { memory, threads } = this.link;
+    const own = threads.own;
     let version = 0, next: Publication | undefined;
     for (let i = 0; i < COPY_ATTEMPTS && next === undefined; i++) {
       version = memory.version();
       next = memory.published(version);
     }
     if (next === undefined) throw NOT_TAKEN;
-    if (viewLength(next.payload) === 0) {
+    this.readTrace = own?.traceContext === undefined ? this.readActive : loadTraceContext().hostTraceContext(own.traceContext);
+    if (viewLength(next.payload) === 0 || own?.off === true) {
       this.capturing = false;
       this.configApplied = false;
       this.lastPackage = undefined;
       this.unbindAll();
     } else {
-      const { started, redaction } = saved.parseJson(utf8(next.extras)) as { started: ClockSample | null; redaction?: Redaction };
+      const extras = saved.parseJson(utf8(next.extras)) as { started: ClockSample | null; redaction?: Redaction };
+      const redaction = joined(extras.redaction, own?.redaction);
       const masks = redaction === undefined ? '' : toJson(redaction);
       if (masks !== this.masks) {
         // Bindings keep what they were compiled with, so all of them go first.
@@ -120,9 +135,10 @@ export class WorkerRuntime extends ObservationsRuntime {
         this.core?.setRedaction(redaction);
         this.masks = masks;
       }
-      this.install({ descriptor: next.descriptor, payload: next.payload, requestStarted: started });
+      this.install({ descriptor: next.descriptor, payload: next.payload, requestStarted: extras.started });
     }
     this.version = version;
+    this.own = own;
     this.failed = false;
   }
 
@@ -207,4 +223,14 @@ export class WorkerRuntime extends ObservationsRuntime {
 
 export function startWorkerRuntime(link: WorkerLink, block: Block): WorkerRuntime {
   return new WorkerRuntime(link, block);
+}
+
+/** The fields either list masks. Null, with which nothing is captured, when either can't be used. */
+function joined(a: Redaction | undefined, b: Redaction | undefined): Redaction | undefined {
+  if (a === undefined || b === undefined) return a === undefined ? b : a;
+  if (a === null || b === null) return null;
+  const all: string[] = [];
+  for (let i = 0; i < a.length; i++) append(all, a[i]);
+  for (let i = 0; i < b.length; i++) append(all, b[i]);
+  return all;
 }

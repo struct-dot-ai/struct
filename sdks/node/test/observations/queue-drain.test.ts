@@ -23,10 +23,11 @@ import { Health } from '../../src/observations/runtime/health.js';
 import { nodeHttp, type HttpResponse } from '../../src/observations/runtime/http.js';
 import { startObservations } from '../../src/observations/runtime/index.js';
 import { type ModuleRecord, RUNTIME_SYMBOL, type ObservationsRuntime } from '../../src/observations/runtime/runtime.js';
-import { MESSAGE_HEAD_BYTES, MODULE, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
+import { WorkerLink } from '../../src/observations/runtime/worker-link.js';
+import { type Block, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
 import { RecordWriter } from '../../src/observations/runtime/worker-records.js';
 import type { Workers } from '../../src/observations/runtime/workers.js';
-import { BLOCK_BYTES, connectThreads, CONTROL_BYTES, freeBlock, peekThreads } from '../../src/observations/worker-threads.js';
+import { BLOCK_BYTES, CONTROL_BYTES, freeBlock, peekThreads } from '../../src/observations/worker-threads.js';
 import { OtlpSink, decodeLogs, itemsOf } from '../helpers/otlp-sink.js';
 import { cleanupHarness, compile, configPackage, decodeAll, ENVIRONMENT, fakeApi, healthLogger, type ObservationEntry, SERVICE } from './runtime-harness.js';
 import { evaluate, guard } from './transform-harness.js';
@@ -72,16 +73,6 @@ const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 const until = (done: () => boolean) => vi.waitUntil(done, { timeout: 5_000, interval: 1 });
 const compressed = (delivery: Delivery) => Reflect.get(delivery, 'compressingBytes') === 0;
 
-/** Tells the main thread that a worker thread loaded a module with these functions. */
-function moduleMessage(id: string, sites: ModuleRecord['sites']): Buffer {
-  const listing = JSON.stringify([file, sites.map(({ symbol, line, params, async, kind }) => [symbol, line, params, async, kind]), []]);
-  const message = Buffer.concat([Buffer.alloc(MESSAGE_HEAD_BYTES + 8), Buffer.from(id), Buffer.from(listing)]);
-  message[0] = MODULE;
-  message.writeUInt32LE(message.length, 1);
-  message.writeUInt32LE(Buffer.byteLength(id), MESSAGE_HEAD_BYTES + 4);
-  return message;
-}
-
 async function fixture(body: unknown = SMALL, receive: (events: () => number[]) => HttpResponse | Promise<HttpResponse> = () => answer(202), others = {}) {
   const records = compile(Object.entries({ queue: body, ...others }).map(([observation, definition]) => ({ observation, definition })));
   const outputs = Object.fromEntries(records.flatMap(({ observation, record }) =>
@@ -96,7 +87,6 @@ async function fixture(body: unknown = SMALL, receive: (events: () => number[]) 
   const eventsOf = (batch: Buffer) => decodeAll(batch, records).events.map((event) => Number(event.fields.n.int));
   const accepted: Buffer[] = [];
   const health = healthLogger();
-  connectThreads();
   const { runtime } = startObservations({
     apiKey: 'sk-runtime-test', apiUrl: api.url, endpoint: api.url, service: SERVICE, environment: ENVIRONMENT,
     resource: { 'service.name': SERVICE }, sdkVersion: '0.0.0-dev.1', logger: () => health.logger, env: {}, random: () => 0.5, intervalMs: 60_000,
@@ -136,10 +126,11 @@ async function fixture(body: unknown = SMALL, receive: (events: () => number[]) 
     /** What captures in a worker thread, here in this one: that waits in shared memory until the runtime reads it. */
     worker: (thread: number, module = '@acme/agent/' + file, untold = 0, told = true) => {
       const { sites } = (Reflect.get(runtime, 'modules') as ModuleRecord[])[0];
-      const block = new WorkerMemory(threads).claim(thread)!, core = new Core(() => null);
-      const message = moduleMessage(module, sites);
-      block.announce(1 + untold);
-      if (told) block.write(message, message.length);
+      const link = new WorkerLink(threads, thread), core = new Core(() => null);
+      if (!told) Reflect.set(link, 'tell', () => undefined);
+      link.module(module, file, sites, []);
+      const block = Reflect.get(link, 'block') as Block;
+      block.announce(untold);
       core.passOn = new RecordWriter(block);
       expect(core.configure({ resource: [] })).toBeNull();
       const loaded = core.registerModule(module, { sites });

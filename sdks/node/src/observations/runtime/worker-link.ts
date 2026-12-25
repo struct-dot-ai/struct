@@ -57,6 +57,7 @@ export class WorkerLink {
 
   constructor(readonly threads: Threads, private readonly thread: number = threadId) {
     this.memory = new WorkerMemory(threads);
+    threads.wake = () => this.block?.wake();
   }
 
   /** A transformed module registers (its header's call). Undefined leaves its guards dormant. */
@@ -103,10 +104,10 @@ export class WorkerLink {
   private enter(record: ModuleRecord, slots: Int32Array, index: number, self: unknown, args: unknown[]): number {
     try {
       this.tell(record, index);
-      const { memory } = this;
+      const { memory, threads } = this;
       if (this.runtime === undefined) {
         const version = memory.version();
-        const off = version === 0 || memory.faults() >= MAX_FAULTS || this.failures === LOAD_ATTEMPTS;
+        const off = version === 0 || threads.own?.off === true || memory.faults() >= MAX_FAULTS || this.failures === LOAD_ATTEMPTS;
         const named = off ? false : memory.targets(version, targetHash(record.id, record.sites[index].symbol));
         // Undefined when that publication was replaced meanwhile: the slot stays set, so the next call looks again.
         if (named === undefined) return 0;
@@ -137,7 +138,9 @@ export class WorkerLink {
    * short job may never call another.
    */
   private tell(called?: ModuleRecord, index = 0): void {
-    const { memory, untold } = this, block = this.block as Block;
+    const { memory, threads, untold } = this, block = this.block as Block;
+    // This worker's struct.init() turned Observations off: what it loads isn't captured.
+    if (threads.own?.off === true) return;
     let most = RING_BYTES / 2;
     for (let i = this.next; called !== undefined && i < this.end; i++) {
       const part = untold[i];

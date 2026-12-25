@@ -14,8 +14,8 @@ import { fileURLToPath } from 'node:url';
 const here: string = import.meta.url;
 const requireLocal = createRequire(here);
 
-/** The transform thread's entry file. */
-export const TRANSFORM_THREAD_ENTRY = fileURLToPath(new URL('./transform-thread-entry.js', here));
+/** The transform thread's entry file. Asked for when needed: a bundler may set `import.meta.url` to a path, which is no base for a URL. */
+export const transformThreadEntry = (): string => fileURLToPath(new URL('./transform-thread-entry.js', here));
 
 function load<T>(esm: () => unknown, commonJs: () => unknown): T {
   try {
@@ -31,6 +31,9 @@ export const loadTransformModule = (): typeof import('./load-transform.js') =>
 
 export const loadWorkerLink = (): typeof import('./runtime/worker-link.js') =>
   load(() => requireLocal('./runtime/worker-link.js'), () => requireLocal('../../commonjs/observations/runtime/worker-link.js'));
+
+export const loadTraceContext = (): typeof import('./runtime/trace-context.js') =>
+  load(() => requireLocal('./runtime/trace-context.js'), () => requireLocal('../../commonjs/observations/runtime/trace-context.js'));
 
 export const loadWorkerRuntime = (): typeof import('./runtime/worker-runtime.js') =>
   load(() => requireLocal('./runtime/worker-runtime.js'), () => requireLocal('../../commonjs/observations/runtime/worker-runtime.js'));

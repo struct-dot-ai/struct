@@ -465,7 +465,7 @@ What `struct.init()` creates and runs:
    - **Spans for raw responses:** in releases after `0.5.5`, Struct leaves the body unread when your app takes the raw response, including from a streamed Anthropic call. The `chat {model}` span ends when the headers arrive and has no token counts, finish reason or captured reply. It counts as a success even if your app then fails to read the body. If your app awaits the same call straight after `.asResponse()`, the span has its token counts as usual. After other work, such as a timer or a network call, it doesn't.
    - **`ai` (Vercel AI SDK 7+) with `@ai-sdk/otel`** (Node.js 22+) — registers one global `@ai-sdk/otel` integration through `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS`, emitting `invoke_agent`, `chat {model}`, and `execute_tool {name}` spans (folding step spans and top-level twins inside `struct.agent()`). Works even when `ai` is bundled. AI SDK 5 and 6 are not instrumented.
    - **`@langchain/core` and `@langchain/langgraph`** — hooks `CallbackManager.configure` / `_configureSync` to trace `BaseChatModel` (`chat {model}`), `StructuredTool` (`execute_tool {name}`), `BaseRetriever` (`retrieval {name}`), and `Pregel` graphs (`invoke_agent {name}`).
-3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, neither `serviceName` nor `environment` is an empty string (leaving one out doesn't stop Observations), an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread.
+3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, neither `serviceName` nor `environment` is an empty string (leaving one out doesn't stop Observations), an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread. In a worker thread, `struct.init()` starts no runtime of its own: [the main thread's runtime](#worker-threads) sends what the worker captures.
 4. **Manual scopes & explicit shutdown:** enables `struct.agent()` and `struct.tool()`. Starting in `0.5.3`, `struct.init()` installs **no** `beforeExit` or signal listeners — your application owns shutdown. Call `await struct.flush()` (default 2-second wait, never rejects, keeps the SDK running) before a serverless handler returns, or use Next.js `withStruct` + `enableRequestFlush` on Vercel. Call `await struct.shutdown()` (default `shutdownTimeoutMs`: `5000` ms) when the process is shutting down.
 
 ### Disable AI auto-instrumentation
@@ -710,9 +710,34 @@ The combined `@struct-ai/sdk/start` preload already installs the load-time hook.
 | **Vite / Rollup** | `structObservations()` plugin from `@struct-ai/sdk/vite` | Guards Node SSR/server builds only (skips browser, worker, and dev server). Fails the build if a guarded output chunk could run in sloppy mode. With Rollup, also [keep the SDK out of the bundle](#keep-the-sdk-out-of-the-bundle). Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
 | **`tsc` / compiled plain JS** | `npx struct-sdk transform dist/` | Rewrites non-bundled compiled JS files in place as the final build step (idempotent; composes source maps; refuses bundled output). Supports `--include` and `--exclude`. |
 
-In every mode, guards run only on the main thread (worker threads do not capture). Node can pass `--import` and `--require` flags to worker threads, so a worker, such as a pino transport's in a CommonJS app, can run your startup module and `struct.init()` again. In a worker thread, `struct.init()` starts no Observations and polls nothing. The main thread captures as usual.
+#### Worker threads
 
-In `0.5.5` and earlier, that worker can also send a `struct.observations.health` record with `code`: `worker_thread_unsupported` (`reason`: `incompatible`). You can ignore it when Observations from the main thread arrive. Starting in `0.5.6`, the worker sends no health record, and with `STRUCT_SDK_LOG=1` it writes one debug line saying that it captures nothing.
+Starting in `0.5.7`, a function captures in every thread that runs it: the main thread, and each worker thread that runs your own code. In a job pool that freezes its workers between jobs, as [Piscina](https://github.com/piscinajs/piscina) does by default, every job captures too. What a worker needs depends on how the app gets its guards:
+
+- **At load time,** with `node --import @struct-ai/sdk/start` or `@struct-ai/sdk/observations`: nothing. Node passes `--import` and `--require` flags on to worker threads. Only a worker with its own `execArgv` needs the flag there too: `new Worker(file, { execArgv: ['--import', '@struct-ai/sdk/observations'] })`.
+- **At build time,** with a bundler plugin, `withStruct` or `struct-sdk transform`: one line in each worker's own file, before its other imports. Functions that load before that line don't capture in the worker. A file that already imports `@struct-ai/sdk` first doesn't need it.
+
+```ts
+// resize-worker.ts
+import '@struct-ai/sdk/observations';
+import { resize } from './resize';
+```
+
+With Next.js and Turbopack, your own imports load before that line. Import your code after it instead: `const { resize } = await import('./resize');`.
+
+If an Observation of a function that only workers run stays `unhealthy` with the code `pending_import`, its worker is missing the flag or the line. If the main thread runs the function too, nothing reports that: the main thread's calls arrive and the worker's are missing.
+
+Workers only record. The main thread fetches the Observations, sends what the workers recorded and reports health once for the process. So:
+
+- **Start the SDK on the main thread before it starts a worker.** A worker started earlier captures nothing.
+- **Records carry the main thread's service and environment,** whatever a `struct.init()` in the worker names. That `init()` can add `observationRedactAttributes` for its own thread, or capture nothing there with `observations: false`. The main thread's `observationRedactAttributes` apply in every worker.
+- **Records join a trace only if the worker has one.** The trace of the request that queued a job doesn't reach the worker on its own.
+- **Metrics count every thread.** Each worker adds up what it measures, and the main thread adds that to the same metrics about once a second. In that second, one worker has room for about 2,900 different label values of a counter, or 350 of a histogram. It drops measurements that need more and counts them as `queue_full`.
+- **Workers have limits of their own.** All workers together can have up to 2,048 captured calls open at once, on top of the 4,096 on the main thread. At most 256 workers capture at the same time. If one more starts, Observation health reports `worker_threads_not_captured`.
+
+The first captured call in a worker takes longer, because it loads the capture code. A worker whose functions have no Observation doesn't load it, and a worker that a library starts for itself, such as the one pino writes logs from, loads nothing extra.
+
+Before `0.5.7`, only the main thread captures. In `0.5.5` and earlier, a worker that runs `struct.init()` can also send a `struct.observations.health` record with `code`: `worker_thread_unsupported` (`reason`: `incompatible`). You can ignore it when Observations from the main thread arrive.
 
 #### Keep the SDK out of the bundle
 
@@ -870,7 +895,7 @@ When an event can't be kept or delivered, the SDK drops it and counts it. `struc
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| `queue_full` | Events came faster than they could leave. Usually one loop captured thousands of them without a pause, and Node can't send until the loop ends | Pause inside the loop, for example with `await setImmediate()` from `node:timers/promises` every few hundred items. Or capture less, with a `when` condition or fewer fields |
+| `queue_full` | Events came faster than they could leave. Usually one loop captured thousands of them without a pause, and Node can't send until the loop ends. A [worker thread](#worker-threads) can loop, but it holds only 256 KiB until the main thread is free to take them. For a metric, a worker measured more different label values in a second than it has room for | Pause inside the loop, for example with `await setImmediate()` from `node:timers/promises` every few hundred items. For a worker, keep the main thread free. Or capture less, with a `when` condition or fewer fields. For a metric, use labels with fewer values |
 | `retry_budget` | The SDK retried a batch for up to 60 seconds, but Struct could not be reached or kept answering with an error. Or Struct asked for a longer wait than the time left | Check the network path and the ingest endpoint |
 | `rejected` | Struct refused the batch | Check the key and the ingest endpoint |
 | `encode_failed` | The SDK could not pack a batch, which should not happen | [Open an issue](https://github.com/struct-dot-ai/struct/issues) with your SDK version |
