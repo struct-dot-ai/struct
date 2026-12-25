@@ -27,7 +27,6 @@ import asyncio
 import collections
 import functools
 import importlib
-import logging
 import os
 import re
 import sys
@@ -35,12 +34,13 @@ import threading
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from struct_sdk import _auto
+from struct_sdk._logging import own_logger
 from struct_sdk.core import _SDK_VERSION, _contain_logged
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span, Tracer, TracerProvider
 
-logger = logging.getLogger("struct_sdk.gcp")
+logger = own_logger("struct_sdk.gcp")
 
 # This integration's name in OTEL_PYTHON_DISABLED_INSTRUMENTATIONS.
 NAME = "gcp"

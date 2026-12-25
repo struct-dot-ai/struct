@@ -25,7 +25,6 @@ import contextvars
 import functools
 import inspect
 import json
-import logging
 import re
 import threading
 from types import SimpleNamespace
@@ -55,12 +54,13 @@ from struct_sdk._genai_content import (
     truncate_field,
     truncate_parts,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import record_content
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK, _PendingToolCallQueue
 
-logger = logging.getLogger("struct_sdk.anthropic")
+logger = own_logger("struct_sdk.anthropic")
 
 # Truncation helpers are shared with the OpenAI integration via
 # ``struct_sdk._genai_content``; re-exported here under their original private

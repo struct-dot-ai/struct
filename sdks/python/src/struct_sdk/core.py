@@ -80,6 +80,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from struct_sdk._fork_safe_http import fork_safe_session
+from struct_sdk._logging import own_logger
 from struct_sdk._otel_logs import (
     BatchLogRecordProcessor,
     LoggerProvider,
@@ -97,7 +98,7 @@ from struct_sdk._otel_logs import is_request_too_large as _is_request_too_large
 if TYPE_CHECKING:
     from struct_sdk._auto import FullAppState
 
-logger = logging.getLogger("struct_sdk")
+logger = own_logger("struct_sdk")
 # A library must not configure logging on the host's behalf. Attach a NullHandler
 # to the top-level ``struct_sdk`` logger so that, absent host configuration, the
 # SDK's own records are dropped instead of triggering the "No handlers could be
@@ -614,9 +615,9 @@ _EXPORT_TIMEOUT_SECONDS = 10.0
 # normally answers in milliseconds.
 _EXPORT_ATTEMPT_TIMEOUT_SECONDS = 3.0
 
-_in_struct_export: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "struct_sdk_in_struct_export", default=False
-)
+# What this thread or task does for Struct, if anything: "sending" (or polling), "collecting" metrics,
+# which runs the host's callbacks, or "collecting for the host", if Struct made its meter provider.
+_in_struct_export: contextvars.ContextVar[str] = contextvars.ContextVar("struct_sdk_in_struct_export", default="")
 
 
 class _StructExportDiagnostics(logging.Filter):
@@ -625,14 +626,24 @@ class _StructExportDiagnostics(logging.Filter):
     host callback that raises while Struct's reader collects. Those faults are
     already handled, so records from Struct's own export and collection activity
     move to DEBUG under struct_sdk; records from the host's own exporters and
-    readers pass through."""
+    readers pass through. If Struct made the host's meter provider, what the
+    metrics SDK logs keeps its level."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if not _in_struct_export.get():
+        work = _in_struct_export.get()
+        if not work:
             return True
         source = "OpenTelemetry metrics" if record.name.startswith(_METRICS_SDK_LOGGERS) else "OTLP exporter"
-        _safe(lambda: logger.debug("%s: %s", source, record.getMessage()), site="export.diagnostic")
+        level, exc_info = (record.levelno, record.exc_info) if work == "collecting for the host" else (logging.DEBUG, None)
+        _safe(lambda: logger.log(level, "%s: %s", source, record.getMessage(), exc_info=exc_info), site="export.diagnostic")
         return False
+
+
+def _not_about_struct(record: logging.LogRecord) -> bool:
+    """Leaves out what urllib3 logs about Struct's own requests, a line or two for each at DEBUG. Moved to
+    struct_sdk, they would pass a host's handler that sends logs over HTTP and keeps only urllib3's away
+    from itself: it sends them, Struct traces and uploads that request, urllib3 logs the upload, and so on."""
+    return _in_struct_export.get() != "sending"
 
 
 _EXPORT_DIAGNOSTICS = _StructExportDiagnostics()
@@ -665,7 +676,7 @@ _METRICS_SDK_LOGGERS = "opentelemetry.sdk.metrics"
 
 def _filter_exporter_loggers() -> None:
     # Filters on a parent logger skip records logged on its children, and the
-    # module loggers differ across OpenTelemetry releases, so filter every
+    # module loggers differ across releases, so filter every urllib3,
     # opentelemetry.exporter* and metrics SDK logger, rescanning only when new
     # loggers exist.
     global _exporter_loggers_seen
@@ -674,7 +685,11 @@ def _filter_exporter_loggers() -> None:
         return
     with _exporter_loggers_lock:
         for name, candidate in list(loggers.items()):
-            if (
+            if name.partition(".")[0] == "urllib3" and isinstance(candidate, logging.Logger):
+                if _not_about_struct not in candidate.filters:
+                    # Before the host's, which may raise. A new list: another thread may be going through this one.
+                    candidate.filters = [_not_about_struct, *candidate.filters]
+            elif (
                 (
                     name.startswith(("opentelemetry.exporter", _METRICS_SDK_LOGGERS))
                     or name in _BATCH_PROCESSOR_LOGGERS
@@ -687,9 +702,9 @@ def _filter_exporter_loggers() -> None:
 
 
 @contextlib.contextmanager
-def _struct_export_scope() -> Any:
+def _struct_export_scope(work: str = "sending") -> Any:
     _filter_exporter_loggers()
-    token = _in_struct_export.set(True)
+    token = _in_struct_export.set(work)
     try:
         yield
     finally:
@@ -1222,7 +1237,7 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             super().on_end(span)
         finally:
@@ -1232,7 +1247,7 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
 class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):
     def enqueue_translated(self, record: Any) -> None:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             self._batch_processor.emit(record)
         finally:
@@ -1240,7 +1255,7 @@ class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):
 
     def on_emit(self, *args: Any, **kwargs: Any) -> Any:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             return super().on_emit(*args, **kwargs)  # type: ignore[misc]
         finally:
@@ -1341,6 +1356,11 @@ class _StructMetricReader(PeriodicExportingMetricReader):
         self._export_lock = threading.Lock()
         super()._at_fork_reinit()
 
+    def _ticker(self) -> None:
+        # The reader's thread logs a collection that timed out from here, outside ``collect``.
+        with _struct_export_scope("collecting for the host"):
+            super()._ticker()
+
     # ``collect`` is final for type checkers only. Every collection goes through
     # it (the reader's own thread, ``force_flush``, the final one at shutdown),
     # so it is the one place a scope can cover the host's callbacks.
@@ -1348,10 +1368,11 @@ class _StructMetricReader(PeriodicExportingMetricReader):
         if self._abandoned or (not self._restart_after_fork and self._pid != os.getpid()):
             return
         if not self._isolate_collection:
-            super().collect(timeout_millis=timeout_millis)
+            with _struct_export_scope("collecting for the host"):
+                super().collect(timeout_millis=timeout_millis)
             return
         collect = super().collect
-        with _struct_export_scope():
+        with _struct_export_scope("collecting"):
             _safe(lambda: collect(timeout_millis=timeout_millis), site="metrics.collect")
 
     def _receive_metrics(self, metrics_data: Any, timeout_millis: float = 10_000, **kwargs: Any) -> None:

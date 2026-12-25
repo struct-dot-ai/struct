@@ -44,6 +44,7 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 
 from struct_sdk import _metrics, _otel_logs
+from struct_sdk._logging import own_logger
 from struct_sdk._otel_logs import LoggerProvider, LogRecordProcessor
 from struct_sdk.core import (
     _StructBatchLogRecordProcessor,
@@ -59,7 +60,7 @@ from struct_sdk.core import (
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.auto")
+logger = own_logger("struct_sdk.auto")
 
 # Entry-point names registered by opentelemetry-instrumentation-* packages.
 SUPPORTED_INSTRUMENTATIONS = (

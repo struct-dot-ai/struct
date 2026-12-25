@@ -5,13 +5,15 @@ import inspect
 import json
 import sys
 import threading
+import types
 import warnings
-from typing import Sequence
+from typing import Callable, Sequence
 
 import pytest
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult, ReadableSpan
 from opentelemetry.trace import StatusCode
 
+from struct_sdk import core
 from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations
 
 
@@ -76,6 +78,22 @@ class TestStructSDKInit:
         # Should not have changed anything
         assert initialized_sdk._tracer_provider is provider
         assert initialized_sdk._ingest_key == "pk-test-key"
+
+    def test_a_log_handler_that_raises_does_not_cut_init_short(
+        self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
+    ):
+        """init() warns about a setting it doesn't know, and says which AI libraries it traces."""
+        traced: list[str] = []
+        for name in ("ai_one", "ai_two"):
+            library = types.SimpleNamespace(patch=lambda sdk, name=name: traced.append(name))
+            monkeypatch.setitem(sys.modules, name, library)
+        monkeypatch.setattr(core, "_GENAI_INTEGRATIONS", [(name, name, (name,)) for name in ("ai_one", "ai_two")])
+        failing_log_handler("struct_sdk")
+
+        sdk.init(ingest_key="pk-test", content_capture="everything", endpoint="http://localhost:4318")
+
+        assert sdk._initialized
+        assert traced == ["ai_one", "ai_two"]
 
     def test_get_tracer_before_init_raises(self, sdk: StructSDK):
         with pytest.raises(RuntimeError, match="Call struct.init"):

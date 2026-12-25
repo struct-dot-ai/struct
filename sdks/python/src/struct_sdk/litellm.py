@@ -61,7 +61,6 @@ import functools
 import importlib.util
 import inspect
 import json
-import logging
 import sys
 import threading
 from types import ModuleType
@@ -82,12 +81,13 @@ from struct_sdk._genai_content import (
     safe_json,
     truncate_and_serialize,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import record_content
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.litellm")
+logger = own_logger("struct_sdk.litellm")
 
 _TRACER_NAME = "struct-sdk-litellm"
 

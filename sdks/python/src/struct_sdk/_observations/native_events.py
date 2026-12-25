@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import fnmatch
 import json
-import logging
 import math
 import sys
 from dataclasses import dataclass
@@ -360,7 +359,7 @@ class NativeEvents:
             self.native.disable_compact()
             if not self._compact_refused:
                 self._compact_refused = True
-                logging.getLogger("struct_sdk").warning(
+                core.logger.warning(
                     "Struct: Observation events are off: Rust delivery can't use this proxy as "
                     "requests does; events are not captured"
                 )

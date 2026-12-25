@@ -23,7 +23,6 @@ Struct's guarded tracer. Nothing here may fault the host's call.
 from __future__ import annotations
 
 import json
-import logging
 import os
 import threading
 import weakref
@@ -34,9 +33,10 @@ from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.trace import NonRecordingSpan, StatusCode, set_span_in_context
 
 from struct_sdk._genai_content import truncate_and_serialize
+from struct_sdk._logging import own_logger
 from struct_sdk.core import _contain_logged
 
-logger = logging.getLogger("struct_sdk._operation_details")
+logger = own_logger("struct_sdk._operation_details")
 
 OPERATION_DETAILS_EVENT = "gen_ai.client.inference.operation.details"
 
