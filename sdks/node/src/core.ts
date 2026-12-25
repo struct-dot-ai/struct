@@ -80,12 +80,13 @@ import { SDK_VERSION } from "./version.js";
 
 /**
  * Saved at load for shutdown and Observations registration: an app that replaces the timer
- * functions or `Object.defineProperty` later can't make `shutdown()` reject or leave the
- * Observations runtime registered.
+ * functions, the clock or `Object.defineProperty` later can't make `shutdown()` reject, skip its
+ * last flush or leave the Observations runtime registered.
  */
 const savedApply = Reflect.apply;
 const savedSetTimeout = setTimeout;
 const savedClearTimeout = clearTimeout;
+const savedNow = performance.now.bind(performance);
 const savedDefineProperty = Object.defineProperty;
 
 export const DEFAULT_ENDPOINT = "https://ingest.struct.ai";
@@ -1151,12 +1152,26 @@ export class StructSDK {
     // Order matches the previous behavior (logger first, tracer second) so
     // any consumer that depended on relative ordering keeps working.
     const flushAll = async (): Promise<void> => {
-      const captures = observations?.forceFlush().catch(() => undefined);
-      const health = this._healthLogs?.processor.flushWithin(timeout);
-      if (captures) await captures;
+      const until = savedNow() + timeout;
+      const flushHealth = () => {
+        const left = until - savedNow();
+        return this._healthLogs?.processor.flushWithin(left > 0 ? left : 0);
+      };
+      const report = () => {
+        const unsent = observations?.reportUnsent();
+        void flushHealth();
+        return unsent;
+      };
+      // Captures leave the last part of the time to logs, spans and the report of what they lost.
+      // What hasn't gone by then is reported too, and still goes until the deadline.
+      const captures = observations?.flushWithin(timeout - (timeout < 4_000 ? timeout / 4 : 1_000));
+      void flushHealth();
+      await captures;
+      const again = report() ? observations?.forceFlush().then(report, report) : undefined;
       await this._loggerProvider?.shutdown().catch(() => undefined);
       await this._tracerProvider?.shutdown().catch(() => undefined);
-      await health;
+      await again;
+      await flushHealth();
     };
 
     // The deadline race uses timer functions saved at load and no `Promise.race` (it iterates its

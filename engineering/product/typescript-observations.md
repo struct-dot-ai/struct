@@ -342,3 +342,30 @@ fixed. With a longer polling interval, capture can pause between successful poll
 See the test `wires observationPollIntervalMs and STRUCT_OBSERVATIONS_POLL_INTERVAL_MS into ConfigClient`.
 
 Verified by: [poll-interval.test.ts](../../sdks/node/test/observations/poll-interval.test.ts)
+
+## SDK-TS-76 — Full batches go without waiting for the tick, and every lost record is counted and shown
+
+Send a batch once 512 events and spans wait, or 2 MiB of them. The one-second tick sends the rest.
+Pack a batch on the next pass of the event loop, outside the async context of the call that filled
+it. Pack at most one a pass so that the app's other work runs in between. While a batch already
+waits behind the one being sent, keep events until 4,096 or 2 MiB wait. Send metric points as soon
+as there is room. End a flush once all that waited when it started is sent, or when a request fails.
+A flush sends the current metric values too. Collect them once the events that waited at the last
+collection are packed, so that flushes close together don't hold each other up.
+
+Keep at most 8 MiB of events and spans, and leave them there while the send queue has no room. Count
+each lost record by reason and definition, including every record of a dropped batch. Report each
+Observation that lost records as `capacity_rejected`, with the reason as its code. Report a lost
+metric point on each Observation that could have recorded into it, not on one that had stopped
+before. The condition recovers five minutes after the last loss.
+
+At shutdown, and at natural exit with the combined preload, wait for captures first, but leave the
+last quarter of the time, one second at most, to logs, spans and a report. Report each Observation
+that still has records unsent as `shutdown_abandoned`. Go on sending them until the deadline, and
+report a recovery if they all arrive. Don't count these records: no batch follows to carry the count.
+
+See the tests `ends a flush once all that waited when it started has arrived, whatever is captured meanwhile`,
+`keeps events while the send queue is full, then counts and reports each one it cannot keep` and
+`has sent the last events or reported their loss when an app %s`.
+
+Verified by: [queue-drain.test.ts](../../sdks/node/test/observations/queue-drain.test.ts)
