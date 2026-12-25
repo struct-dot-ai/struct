@@ -649,14 +649,9 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         ee.on("finalMessage", (msg: unknown) => {
           finalize(msg as ResponseMessage, undefined);
         });
-        ee.on("error", (err: unknown) => {
-          finalize(undefined, err);
-        });
-        // Abort fires before "end" on an aborted stream — without this
-        // listener the "end" handler below finalizes with OK status even
-        // though the request was aborted. `finalized` makes the subsequent
-        // "end" a no-op.
-        ee.on("abort", (err: unknown) => {
+        // A failure and an abort come before "end", whose listener below would
+        // otherwise finalize with OK status.
+        observeFailure(ee, (err) => {
           finalize(undefined, err ?? new Error("aborted"));
         });
         // If the stream is created and never iterated / finalized, at least
@@ -712,6 +707,23 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     } catch {
       finalize(undefined, undefined);
       return stream;
+    }
+
+    // The package reports a failure to Node only if nobody listens for it. A
+    // listener of Struct's would count, so Struct sees it on its way there.
+    function observeFailure(
+      target: { on?: (event: string, cb: (err?: unknown) => void) => unknown; _emit?: Function },
+      onFailure: (err?: unknown) => void
+    ): void {
+      const emit = target._emit;
+      const value = function (this: unknown, ...args: unknown[]): unknown {
+        if (args[0] === "error" || args[0] === "abort") onFailure(args[1]);
+        return Reflect.apply(emit as Function, this, args);
+      };
+      const property = { value, configurable: true, writable: true };
+      if (typeof emit === "function" && Reflect.defineProperty(target, "_emit", property)) return;
+      target.on?.("error", onFailure);
+      target.on?.("abort", onFailure);
     }
 
     // Leaving the loop makes MessageStream abort its own request, so `onLeave`

@@ -193,6 +193,11 @@ If Struct can't follow the promise, end the span as a success without token coun
 promise alone. Once the span has ended, the methods Struct replaced on the promise must not keep it
 in memory.
 
+Node reports a failed call that nobody handles, and by default that stops the application. Struct
+watches the call, but it must not hide such a failure. If only Struct has the call's promise, pass the
+failure on to Node. If Struct can't tell whether the application handles it, stay quiet: stopping an
+application that does is worse than a missing report.
+
 See the tests `lets responses.parse() read the body`,
 `hands over the raw response before its body arrives, unread`,
 `records a call in full when its answer arrives, though the app comes for it later`,
@@ -200,6 +205,11 @@ See the tests `lets responses.parse() read the body`,
 `frees a finished call's record while the app keeps the promise`.
 
 Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
+
+See the tests `is reported once if the app`, `is reported, and then as handled, if the app comes for it later`
+and `isn't reported if the app`.
+
+Verified by: [unhandled-failures.test.ts](../../sdks/node/test/integrations/unhandled-failures.test.ts)
 
 See the test `tracer.startSpan throws — falls through to the original (no span)`.
 
