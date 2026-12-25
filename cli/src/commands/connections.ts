@@ -1073,7 +1073,7 @@ export function removalNote(provider: string): string {
   const obs = OBSERVABILITY_CREDENTIAL_DELETED[provider];
   if (obs) {
     return (
-      `Removing ${obs.name} connection deletes its linked ${obs.credential} unless another connection uses it. ` +
+      `Removing ${obs.name} connection deletes Struct's stored copy of its ${obs.credential} unless another connection uses it. ` +
       `Older unlinked connections may leave stored credentials behind. To revoke access at the provider too, ${obs.revoke}.`
     );
   }

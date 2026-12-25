@@ -1062,7 +1062,7 @@ test('remove needs --yes without a terminal and reports a typed refusal', async 
   assert.equal(google.data.error.code, 'confirmation_required');
   assert.match(
     google.data.error.message,
-    /deletes its linked service account key unless another connection uses it/
+    /deletes Struct's stored copy of its service account key unless another connection uses it/
   );
   assert.match(google.data.error.message, /Older unlinked connections may leave stored credentials behind/);
   assert.match(google.data.error.message, /delete the key in Google Cloud\. Pass --yes/);
@@ -1083,7 +1083,10 @@ test('connections remove confirmation describes exclusive credential deletion fo
     ['kubernetes', 'token or kubeconfig', 'ServiceAccount token Secret'],
   ]) {
     const note = removalNote(provider);
-    assert.match(note, new RegExp(`deletes its linked ${credential} unless another connection uses it`));
+    assert.match(
+      note,
+      new RegExp(`deletes Struct's stored copy of its ${credential} unless another connection uses it`)
+    );
     assert.match(note, /Older unlinked connections may leave stored credentials behind/);
     assert.match(note, new RegExp(revoke));
     assert.doesNotMatch(note, /keeps its stored .* so agents and Auto Monitors can still read/);
