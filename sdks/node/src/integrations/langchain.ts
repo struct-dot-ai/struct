@@ -27,6 +27,7 @@ interface ConfigureStore {
         CallbackManager: {
           configure: ConfigureFn & { [STRUCT_WRAPPED]?: true };
           _configureSync?: ConfigureFn & { [STRUCT_WRAPPED]?: true };
+          prototype: Record<string, unknown>;
         };
       }
     | undefined;
@@ -457,6 +458,37 @@ function patchCallbackManager(mod: CallbackManagerModule): void {
     wrappedSync[SUPPRESS_ORIGINAL] = rawSync;
     cm._configureSync = wrappedSync;
   }
+  safe(() => wrapRunStarts(cm.prototype), "langchain.wrap_run_starts", defaultInternalLogger);
+}
+
+/** LangChain's object for a run. */
+interface RunManager {
+  runId: string;
+  handlers: Array<Partial<StructCallbackHandler>>;
+}
+
+/** What starts a run. Each gives LangChain's object for it, or one for each prompt. */
+const RUN_STARTS = ["handleLLMStart", "handleChatModelStart", "handleChainStart", "handleToolStart", "handleRetrieverStart"] as const;
+
+/** Lets Struct's handler watch LangChain's object for each run, to end the run if the app drops it. */
+function wrapRunStarts(proto: Record<string, unknown>): void {
+  for (const method of RUN_STARTS) {
+    const original = proto[method] as WrappedSuppressFn | undefined;
+    if (typeof original !== "function" || original[STRUCT_WRAPPED]) continue;
+    const wrapped: WrappedSuppressFn = async function (this: unknown, ...args: unknown[]) {
+      const started = (await original.apply(this, args)) as RunManager | RunManager[];
+      const watch = () => (Array.isArray(started) ? started.forEach(watchRun) : watchRun(started));
+      safe(watch, "langchain.watch_run", defaultInternalLogger);
+      return started;
+    };
+    wrapped[STRUCT_WRAPPED] = true;
+    wrapped[SUPPRESS_ORIGINAL] = original;
+    proto[method] = wrapped;
+  }
+}
+
+function watchRun(runManager: RunManager): void {
+  for (const handler of runManager.handlers) if (isStructHandler(handler)) handler.watchRun?.(runManager);
 }
 
 /**
@@ -620,7 +652,7 @@ function wrapSuppressedStreamShadow(
   return !hadOwnProperty;
 }
 
-type StreamRunOwner = { cancelRuns(runs: Set<string>): void };
+type StreamRunOwner = { cancelRuns(runs: Set<string>): void; stillActive?(run: string): void };
 type StreamRunOwners = Map<string, StreamRunOwner>;
 
 function cancelStreamRuns(
@@ -672,6 +704,8 @@ interface StreamCall {
   seesReturn: boolean;
   /** Takes `step` once no run is open. */
   afterRuns: (step: () => void) => void;
+  /** The stream is there, and so is its first piece. */
+  opened: () => void;
   /** There is nothing left to read. */
   ended: () => void;
   /** The caller stopped the stream. LangChain sends no end callback then, so the open runs end here. */
@@ -697,6 +731,7 @@ function streamCall(
         return deleted;
       };
     },
+    opened: () => owners.forEach((owner, run) => owner.stillActive?.(run)),
     ended: () => {
       // LangChain may still report the end of an open run, so it doesn't end here.
       if (call.seesReturn) call.afterRuns(call.leave);
@@ -791,7 +826,9 @@ async function streamOrEndRuns(
   call: StreamCall
 ): Promise<unknown> {
   try {
-    return await original.apply(self, args);
+    const stream = await original.apply(self, args);
+    safe(call.opened, "langchain.stream.opened", defaultInternalLogger);
+    return stream;
   } catch (err) {
     call.stopped();
     throw err;
@@ -963,6 +1000,11 @@ function restoreCallbackManager(cm: CallbackManagerModule["CallbackManager"]): v
   const syncFn = cm._configureSync as (ConfigureFn & { [STRUCT_WRAPPED]?: true; [SUPPRESS_ORIGINAL]?: ConfigureFn }) | undefined;
   if (syncFn?.[STRUCT_WRAPPED] && syncFn[SUPPRESS_ORIGINAL]) {
     cm._configureSync = syncFn[SUPPRESS_ORIGINAL];
+  }
+  const proto = cm.prototype as Record<string, WrappedSuppressFn | undefined>;
+  for (const method of RUN_STARTS) {
+    const start = proto[method];
+    if (start?.[STRUCT_WRAPPED] && start[SUPPRESS_ORIGINAL]) proto[method] = start[SUPPRESS_ORIGINAL] as WrappedSuppressFn;
   }
 }
 

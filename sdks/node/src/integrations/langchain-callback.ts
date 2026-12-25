@@ -227,6 +227,10 @@ interface RunState {
    * inherit the outer scope's metadata from that parent.
    */
   scopeMetadata?: SpanMetadata;
+  /** The open run this one is part of. */
+  parent?: RunState;
+  /** When something last happened in this run, or in one that is part of it (`performance.now()`). */
+  lastActive?: number;
   /**
    * The manual span whose scope `scopeMetadata` came from, inherited with it.
    * Kept apart from `queueManualSpan`: the queue re-captures in a foreign
@@ -246,13 +250,26 @@ interface RunState {
   kind: "chain" | "llm" | "tool" | "retriever" | "skipped-chain" | "suppressed-twin";
 }
 
+/** Something happened in `run` now, and so in every run it is part of. */
+function markActive(run: RunState): void {
+  const now = performance.now();
+  for (let each: RunState | undefined = run; each; each = each.parent) each.lastActive = now;
+}
+
+/**
+ * LangChain's own objects for the open runs. Only that object reports the run's end. Once Node has
+ * cleared it, nobody can: the app dropped the stream it was reading, and LangChain says nothing then.
+ */
+const runManagers =
+  typeof FinalizationRegistry === "function" ? new FinalizationRegistry<() => void>((endRun) => endRun()) : undefined;
+
 /**
  * The handler's runs. A run started inside a LangChain `stream()` also joins that stream's
  * `streamRuns` (set by Struct's stream wrappers), so cancelling the stream can end it. The set is
  * pinned when the run starts and the run leaves it on every terminal path (end, error, cancel),
  * whatever frame that runs in, so a long stream's set holds only its live runs.
  */
-class StreamTrackedRuns<V> extends Map<string, V> {
+class StreamTrackedRuns<V extends RunState> extends Map<string, V> {
   private readonly _owners = new Map<
     string,
     { runs: Set<string>; owners?: Map<string, { cancelRuns(runs: Set<string>): void }> }
@@ -264,6 +281,7 @@ class StreamTrackedRuns<V> extends Map<string, V> {
 
   override set(runId: string, run: V): this {
     super.set(runId, run);
+    markActive(run);
     try {
       const store = getStore();
       const owner = store?.streamRuns;
@@ -279,6 +297,8 @@ class StreamTrackedRuns<V> extends Map<string, V> {
   }
 
   override delete(runId: string): boolean {
+    const run = this.get(runId);
+    if (run) runManagers?.unregister(run);
     const entry = this._owners.get(runId);
     if (entry) {
       entry.runs.delete(runId);
@@ -732,8 +752,7 @@ export class StructCallbackHandler {
   };
 
   handleChainEnd = (_outputs: unknown, runId: string): void => {
-    const r = this.runs.get(runId);
-    this.runs.delete(runId);
+    const r = this.takeEnded(runId);
     if (!r || !r.span) return;
     const span = r.span;
     safe(
@@ -749,8 +768,7 @@ export class StructCallbackHandler {
   };
 
   handleChainError = (err: Error, runId: string): void => {
-    const r = this.runs.get(runId);
-    this.runs.delete(runId);
+    const r = this.takeEnded(runId);
     if (!r || !r.span) return;
     const span = r.span;
     safe(
@@ -886,13 +904,31 @@ export class StructCallbackHandler {
     });
   };
 
+  /** A model gave the next piece of its answer. */
+  handleLLMNewToken = (_token: string, _idx: unknown, runId: string): void => this.stillActive(runId);
+
+  /** Something happened in a run just now. If the app drops it later, it ends at the last such time. */
+  stillActive = (runId: string): void => {
+    const r = this.runs.get(runId);
+    if (r) markActive(r);
+  };
+
+  /** Takes a run off the open ones, because LangChain reported its end. */
+  private takeEnded(runId: string): RunState | undefined {
+    const r = this.runs.get(runId);
+    if (r) markActive(r);
+    this.runs.delete(runId);
+    return r;
+  }
+
   /**
    * End the runs a stream started that are still open, because its caller stopped it early and
    * LangChain sends no end or error callback then: chains, chat models, tools and retrievers,
    * the latest started first, so children end before their parents. Each span ends once, with
    * its status unset (not an error); finished runs are already gone. Other runs are untouched.
+   * They end now, or at `endTime`.
    */
-  cancelRuns = (runIds: Iterable<string>): void => {
+  cancelRuns = (runIds: Iterable<string>, endTime?: number): void => {
     for (const runId of [...runIds].reverse()) {
       const r = this.runs.get(runId);
       if (!r) continue;
@@ -900,8 +936,23 @@ export class StructCallbackHandler {
       // A cancelled tool's later end callback finds no run, so its namespace entry goes now.
       this.evictCheckpointNsSpan(r.checkpointNs, r.span);
       const span = r.span;
-      if (span) safe(() => span.end(), "langchain.cancelRuns.span_end", this.internalLogger);
+      if (span) safe(() => span.end(endTime), "langchain.cancelRuns.span_end", this.internalLogger);
     }
+  };
+
+  /**
+   * `runManager` is LangChain's object for a run. Once it is gone, the run ends as if the app had
+   * stopped it when something last happened in it.
+   */
+  watchRun = (runManager: { runId: string }): void => {
+    const { runId } = runManager;
+    const r = this.runs.get(runId);
+    if (!r) return;
+    const endRun = () => {
+      // An app can give a later run the same id. That one goes on.
+      if (this.runs.get(runId) === r) this.cancelRuns([runId], r.lastActive);
+    };
+    runManagers?.register(runManager, () => safe(endRun, "langchain.watch_run.end", this.internalLogger), r);
   };
 
   /** The number of runs still open (for tests). */
@@ -943,8 +994,7 @@ export class StructCallbackHandler {
   };
 
   handleLLMEnd = (output: LLMResultLike, runId: string): void => {
-    const r = this.runs.get(runId);
-    this.runs.delete(runId);
+    const r = this.takeEnded(runId);
     if (!r || !r.span) return;
     const span = r.span;
     const sessionId = r.sessionId;
@@ -1032,8 +1082,7 @@ export class StructCallbackHandler {
   };
 
   handleLLMError = (err: Error, runId: string): void => {
-    const r = this.runs.get(runId);
-    this.runs.delete(runId);
+    const r = this.takeEnded(runId);
     if (!r || !r.span) return;
     const span = r.span;
     safe(
@@ -1176,8 +1225,7 @@ export class StructCallbackHandler {
   }
 
   handleToolEnd = (output: unknown, runId: string): void => {
-    const r = this.runs.get(runId);
-    this.runs.delete(runId);
+    const r = this.takeEnded(runId);
     this.evictCheckpointNsSpan(r?.checkpointNs, r?.span);
     if (!r || !r.span) return;
     const span = r.span;
@@ -1217,8 +1265,7 @@ export class StructCallbackHandler {
   };
 
   handleToolError = (err: Error, runId: string): void => {
-    const r = this.runs.get(runId);
-    this.runs.delete(runId);
+    const r = this.takeEnded(runId);
     this.evictCheckpointNsSpan(r?.checkpointNs, r?.span);
     if (!r || !r.span) return;
     const span = r.span;
@@ -1309,8 +1356,7 @@ export class StructCallbackHandler {
   };
 
   handleRetrieverEnd = (documents: unknown[], runId: string): void => {
-    const r = this.runs.get(runId);
-    this.runs.delete(runId);
+    const r = this.takeEnded(runId);
     if (!r || !r.span) return;
     const span = r.span;
 
@@ -1336,8 +1382,7 @@ export class StructCallbackHandler {
   };
 
   handleRetrieverError = (err: Error, runId: string): void => {
-    const r = this.runs.get(runId);
-    this.runs.delete(runId);
+    const r = this.takeEnded(runId);
     if (!r || !r.span) return;
     const span = r.span;
     safe(
@@ -1503,6 +1548,7 @@ export class StructCallbackHandler {
     queueManualSpan?: Span;
     scopeMetadata?: SpanMetadata;
     metadataScope?: Span;
+    parent?: RunState;
   } {
     const manual = getManualAgentSpan();
     const parent = parentRunId ? this.runs.get(parentRunId) : undefined;
@@ -1516,9 +1562,9 @@ export class StructCallbackHandler {
           ? live
           : { scopeMetadata: parent.scopeMetadata, metadataScope: owner };
       if (manual && manual !== parent.queueManualSpan) {
-        return { toolCallQueue: getPendingToolCalls() ?? {}, queueManualSpan: manual, ...metadata };
+        return { toolCallQueue: getPendingToolCalls() ?? {}, queueManualSpan: manual, ...metadata, parent };
       }
-      return { toolCallQueue: parent.toolCallQueue, queueManualSpan: parent.queueManualSpan, ...metadata };
+      return { toolCallQueue: parent.toolCallQueue, queueManualSpan: parent.queueManualSpan, ...metadata, parent };
     }
     return {
       toolCallQueue: manual ? (getPendingToolCalls() ?? {}) : {},

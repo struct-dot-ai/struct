@@ -482,3 +482,22 @@ integrations by default while honoring explicit options and environment opt-outs
 See the test `enables all AI integrations by default`.
 
 Verified by: [lazy-instrumentation.test.ts](../../sdks/node/test/lazy-instrumentation.test.ts)
+
+## SDK-TS-78 — A LangChain call the app drops ends at its last piece
+
+LangChain reports no end for a call the app stops early. End its span when the app calls `return()`
+on the stream or aborts it, and leave the status unset, because leaving early is not an error.
+
+An app can also stop reading without telling the stream. Its loop may wait for a visitor who has
+left, for example. Only LangChain's own object for that call can still report an end. Once Node has
+cleared that object, nothing can go on with the call, so end it. Give it the time when something last
+happened in it. That is when it started, when the model gave a piece, or when a call that is part of
+it ended. It has no token counts, because LangChain reports those at the end. Never end a call that
+is still going, however slowly the app reads it.
+
+Node clears memory when it needs to, so Struct gets such a call later than it ended. If the process
+stops first, Struct doesn't get it.
+
+See the tests `ends at its last piece if the app` and `isn't ended, however often Node clears memory`.
+
+Verified by: [langchain-dropped-streams.test.ts](../../sdks/node/test/integrations/langchain-dropped-streams.test.ts)
