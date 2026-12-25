@@ -32,6 +32,7 @@ import {
   buildSpanExporter,
   EXPORT_CONNECTIONS,
   EXPORT_QUEUE,
+  sendAllAtShutdown,
   type ExportConnections,
   type ExportQueue,
 } from './exporters.js';
@@ -187,7 +188,9 @@ function start(): void {
   const resource = defaultResource().merge(detectResources({ detectors: [envDetector] }));
   const tracerProvider = new NodeTracerProvider({
     resource,
-    spanProcessors: [guardBatch(new StartupSpanProcessor(spanExporter, BATCH_SETTINGS))],
+    spanProcessors: [
+      guardBatch(sendAllAtShutdown(new StartupSpanProcessor(spanExporter, BATCH_SETTINGS), spanExporter)),
+    ],
   });
   const StartupReader = guardReader(PeriodicExportingMetricReader);
   const meterProvider = new MeterProvider({
@@ -203,7 +206,9 @@ function start(): void {
   });
   const loggerProvider = new LoggerProvider({
     resource,
-    processors: [guardBatch(new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS }))],
+    processors: [
+      guardBatch(sendAllAtShutdown(new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS }), logExporter)),
+    ],
   });
   const close = () => {
     const closeOne = (exporter: (typeof exporters)[number], stop: typeof closeExportAttempts) => {

@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "struct-sdk-native"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "opentelemetry-proto",
  "prost",

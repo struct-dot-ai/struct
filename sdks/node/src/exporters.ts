@@ -15,11 +15,11 @@
 import type { Agent } from "node:http";
 import { Socket } from "node:net";
 
-import type { Attributes, Link, SpanContext } from "@opentelemetry/api";
+import { context, type Attributes, type Link, type SpanContext } from "@opentelemetry/api";
 import type { OTLPMetricExporterBase } from "@opentelemetry/exporter-metrics-otlp-http";
 import { OTLPExporterBase } from "@opentelemetry/otlp-exporter-base";
 import type { IExporterMetricsHelper, ISerializer } from "@opentelemetry/otlp-transformer";
-import { ExportResultCode } from "@opentelemetry/core";
+import { ExportResultCode, globalErrorHandler, suppressTracing } from "@opentelemetry/core";
 import type { Resource } from "@opentelemetry/resources";
 import type { ReadableLogRecord } from "@opentelemetry/sdk-logs";
 import type { InstrumentType as MetricInstrumentType, ResourceMetrics } from "@opentelemetry/sdk-metrics";
@@ -244,6 +244,16 @@ export const MAX_CONCURRENT_EXPORTS = 10;
 export const MAX_WAITING_EXPORTS = 100;
 
 /**
+ * How large the final send (`ExportQueue.drain()`) makes a request of several batches: up to 100 KiB
+ * at first, and twice that after each answer that came within a second. A slow connection keeps
+ * small requests this way, which still finish before their timeouts. The most is half of what
+ * ingest accepts, and also nginx's default limit, for a proxy on the way.
+ */
+const FIRST_FINAL_REQUEST_BYTES = 100 * 1024;
+const MAX_FINAL_REQUEST_BYTES = 1024 * 1024;
+const QUICK_ANSWER_MS = 1_000;
+
+/**
  * The batch processors' timeout for one batch's export, `init()`'s and the factories' alike
  * (OpenTelemetry's default). A batch still waiting for an export slot this long fails, so the
  * queue releases what the batch processor has already given up on.
@@ -285,6 +295,15 @@ export interface ExportQueue {
    * leaving nothing attached to them then.
    */
   waitFor(exports: readonly PendingExport[]): Promise<void>;
+  /**
+   * Starts the final send, at shutdown. From now on the batch processor is told that a batch was
+   * sent as soon as it hands the batch over, and right away for those already running or waiting:
+   * OpenTelemetry's log processor hands over one batch and waits to be told before the next.
+   * Batches then collect until the processor shuts the exporter down. That sends them, several
+   * to a request (`FIRST_FINAL_REQUEST_BYTES`), and waits for every answer. A batch that fails is
+   * reported to OpenTelemetry's error handler.
+   */
+  drain(): void;
   /** Fails every waiting batch now (at shutdown). */
   failWaiting(): void;
 }
@@ -294,6 +313,16 @@ export type PendingExport = object;
 
 /** The property holding an exporter's `ExportQueue`. */
 export const EXPORT_QUEUE = Symbol.for("struct.exportQueue");
+
+/** `processor`, with a shutdown that sends everything it still holds at once (`ExportQueue.drain()`). */
+export function sendAllAtShutdown<T extends { shutdown(): Promise<void> }>(processor: T, exporter: object): T {
+  const shutdown = processor.shutdown.bind(processor);
+  processor.shutdown = () => {
+    (exporter as { [EXPORT_QUEUE]?: ExportQueue })[EXPORT_QUEUE]?.drain();
+    return shutdown();
+  };
+  return processor;
+}
 
 const failed = (message: string): { code: number; error: Error } => ({
   code: ExportResultCode.FAILED,
@@ -307,41 +336,69 @@ const failed = (message: string): { code: number; error: Error } => ({
  * an expired batch's items are released. `forceFlush()` waits, for at most that timeout, for the
  * exports running or waiting when it was called and for no later one (so steady traffic can't
  * hold it open); a flush that times out leaves nothing attached to those exports, so repeated
- * flushes against exports that never finish retain nothing.
+ * flushes against exports that never finish retain nothing. `encode` returns a batch's request
+ * body, which the exporter's own `export` takes in place of the batch.
  */
-export function limitConcurrentExports(exporter: {
-  export(items: never, resultCallback: ExportCallback): void;
-  forceFlush(): Promise<void>;
-}): void {
+export function limitConcurrentExports(
+  exporter: {
+    export(items: never, resultCallback: ExportCallback): void;
+    forceFlush(): Promise<void>;
+    shutdown(): Promise<void>;
+  },
+  encode: (items: never) => Uint8Array | undefined
+): void {
   const send = exporter.export.bind(exporter);
+  const close = exporter.shutdown.bind(exporter);
   let active = 0;
-  type Waiting = { start: () => void; fail: (message: string) => void };
+  /** The final send has started. */
+  let draining = false;
+  /** From `drain()` to `shutdown()`, batches only collect, so they can share requests. */
+  let collecting = false;
+  type Waiting = {
+    items: never;
+    body?: Uint8Array;
+    /** Ends its wait for a slot, and returns how to report its result. */
+    take: () => ExportCallback;
+    fail: (message: string) => void;
+  };
   const waiting: Waiting[] = [];
   /** A flush waiting for some exports: woken when the last of them has run its callback. */
   type FlushWaiter = { remaining: number; wake: () => void };
-  /** Each export running or waiting, with the flushes waiting for it. */
-  const unsettled = new Set<Set<FlushWaiter>>();
+  /** An export running or waiting: the flushes waiting for it, and who hears its result. */
+  type Unsettled = { waiters: Set<FlushWaiter>; report: ExportCallback };
+  const unsettled = new Set<Unsettled>();
+  /** Tells the batch processor a batch was sent, before there is an answer (`drain()`). */
+  const reportSent = (entry: Unsettled) => {
+    const { report } = entry;
+    entry.report = ({ error }) => {
+      if (error) globalErrorHandler(error);
+    };
+    report({ code: ExportResultCode.SUCCESS });
+  };
   const track = (resultCallback: ExportCallback): ExportCallback => {
-    const waiters = new Set<FlushWaiter>();
-    unsettled.add(waiters);
+    const entry: Unsettled = { waiters: new Set(), report: resultCallback };
+    unsettled.add(entry);
+    if (draining) reportSent(entry);
     return (result) => {
-      unsettled.delete(waiters);
-      for (const waiter of waiters) {
+      unsettled.delete(entry);
+      for (const waiter of entry.waiters) {
         waiter.remaining -= 1;
         if (waiter.remaining === 0) waiter.wake();
       }
-      waiters.clear();
-      resultCallback(result);
+      entry.waiters.clear();
+      entry.report(result);
     };
   };
-  const start = (items: never, resultCallback: ExportCallback) => {
+  const start = (items: never, resultCallback: ExportCallback, limit = FIRST_FINAL_REQUEST_BYTES) => {
     active += 1;
+    const startedAt = Date.now();
     let done = false;
     const finish: ExportCallback = (result) => {
       if (done) return;
       done = true;
       active -= 1;
-      waiting.shift()?.start();
+      const quick = Date.now() - startedAt < QUICK_ANSWER_MS;
+      startNext(quick ? Math.min(limit * 2, MAX_FINAL_REQUEST_BYTES) : limit);
       resultCallback(result);
     };
     try {
@@ -350,31 +407,57 @@ export function limitConcurrentExports(exporter: {
       finish({ code: ExportResultCode.FAILED, error: err instanceof Error ? err : new Error(String(err)) });
     }
   };
+  const bodyOf = (entry: Waiting): Uint8Array | undefined => {
+    try {
+      return (entry.body ??= encode(entry.items));
+    } catch {
+      return undefined;
+    }
+  };
+  /** Starts the batch that has waited longest, in the final send with as many of the next as `limit` allows. */
+  const startNext = (limit = FIRST_FINAL_REQUEST_BYTES) => {
+    const first = waiting.shift();
+    if (first === undefined) return;
+    const reports = [first.take()];
+    const body = draining ? bodyOf(first) : undefined;
+    if (body === undefined) {
+      start(first.items, reports[0]!);
+      return;
+    }
+    // OTLP request bodies written one after the other are one request with all their records.
+    const bodies = [body];
+    let size = body.length;
+    while (waiting.length > 0) {
+      const next = bodyOf(waiting[0]!);
+      if (next === undefined || size + next.length > limit) break;
+      bodies.push(next);
+      size += next.length;
+      reports.push(waiting.shift()!.take());
+    }
+    const packed = Buffer.concat(bodies, size) as never;
+    start(packed, (result) => reports.forEach((report) => report(result)), limit);
+  };
   exporter.export = (items, callback) => {
-    if (active < MAX_CONCURRENT_EXPORTS) {
+    if (!collecting && active < MAX_CONCURRENT_EXPORTS) {
       start(items, track(callback));
       return;
     }
-    if (waiting.length >= maxWaitingExports) {
+    if (!draining && waiting.length >= maxWaitingExports) {
       callback(failed("Struct's export queue is full"));
       return;
     }
     const resultCallback = track(callback);
-    let settled = false;
     const entry: Waiting = {
-      start: () => {
-        if (settled) return;
-        settled = true;
+      items,
+      take: () => {
         clearTimeout(timer);
-        start(items, resultCallback);
+        return resultCallback;
       },
       fail: (message) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
         const at = waiting.indexOf(entry);
-        if (at >= 0) waiting.splice(at, 1);
-        resultCallback(failed(message));
+        if (at < 0) return;
+        waiting.splice(at, 1);
+        entry.take()(failed(message));
       },
     };
     const timer = setTimeout(() => entry.fail("Struct's export waited too long for a slot"), batchExportTimeoutMs);
@@ -382,7 +465,7 @@ export function limitConcurrentExports(exporter: {
     waiting.push(entry);
   };
   const waitFor = (exports: readonly PendingExport[]): Promise<void> => {
-    const live = (exports as Array<Set<FlushWaiter>>).filter((waiters) => unsettled.has(waiters));
+    const live = (exports as Unsettled[]).filter((entry) => unsettled.has(entry));
     if (live.length === 0) return Promise.resolve();
     const snapshot = live;
     return new Promise<void>((resolve) => {
@@ -394,9 +477,9 @@ export function limitConcurrentExports(exporter: {
           resolve();
         },
       };
-      for (const waiters of snapshot) waiters.add(waiter);
+      for (const { waiters } of snapshot) waiters.add(waiter);
       timer = setTimeout(() => {
-        for (const waiters of snapshot) waiters.delete(waiter);
+        for (const { waiters } of snapshot) waiters.delete(waiter);
         resolve();
       }, batchExportTimeoutMs);
       timer.unref?.();
@@ -404,7 +487,15 @@ export function limitConcurrentExports(exporter: {
   };
   // Every send goes through `exporter.export` above, so these are all the exporter's exports; the
   // delegate's own flush isn't called, as it would also wait for exports started later.
-  exporter.forceFlush = () => waitFor([...unsettled]);
+  exporter.forceFlush = () => (draining ? Promise.resolve() : waitFor([...unsettled]));
+  exporter.shutdown = () => {
+    collecting = false;
+    // As the batch processor exports: the app's instrumentation records no spans of these requests.
+    context.with(suppressTracing(context.active()), () => {
+      while (active < MAX_CONCURRENT_EXPORTS && waiting.length > 0) startNext();
+    });
+    return waitFor([...unsettled]).then(close);
+  };
   const queue: ExportQueue = {
     get active() {
       return active;
@@ -413,8 +504,13 @@ export function limitConcurrentExports(exporter: {
     waitFor,
     get flushWaiters() {
       let count = 0;
-      for (const waiters of unsettled) count += waiters.size;
+      for (const { waiters } of unsettled) count += waiters.size;
       return count;
+    },
+    drain() {
+      if (draining) return;
+      draining = collecting = true;
+      for (const entry of [...unsettled]) reportSent(entry);
     },
     get waiting() {
       return waiting.length;
@@ -798,7 +894,7 @@ function wrapSerializer<TRequest, TResponse>(
 ): ISerializer<TRequest, TResponse> {
   return {
     serializeRequest(request) {
-      return base.serializeRequest(transform(request));
+      return request instanceof Uint8Array ? request : base.serializeRequest(transform(request));
     },
     deserializeResponse(data) {
       return base.deserializeResponse(data);
@@ -831,7 +927,7 @@ export function buildSpanExporter(
       logger, target
     )
   );
-  limitConcurrentExports(exporter);
+  limitConcurrentExports(exporter, (spans) => traceSerializer.serializeRequest(spans));
   return exporter;
 }
 
@@ -862,7 +958,7 @@ export function buildLogExporter(
       logger, target
     )
   );
-  limitConcurrentExports(exporter);
+  limitConcurrentExports(exporter, (records) => logSerializer.serializeRequest(records));
   return exporter;
 }
 

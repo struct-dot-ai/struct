@@ -39,6 +39,7 @@ import {
 } from '../cli/runtime.js';
 import { readTextInput } from '../cli/input.js';
 import { integerOption } from '../cli/validation.js';
+import { selectedCommand } from '../config/target.js';
 import {
   nativeReferenceId,
   referencedSkillShowCommand,
@@ -58,7 +59,7 @@ const MAX_TITLE = 500;
 const MAX_DESCRIPTION = 5_000;
 const MAX_BODY = 500_000;
 
-const FIND_ONE = 'Run `struct agent skills list` or `struct agent skills search` to find one.';
+const FIND_ONE = `Run \`${selectedCommand()} agent skills list\` or \`${selectedCommand()} agent skills search\` to find one.`;
 
 /** Titles and snippets on one text row, without control characters. JSON keeps them. */
 const plain = (text: string) => text.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').trim();
@@ -97,7 +98,7 @@ async function call<T>(
       throw new CliError(
         'skill_version_conflict',
         `Skill ${id} changed since the version this edit was based on. ` +
-          `Run \`struct agent skills show ${id}\`, merge your changes, and try again.`
+          `Run \`${selectedCommand()} agent skills show ${id}\`, merge your changes, and try again.`
       );
     }
     throw error;
@@ -231,7 +232,7 @@ export async function skillsListCommand(options: SkillsListOptions): Promise<voi
     info(
       pagination.totalItems
         ? `No skills on page ${pagination.page}.`
-        : 'No skills yet. Create one with `struct agent skills create`.'
+        : `No skills yet. Create one with \`${selectedCommand()} agent skills create\`.`
     );
   } else if (pagination.totalPages > 1) {
     info(
@@ -240,7 +241,7 @@ export async function skillsListCommand(options: SkillsListOptions): Promise<voi
   }
   if (pagination.hasNext) {
     const limit = options.limit === undefined ? '' : ` --limit ${params.limit}`;
-    info(`More: struct agent skills list --page ${pagination.page + 1}${limit}`);
+    info(`More: ${selectedCommand()} agent skills list --page ${pagination.page + 1}${limit}`);
   }
 }
 

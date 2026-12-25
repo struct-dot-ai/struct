@@ -3,14 +3,33 @@ title: 'TypeScript SDK releases'
 description: 'Published @struct-ai/sdk releases for Node.js and TypeScript and what each one changed.'
 ---
 
-## Unreleased
+## 0.5.6 — not yet published
 
-- [Opt in to plain console logs](/observability/instrumentation/typescript#capture-plain-console-calls) with `STRUCT_CONSOLE_CAPTURE=true` on a Node preload or `consoleCapture: true` in `struct.init()`. Console calls still print locally. Choose an app logger to apply your own filters.
-- Preload export sockets, timers and retries no longer keep an idle service running by themselves. The two-second drain starts at `beforeExit`; address lookup, connecting and unfinished writes can still delay it.
+**Behavior change (`struct.init()` reads OpenTelemetry's service, version and environment):** if `struct.init()` leaves out `serviceName`, `serviceVersion` or `environment`, the SDK now takes it from `OTEL_SERVICE_NAME` or `OTEL_RESOURCE_ATTRIBUTES`. Before, it ignored those variables and used `default-agent`, `0.0.0` or `development`. An option you pass still wins.
 
-## 0.5.4 — not yet published
+- **Who is affected:** apps that leave out at least one of those options and set the matching variable. After the upgrade, what `struct.init()` sends appears under the new service or environment, and the Observations published for that pair apply. Dashboards and monitors that filter on the old name stop matching. If you leave out only the version, only `service.version` changes.
+- **Who is not affected:** apps that pass all three options, and apps that use only the `@struct-ai/sdk/start` or `@struct-ai/sdk/register` preload, which already read these variables.
+- **Before you upgrade:** to stay where you are, set `serviceName` and `environment` in `struct.init()` to the names you see in Struct today. To move, check that the app's key can read Observations for the new pair, and publish the Observations you want to keep there. If the key is refused, the SDK does not fall back to the old pair, and Observations capture nothing. See [Custom initialization](/observability/instrumentation/typescript#custom-initialization-or-an-sdk-without-the-combined-preload).
+
+Other changes:
+
+- **Both environment names:** telemetry from `struct.init()` now carries `deployment.environment.name` as well as `deployment.environment`.
+- **Less work in your app for each Observation event:** an event now takes less time on your app's own thread. The more fields it has, the more you save. The captured data is the same. The [change](https://github.com/struct-dot-ai/struct/pull/149) has the measurements.
+- **Observation health reports survive longer outages:** the SDK now sends them separately from your app's logs and keeps retrying for up to 60 seconds, up from about 10. After a short network problem, Struct is less likely to keep showing an old warning. Retries never extend the shutdown deadline.
+- **No false warning from worker threads:** when Node runs your startup file again in a worker thread, for example for a Pino transport, `struct.init()` no longer reports that the service doesn't support Observations (`worker_thread_unsupported`). Worker threads still capture nothing, and the main thread captures as before.
+- **The right provider for four more services:** calls made with `@anthropic-ai/sdk` to Together, Novita, AI/ML API and Ollama Cloud now have that provider in `gen_ai.provider.name` (`together`, `novita`, `aimlapi` or `ollama`) instead of `anthropic`. Update any dashboard or monitor that counts them under `anthropic`.
+
+## 0.5.5
+
+We skipped `0.5.4` on npm. This release includes all changes since `0.5.3`.
+
+`@struct-ai/sdk` is now licensed MIT. Releases up to `0.5.3` were licensed Apache-2.0. The package includes `THIRD_PARTY_NOTICES.txt` for the code bundled into it.
 
 - **Observations poll `https://obs-api.struct.ai`.** With Struct's default ingest endpoint and no `apiUrl` or `STRUCT_API_URL`, the Observations runtime now fetches its configuration and definitions from Struct's observability API, `https://obs-api.struct.ai`, instead of `https://api.struct.ai`. An `apiUrl` or `STRUCT_API_URL` you set is used as before. If your network allowlists outbound hosts, allow `obs-api.struct.ai` on HTTPS.
+- **One preload for a new service:** `@struct-ai/sdk/start` turns on whole-app telemetry and Observations and calls `struct.init()`, with no code change. Use it in an unbundled Node.js app that has no OpenTelemetry setup or other tracer yet. See [Configure instrumentation](/observability/instrumentation/typescript#configure-instrumentation).
+- **Agent spans stay in Struct beside another tracer:** when a tracer such as Datadog's replaces OpenTelemetry's tracer provider, the agent, tool and model spans from `struct.init()` still go to Struct. Before, they could go to the other tracer instead. This doesn't cover a `tracerProvider` you pass to `struct.init()`: spans go wherever that provider sends them. With `DD_TRACE_OTEL_ENABLED=true`, a `NodeTracerProvider` you create sends them to Datadog.
+- **Smaller bundles with Observations:** the SDK now writes its data more compactly in files with 16 or more functions. A generated test file of 1,000 small functions, minified with esbuild, went from 335 KB to 260 KB.
+- **Less to load for metrics:** `structMetricReader()` and the preloads load fewer files at startup.
 
 ## 0.5.3
 

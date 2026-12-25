@@ -150,6 +150,19 @@ See the test `create({stream:true}) ends the chat span when the raw Stream is co
 
 Verified by: [anthropic-stream.test.ts](../../sdks/node/test/integrations/anthropic-stream.test.ts)
 
+Leaving the loop early is not an error, although Anthropic's package then aborts its own request.
+When reading fails, record that error instead of the abort that follows it.
+
+Report the last count Anthropic sent for each kind of token, however the stream ends. A server tool
+such as web search can raise the input total after the stream has started. If reading stops before
+the final usage update, the latest reported output count may be lower than the eventual total. After
+that update, the final count is retained.
+
+See the tests `uses the last counts Anthropic sends` and
+`leaving the loop early is not an error and keeps the counts so far`.
+
+Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
+
 ## SDK-TS-16 — The host call runs once and its outcome is unchanged
 
 Execute the application callback exactly once. Even if span creation fails, return the original
@@ -205,6 +218,15 @@ subcounts of the inclusive total so consumers need no provider-specific correcti
 See the test `corrects input_tokens to include cache read + creation tokens`.
 
 Verified by: [anthropic.test.ts](../../sdks/node/test/integrations/anthropic.test.ts)
+
+When a model declines and a fallback model answers, Anthropic's main counts cover only the model
+that answered. Add up every `message` and `fallback_message` entry in `usage.iterations` instead,
+under the name of the model that answered. Report thinking tokens as a subcount of the output when
+there are any. The counts are the same through LangChain.
+
+See the test `adds up every attempt when a fallback model answers`.
+
+Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
 
 ## SDK-TS-21 — The reported SDK version matches the package version
 
@@ -334,12 +356,19 @@ Verified by: [otel-factories.test.ts](../../sdks/node/test/otel-factories.test.t
 ## SDK-TS-32 — Factory batching and attempt limits
 
 Batch spans and logs with a queue of 10,000, a maximum batch of 100 and a 1,000 ms interval.
+At shutdown, send what `struct.init()` and the preloads still hold ten requests at a time. Put as many
+batches in a request as fit in 100 KiB, and double that size after each answer within a second, up
+to 1 MiB. Send a larger batch alone. A backlog then takes a few round trips instead of one for
+every 100 records. Starting at 100 KiB can reduce timeouts on slower connections; very slow uploads
+may still trigger retries and outlast the app's stop deadline.
 For each attempt, set the connected socket's inactivity timeout to the smaller of three seconds
 and the remaining export budget. Incoming data restarts the timer, so the attempt can last longer.
 
 See the test `each signal's first attempt gives up after 3 s, and the next one delivers it`.
 
 Verified by: [otel-factories.test.ts](../../sdks/node/test/otel-factories.test.ts)
+
+Verified by: [final-send.test.ts](../../sdks/node/test/final-send.test.ts)
 
 Verified by: [attempt timeouts](../../sdks/node/src/export-attempts.ts)
 

@@ -53,6 +53,7 @@ import {
   buildLogExporter,
   buildSpanExporter,
   normalizeExportIdentity,
+  sendAllAtShutdown,
 } from "./exporters.js";
 import {
   DEFAULT_FLUSH_TIMEOUT_MS,
@@ -794,7 +795,7 @@ export class StructSDK {
         const spanExporter = buildSpanExporter(target, this._internalLogger);
         if (startup?.sdk === this) startup.exporters.push(spanExporter);
         const SpanBatch = (target.preload && startup?.batches?.BatchSpanProcessor) || BatchSpanProcessor;
-        const spanProcessor = new SpanBatch(spanExporter, { ...BATCH_SETTINGS });
+        const spanProcessor = sendAllAtShutdown(new SpanBatch(spanExporter, { ...BATCH_SETTINGS }), spanExporter);
 
         this._spanFanout = new FanoutSpanProcessor();
         this._tracerProvider = new NodeTracerProvider({
@@ -983,7 +984,11 @@ export class StructSDK {
               this._internalLogger.warn("Observation polling is off. Use a signed key with telemetry:write and observations:read for this service and environment.");
             }
           }
-          this._internalLogger.debug(`Struct SDK Observations not started: ${started.notStarted}`);
+          this._internalLogger.debug(
+            started.notStarted === "worker_thread"
+              ? "Struct SDK Observations run on the main thread only; this worker thread captures nothing"
+              : `Struct SDK Observations not started: ${started.notStarted}`
+          );
           return;
         }
         this._observations = started.runtime;
@@ -1020,7 +1025,10 @@ export class StructSDK {
     const startup = peekNodeStart();
     if (startup?.sdk === this) startup.exporters.push(logExporter);
     const LogBatch = (startup?.sdk === this && startup.batches?.BatchLogRecordProcessor) || BatchLogRecordProcessor;
-    const logProcessor = new GatedLogRecordProcessor(guardBatch(new LogBatch({ exporter: logExporter, ...BATCH_SETTINGS })));
+    const logProcessor = sendAllAtShutdown(
+      new GatedLogRecordProcessor(guardBatch(new LogBatch({ exporter: logExporter, ...BATCH_SETTINGS }))),
+      logExporter
+    );
     const logFanout = new FanoutLogRecordProcessor();
     this._logFanout = logFanout;
     this._loggerProvider = new LoggerProvider({
@@ -1244,11 +1252,14 @@ export class StructSDK {
    */
   flush(timeoutMs?: number): Promise<void> {
     const timeout = flushTimeout(timeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS);
+    const began = Date.now();
     return flushStructComponents(timeout).then(
       (completed) => {
         if (completed) return;
         safe(
-          () => this._internalLogger.debug(`Struct SDK flush stopped waiting after ${timeout}ms (ingest may be slow)`),
+          () => this._internalLogger.debug(
+            `Struct SDK flush stopped waiting after ${Math.min(timeout, Date.now() - began)}ms (ingest may be slow)`
+          ),
           "flush.timeout_log",
           this._internalLogger
         );

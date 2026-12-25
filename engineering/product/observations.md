@@ -236,3 +236,21 @@ Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 See `publication_and_the_typed_writer_allow_the_same_fields`.
 
 Verified by: [observations.rs](../../crates/struct-server/src/observations.rs)
+
+## OBS-11 — Report author intent beside live delivery
+
+A verification gives each Observation an `activationExpectation`, read from the revision it
+checks. It is `awaiting_code` when the Observation is in the baseline and its description starts
+with the exact line `[awaiting-code]`, ended by LF or CRLF. Any other description gives
+`current_code`, and so does an Observation that only an overlay offers.
+
+Intent never changes the evidence. A marked baseline the SDK refuses is `awaiting_code` and
+`unhealthy` with its original reason, and counts as unhealthy in the summary. An overlay or a stop
+keeps the baseline's intent. Struct neither detects deployments nor clears the line; clearing it
+with `setDescription` changes only the expectation.
+
+See `a_baseline_awaiting_code_is_told_from_its_live_status` and
+`the_last_of_501_observations_is_found_across_pages_and_publications`.
+
+Verified by: [observation_reads_scenarios.rs](../../crates/struct-api/tests/observation_reads_scenarios.rs)
+Verified by: [observation_reads_stores.rs](../../crates/struct-store/tests/observation_reads_stores.rs)

@@ -281,7 +281,7 @@ can take.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `STRUCT_SESSION_COOKIE_SECURE` | `on` | `off` sends the [sign-in](accounts.md) cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than `localhost`. Only for testing: anyone on the network can then read the cookie |
+| `STRUCT_SESSION_COOKIE_SECURE` | `on` | `off` sends the [sign-in](accounts.md) cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than `localhost` or `127.0.0.1`. Only for testing: anyone on the network can then read the cookie |
 
 ## Logs
 

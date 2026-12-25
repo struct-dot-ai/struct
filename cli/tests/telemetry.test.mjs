@@ -511,7 +511,10 @@ test('names the server could not check are a warning on stderr; the result still
     checked.stderr,
     /couldn't check these names against your telemetry: http\.route \(traces, busy\)/
   );
-  assert.match(checked.stderr, /struct telemetry describe/);
+  assert.match(
+    checked.stderr,
+    /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ telemetry describe/
+  );
   struct.state.api = async () => ({ body: { ok: true, errors: [], result: { rows: [] } } });
   const clean = await run(['telemetry', 'query', '--document', DOC, '--json']);
   assert.equal(clean.code, 0);

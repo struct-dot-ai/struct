@@ -57,6 +57,11 @@ import {
   toOutputMessages,
   toSystemInstructions,
 } from "./anthropic-content.js";
+import {
+  setAnthropicUsage,
+  updateUsage,
+  type AnthropicUsage,
+} from "./anthropic-usage.js";
 
 const STRUCT_WRAPPED = Symbol.for("struct.wrapped");
 const STRUCT_ORIGINAL = Symbol.for("struct.original");
@@ -101,12 +106,7 @@ interface ResponseMessage {
   model?: string;
   stop_reason?: string | null;
   content?: unknown;
-  usage?: {
-    input_tokens?: number;
-    output_tokens?: number;
-    cache_read_input_tokens?: number;
-    cache_creation_input_tokens?: number;
-  };
+  usage?: AnthropicUsage;
 }
 
 function setActiveContext(sdk: StructSDK): void {
@@ -478,12 +478,33 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     const liveCtx = ctx;
     const storeSnapshot = snapshotStore();
 
+    // What Anthropic has reported so far, recorded however the stream ends.
+    const usage: AnthropicUsage = {};
+    let fallbackModel: string | undefined;
+    const readEvent = (event: {
+      message?: { usage?: AnthropicUsage };
+      usage?: AnthropicUsage;
+      content_block?: { type?: string; to?: { model?: string } };
+    }): void => {
+      updateUsage(usage, event?.message?.usage ?? event?.usage);
+      // Another model takes over here. message_start named the one that declined.
+      if (event?.content_block?.type === "fallback") {
+        fallbackModel = event.content_block.to?.model ?? fallbackModel;
+      }
+    };
     let finalized = false;
     const finalize = (result: ResponseMessage | undefined, err: unknown) => {
       if (finalized) return;
       finalized = true;
       runWithStore(storeSnapshot, () => {
         if (err) {
+          if (Object.keys(usage).length > 0) {
+            safe(
+              () => setAnthropicUsage(liveSpan, usage),
+              "anthropic.stream.set_usage",
+              internalLogger
+            );
+          }
           safe(
             () => recordSpanError(liveSpan, err, sdk.emitSpanContent),
             "anthropic.stream.record_error",
@@ -493,7 +514,17 @@ export function wrapStream(original: StreamMethod): StreamMethod {
           safe(
             () =>
               otelContext.with(liveCtx, () =>
-                setChatResponseAttrs(liveSpan, sdk, result, logger, streamProvider)
+                setChatResponseAttrs(
+                  liveSpan,
+                  sdk,
+                  {
+                    ...result,
+                    model: fallbackModel ?? result.model,
+                    usage: result.usage && { ...result.usage, ...usage },
+                  },
+                  logger,
+                  streamProvider
+                )
               ),
             "anthropic.stream.set_response_attrs",
             internalLogger
@@ -584,11 +615,12 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     // ORIGINAL stream object unchanged.
     try {
       const ee = stream as unknown as {
-        on?: (event: string, cb: (arg?: unknown) => void) => unknown;
+        on?: (event: string, cb: (arg?: unknown, snapshot?: unknown) => void) => unknown;
         then?: (
           onFulfilled: (v: unknown) => unknown,
           onRejected: (e: unknown) => unknown
         ) => unknown;
+        controller?: { signal?: AbortSignal };
         [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
       };
 
@@ -596,6 +628,19 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       // thenable, but check `.on` before `.then` defensively in case some
       // future stream shape exposes both.
       if (ee && typeof ee.on === "function") {
+        let soFar: ResponseMessage | undefined;
+        ee.on("streamEvent", (event: unknown, snapshot: unknown) => {
+          soFar = snapshot as ResponseMessage;
+          safe(
+            () => readEvent(event as Parameters<typeof readEvent>[0]),
+            "anthropic.stream.read_event",
+            internalLogger
+          );
+        });
+        observeLeaving(ee, () => {
+          // An abort the caller asked for is still an abort.
+          if (!ee.controller?.signal?.aborted) finalize(soFar, undefined);
+        });
         ee.on("finalMessage", (msg: unknown) => {
           finalize(msg as ResponseMessage, undefined);
         });
@@ -671,6 +716,32 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       return stream;
     }
 
+    // Leaving the loop makes MessageStream abort its own request, so `onLeave`
+    // runs before it does. Otherwise that abort would be taken for a failure.
+    function observeLeaving(
+      target: { [Symbol.asyncIterator]?: () => AsyncIterator<unknown> },
+      onLeave: () => void
+    ): void {
+      const guarded = (step: () => void) =>
+        safe(step, "anthropic.stream.observe_leaving", internalLogger);
+      guarded(() => {
+        const iterate = target[Symbol.asyncIterator]?.bind(target);
+        if (!iterate) return;
+        target[Symbol.asyncIterator] = () => {
+          const inner = iterate();
+          guarded(() => {
+            const leave = inner.return?.bind(inner);
+            if (!leave) return;
+            inner.return = (value?: unknown) => {
+              guarded(onLeave);
+              return leave(value);
+            };
+          });
+          return inner;
+        };
+      });
+    }
+
     function instrumentRawStream(raw: unknown): unknown {
       const it = raw as {
         [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
@@ -698,23 +769,23 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       // `.on()`/asyncIterator paths in wrapStream) also guards its own call
       // to instrumentRawStream, so this is defense-in-depth, not the only
       // guard.
+      //
+      // Anthropic's Stream also aborts its own request whenever its iterator
+      // stops before the last event: when the caller leaves the loop, and when
+      // reading fails. So an abort during an iterator call says nothing by
+      // itself. How that call settles does.
+      let iteratorCalls = 0;
+      let abortReason: unknown;
       try {
         const ctrl = (raw as { controller?: { signal?: AbortSignal } }).controller;
         const sig = ctrl?.signal;
         if (sig) {
-          if (sig.aborted) {
-            finalize(undefined, (sig as { reason?: unknown }).reason ?? new Error("aborted"));
-          } else {
-            sig.addEventListener(
-              "abort",
-              () =>
-                finalize(
-                  undefined,
-                  (sig as { reason?: unknown }).reason ?? new Error("aborted")
-                ),
-              { once: true }
-            );
-          }
+          const onAbort = () => {
+            abortReason = (sig as { reason?: unknown }).reason ?? new Error("aborted");
+            if (iteratorCalls === 0) finalize(undefined, abortReason);
+          };
+          if (sig.aborted) onAbort();
+          else sig.addEventListener("abort", onAbort, { once: true });
         }
       } catch {
         // Swallow — no abort-driven finalize wiring for this stream, but
@@ -724,8 +795,6 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       const acc: {
         id?: string;
         model?: string;
-        inputTokens?: number;
-        outputTokens?: number;
         stopReason?: string;
       } = {};
       const originalIter = it[Symbol.asyncIterator]!.bind(it);
@@ -734,9 +803,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
           const inner = originalIter();
           return {
             next: () =>
-              runWithStore(storeSnapshot, () =>
-                inner.next().then(
+              runWithStore(storeSnapshot, () => {
+                iteratorCalls++;
+                return inner.next().then(
                   (res) => {
+                    iteratorCalls--;
                     // accumulate()/accToResponseMessage() inspect provider-owned
                     // values (a proxy getter can throw; accToResponseMessage
                     // JSON.parses input_json_delta, which may be malformed). A
@@ -745,23 +816,26 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                     // (finalize with no result) and return the original res.
                     try {
                       if (!res.done) accumulate(acc, res.value);
-                      else finalize(accToResponseMessage(acc), undefined);
+                      if (abortReason !== undefined) finalize(undefined, abortReason);
+                      else if (res.done) finalize(accToResponseMessage(acc), undefined);
                     } catch {
                       finalize(undefined, undefined);
                     }
                     return res;
                   },
                   (err) => {
+                    iteratorCalls--;
                     finalize(undefined, err);
                     throw err;
                   }
-                )
-              ),
+                );
+              }),
             return: (v?: unknown) =>
               runWithStore(storeSnapshot, () => {
                 // Settle the inner iterator's cleanup BEFORE finalizing, so a
                 // cleanup rejection is recorded as ERROR rather than the span
                 // being closed OK while the caller receives a rejection.
+                iteratorCalls++;
                 const ret = inner.return
                   ? inner.return(v)
                   : Promise.resolve({ value: v, done: true as const });
@@ -843,28 +917,25 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         type?: string;
         index?: number;
         message?: ResponseMessage;
-        content_block?: { type?: string; id?: string; name?: string; text?: string };
+        content_block?: {
+          type?: string;
+          id?: string;
+          name?: string;
+          text?: string;
+          to?: { model?: string };
+        };
         delta?: {
           type?: string;
           stop_reason?: string;
           text?: string;
           partial_json?: string;
         };
-        usage?: { output_tokens?: number };
+        usage?: AnthropicUsage;
       };
+      readEvent(e);
       if (e?.type === "message_start" && e.message) {
         acc.id = e.message.id;
         acc.model = e.message.model;
-        acc.inputTokens = e.message.usage?.input_tokens;
-        // Cached `create({stream:true})` requests carry cache token counts
-        // on message_start's usage (never on message_delta's) — without
-        // these, the synthesized ResponseMessage under-reports input usage
-        // (setChatResponseAttrs adds them into the total) and omits both
-        // cache attributes entirely, unlike the non-streaming and
-        // MessageStream (`.on("finalMessage")`) paths, which pass the SDK's
-        // own parsed usage straight through.
-        acc.cacheReadTokens = e.message.usage?.cache_read_input_tokens;
-        acc.cacheCreationTokens = e.message.usage?.cache_creation_input_tokens;
       } else if (e?.type === "content_block_start" && typeof e.index === "number") {
         // Assemble content blocks so the synthesized response carries
         // `content` — without it, setChatResponseAttrs's `if (response.content)`
@@ -915,9 +986,6 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         }
       } else if (e?.type === "message_delta") {
         if (e.delta?.stop_reason) acc.stopReason = e.delta.stop_reason;
-        if (e.usage?.output_tokens !== undefined) {
-          acc.outputTokens = e.usage.output_tokens;
-        }
       }
     }
 
@@ -935,7 +1003,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       acc: Record<string, unknown>
     ): ResponseMessage | undefined {
       const blocks = acc.blocks as Record<number, RawBlock> | undefined;
-      if (acc.id === undefined && acc.inputTokens === undefined && !blocks) {
+      if (acc.id === undefined && usage.input_tokens === undefined && !blocks) {
         return undefined;
       }
       // Rebuild content in ascending block index, shaped like the SDK's own
@@ -962,17 +1030,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         model: acc.model as string | undefined,
         stop_reason: acc.stopReason as string | undefined,
         content: content as ResponseMessage["content"],
-        usage: {
-          input_tokens: acc.inputTokens as number | undefined,
-          output_tokens: acc.outputTokens as number | undefined,
-          // Raw fields only — setChatResponseAttrs remains the single place
-          // that adds these into the reported total, matching the
-          // non-streaming/MessageStream contract exactly.
-          cache_read_input_tokens: acc.cacheReadTokens as number | undefined,
-          cache_creation_input_tokens: acc.cacheCreationTokens as
-            | number
-            | undefined,
-        },
+        usage,
       };
     }
   };
@@ -1058,28 +1116,7 @@ function setChatResponseAttrs(
   logger: Logger | undefined,
   provider = "anthropic"
 ): void {
-  const usage = response.usage;
-  if (usage) {
-    const inputTokens = usage.input_tokens ?? 0;
-    const outputTokens = usage.output_tokens ?? 0;
-    const cacheRead = usage.cache_read_input_tokens ?? 0;
-    const cacheCreation = usage.cache_creation_input_tokens ?? 0;
-    // Anthropic's input_tokens excludes cached tokens — add them back for the true total.
-    span.setAttribute(
-      GEN_AI.USAGE_INPUT_TOKENS,
-      inputTokens + cacheRead + cacheCreation
-    );
-    span.setAttribute(GEN_AI.USAGE_OUTPUT_TOKENS, outputTokens);
-    if (cacheRead) {
-      span.setAttribute(GEN_AI.USAGE_CACHE_READ_INPUT_TOKENS, cacheRead);
-    }
-    if (cacheCreation) {
-      span.setAttribute(
-        GEN_AI.USAGE_CACHE_CREATION_INPUT_TOKENS,
-        cacheCreation
-      );
-    }
-  }
+  if (response.usage) setAnthropicUsage(span, response.usage);
 
   if (response.model) {
     span.setAttribute(GEN_AI.RESPONSE_MODEL, response.model);
