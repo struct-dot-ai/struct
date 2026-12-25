@@ -193,6 +193,18 @@ it('has a fixed number of blocks', () => {
   expect(shared.claim(999)).toBe(blocks[7]);
 });
 
+it('is reserved once, and not where the environment turns Observations off', () => {
+  vi.stubEnv('STRUCT_OBSERVATIONS', 'off');
+  connectThreads();
+  expect(peekThreads()).toBeUndefined();
+  vi.unstubAllEnvs();
+  connectThreads();
+  const threads = peekThreads();
+  connectThreads();
+  expect(threads).toBeDefined();
+  expect(peekThreads()).toBe(threads);
+});
+
 it('frees the blocks of a terminated worker and of those it had started', { timeout: 60_000 }, async () => {
   connectThreads();
   const { shared, config } = peekThreads()!, memory = new WorkerMemory({ shared, config });

@@ -1583,7 +1583,7 @@ export class Core {
   measureWorkers(measured: Measured): void {
     const { metric, count, first, last, value, histogram } = measured;
     const instrument = this.instruments[metric];
-    if (instrument === undefined || (instrument.kind === HISTOGRAM) !== (histogram !== null)) {
+    if (instrument === undefined) {
       this.refuseWorkers('metric_unregistered', count, hexBytes(metric, 32) ?? undefined);
       return;
     }

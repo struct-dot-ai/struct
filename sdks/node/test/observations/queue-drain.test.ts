@@ -5,10 +5,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { Worker } from 'node:worker_threads';
 import { gunzipSync } from 'node:zlib';
 
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
@@ -22,7 +24,9 @@ import { nodeHttp, type HttpResponse } from '../../src/observations/runtime/http
 import { startObservations } from '../../src/observations/runtime/index.js';
 import { type ModuleRecord, RUNTIME_SYMBOL, type ObservationsRuntime } from '../../src/observations/runtime/runtime.js';
 import { WorkerLink } from '../../src/observations/runtime/worker-link.js';
+import { type Block, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
 import { RecordWriter } from '../../src/observations/runtime/worker-records.js';
+import type { Workers } from '../../src/observations/runtime/workers.js';
 import { BLOCK_BYTES, CONTROL_BYTES, freeBlock, peekThreads } from '../../src/observations/worker-threads.js';
 import { OtlpSink, decodeLogs, itemsOf } from '../helpers/otlp-sink.js';
 import { cleanupHarness, compile, configPackage, decodeAll, ENVIRONMENT, fakeApi, healthLogger, type ObservationEntry, SERVICE } from './runtime-harness.js';
@@ -118,13 +122,14 @@ async function fixture(body: unknown = SMALL, receive: (events: () => number[]) 
       for (let i = 0; i < count; i++) take({ n: next++, text });
     },
     captured: () => next,
+    health,
     /** What captures in a worker thread, here in this one: that waits in shared memory until the runtime reads it. */
     worker: (thread: number, module = '@acme/agent/' + file, untold = 0, told = true) => {
       const { sites } = (Reflect.get(runtime, 'modules') as ModuleRecord[])[0];
       const link = new WorkerLink(threads, thread), core = new Core(() => null);
       if (!told) Reflect.set(link, 'tell', () => undefined);
       link.module(module, file, sites, []);
-      const block = link.memory.block(thread - 1);
+      const block = Reflect.get(link, 'block') as Block;
       block.announce(untold);
       core.passOn = new RecordWriter(block);
       expect(core.configure({ resource: [] })).toBeNull();
@@ -270,6 +275,60 @@ it('ends a flush once all that worker threads captured before it has arrived, th
   expect(f.captured()).toBeGreaterThan(f.batches().flat().length);
 });
 
+it('covers with each flush all that worker threads captured before that one started', async () => {
+  // The second flush's own batch gets a late answer.
+  const f = await fixture(LARGE, (events) => new Promise((resolve) => setTimeout(resolve, events().includes(267) ? 200 : 0, answer(202))));
+  const workers = [f.worker(1), f.worker(2)];
+  f.capture(254);
+  workers[0](7);
+  const first = f.runtime.forceFlush();
+  workers[1](7);
+  await f.runtime.forceFlush();
+  expect(f.batches().flat().sort((a, b) => a - b)).toEqual(numbers(268));
+  await first;
+});
+
+it('reports what a worker thread could not pass on, and one without memory, before the flush that sends such reports', async () => {
+  const f = await fixture(LARGE);
+  // There is room for seven.
+  f.worker(1)(9);
+  new WorkerMemory(peekThreads()!).unserved();
+  f.runtime.prepareFlush();
+  expect(f.health.records.map(({ observationId, code }) => [observationId, code])).toEqual([['queue', 'queue_full'], ['', 'worker_threads_not_captured']]);
+  await f.runtime.forceFlush();
+  expect(f.counters()).toEqual({ 'queue event queue_full': 2 });
+});
+
+it('stops capture after ten errors in the SDK, in this thread and worker threads together', async () => {
+  const f = await fixture(), shared = new WorkerMemory(peekThreads()!);
+  Reflect.set(f.runtime, 'faults', 6);
+  for (const left of [1, 0]) {
+    shared.faults(left === 0 ? 1 : 3);
+    f.runtime.tickNow();
+    expect(f.health.records.map(({ code }) => code)).toEqual(left === 0 ? ['repeated_faults'] : []);
+  }
+});
+
+it('takes all that an ended worker thread left once the queue has room for it, and only then gives its memory to the next', async () => {
+  const f = await fixture({ ...SMALL, emit: { ...SMALL.emit, metrics: counters(1) } }), block = new WorkerMemory(peekThreads()!).block(0);
+  const captureAndEnd = async (count: number) => {
+    const thread = new Worker('setInterval(() => undefined, 1_000)', { eval: true });
+    await once(thread, 'online');
+    f.worker(thread.threadId)(count);
+    await thread.terminate();
+  };
+  await captureAndEnd(1);
+  expect(block.owner).toBe(0);
+  const room = vi.spyOn(f.core, 'hasRoom', 'get').mockReturnValue(false);
+  await captureAndEnd(3);
+  expect(block.owner).not.toBe(0);
+  room.mockRestore();
+  await f.runtime.forceFlush();
+  expect(block.owner).toBe(0);
+  expect(f.batches().flat()).toEqual(numbers(4));
+  expect(f.decoded().flatMap((batch) => batch.metrics)).toHaveLength(4);
+});
+
 const module = '@acme/agent/src/job.ts';
 const job = { ...SMALL, target: { ...SMALL.target, module }, emit: { metrics: counters(1) } };
 
@@ -282,6 +341,22 @@ it('keeps what a worker thread measured until it has read of that function, not 
   await f.runtime.forceFlush();
   expect(f.runtime.coreHealth()!.refused).toEqual({});
   expect(f.decoded().flatMap((batch) => batch.metrics).map(({ value }) => value)).toEqual([254, 255, 256].map((n) => ({ sum: String(n) })));
+});
+
+it('knows a function from the worker thread that loaded it, until this thread loads it too', async () => {
+  const f = await fixture(SMALL, undefined, { job });
+  f.worker(1, module)(1);
+  // As if this thread had loaded no file with functions.
+  Reflect.set(f.runtime, 'modules', []);
+  f.runtime.prepareFlush();
+  expect(f.health.records.map(({ code }) => code)).not.toContain('no_transform_active');
+  const { take } = evaluate(guard(source, 'src/job.ts').code, 'src/job.ts') as { take(item: { n: number; text: string }): number };
+  take({ n: 7, text: '' });
+  await f.runtime.forceFlush();
+  expect(f.decoded().flatMap((batch) => batch.metrics).map(({ value }) => value)).toEqual([{ sum: '0' }, { sum: '7' }]);
+  const workers = Reflect.get(f.runtime, 'workers') as Workers;
+  for (let i = 0; i < 20_001; i++) workers.module('file ' + i, 0, '');
+  expect(Object.keys(peekThreads()!.modules)).toHaveLength(20_000);
 });
 
 it('counts what a worker thread measured as lost once the app stops, when it never got to tell of that function', async () => {

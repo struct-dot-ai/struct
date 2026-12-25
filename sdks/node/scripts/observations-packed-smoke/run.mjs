@@ -14,9 +14,9 @@
 //   named Worker, keeps the internal class's method guarded as Worker.prototype.run and guards
 //   the exported one as default.prototype.run: each Observation delivers one event; the same holds
 //   when the other Worker is a class exported inside the exported class's superclass expression;
-// - a worker thread that loads a guarded module and calls `struct.init()` gets no runtime: its
-//   function returns as written, its guards stay dormant, it sends no configuration request or
-//   batch, and the main thread keeps polling and capturing after the worker exits;
+// - a worker thread that loads a guarded module and calls `struct.init()` gets no runtime and sends
+//   no configuration request: its function returns as written, the main thread sends what that call
+//   captured under its own service, and it keeps polling and capturing after the worker exits;
 // - `struct.flush()` and `struct.shutdown()` deliver the rest, and shutdown leaves every guard
 //   slot dormant and polling stopped.
 //
@@ -141,12 +141,10 @@ struct.init({ ingestKey: "sk-smoke", endpoint: ${JSON.stringify(api)}, apiUrl: $
 const value = plan(4);
 await new Promise((r) => setTimeout(r, 2500));
 const registry = globalThis[Symbol.for("struct.observations.runtime/1")];
-const records = (registry?.modules ?? []).map((e) => (typeof e?.deref === "function" ? e.deref() : e)).filter(Boolean);
 const result = {
   value,
   guarded: String(plan).includes("__struct_obs_"),
   owner: registry?.owner !== undefined,
-  slots: records.flatMap((r) => r.slots),
 };
 await struct.shutdown(1000);
 parentPort.postMessage(result);
@@ -285,9 +283,9 @@ const checks = {
   "child exited 0": out.status === 0,
   "worker's function returned as written": workerResult?.value?.total === 8,
   "worker's module is guarded (the preload runs in workers)": workerResult?.guarded === true,
-  "worker got no runtime and its guards stayed dormant": workerResult?.owner === false && Array.isArray(workerResult?.slots) && workerResult.slots.length > 0 && workerResult.slots.every((slot) => slot === 0),
+  "worker got no runtime": workerResult?.owner === false,
   "no configuration request from the worker": requests.every((r) => r.service !== "smoke-worker"),
-  "no batch from the worker": !decoded.events.some((e) => e.event === "smoke.plan.result" && e.fields["smoke.total"]?.int === "8"),
+  "main thread sends what the worker captured, under its own service": decoded.events.filter((e) => e.event === "smoke.plan.result" && e.fields["smoke.total"]?.int === "8").length === 1 && !batches.some((batch) => batch.body.includes("smoke-worker")),
   "main thread polls after the worker exits": mainPolls.some((r) => r.at > workerDoneAt && r.at <= shutdownAt),
   "main thread captures after the worker exits": decoded.events.some((e) => e.event === "smoke.plan.result" && e.fields["smoke.total"]?.int === "10"),
   "configuration arrived": /configured: true/.test(out.text),

@@ -187,9 +187,10 @@ export class Workers implements RecordTarget, MetricTarget {
   }
 
   module(id: string, part: number, listing: string): void {
-    const known = (this.threads.modules[id] ??= { __proto__: null } as unknown as Record<number, string>);
+    const { modules } = this.threads, known = modules[id] ?? ({ __proto__: null } as unknown as Record<number, string>);
     if (known[part] === listing || (known[part] === undefined && ++this.listings > MAX_LISTINGS)) return;
     known[part] = listing;
+    modules[id] = known;
     this.changed.add(id);
   }
 

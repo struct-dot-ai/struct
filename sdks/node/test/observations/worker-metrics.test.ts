@@ -7,8 +7,8 @@ import { Worker } from 'node:worker_threads';
 
 import { afterAll, describe, expect, it } from 'vitest';
 
-import type { Entry, PointRecord } from '../../src/observations/runtime/core/codec.js';
-import { Core, GAUGE, HISTOGRAM, type MetricAction } from '../../src/observations/runtime/core/core.js';
+import { Encoded, type Entry, metricPointBytes, type PointRecord } from '../../src/observations/runtime/core/codec.js';
+import { Core, GAUGE, HISTOGRAM, type MetricAction, metricKey } from '../../src/observations/runtime/core/core.js';
 import { FLOAT, INT, STRING } from '../../src/observations/runtime/core/values.js';
 import { type Block, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
 import { type Measured, MetricWriter, readMetrics } from '../../src/observations/runtime/worker-metrics.js';
@@ -74,10 +74,11 @@ function capturing(passOn?: RecordWriter, redaction?: string[]) {
   const module = core.registerModule(target.module, { sites: [site] });
   const { payload, ...size } = configPackage(records, records.map(({ observation, record }) => ({ id: observation, definitions: [record.artifact.definition_id] })));
   expect(core.init(Buffer.from(JSON.stringify({ format: 'struct-config/1', kind: 'full', scope: { incarnation: 'r' }, ...size })), payload)).toBeNull();
+  const enter = (args: unknown[], at: number) => core.enter(core.bind(module, 1)[0], undefined, args, at);
   return {
-    core,
+    core, enter,
     call(args: unknown[], at: number, took: number, thrown = false) {
-      core.exit(core.enter(core.bind(module, 1)[0], undefined, args, at), thrown ? 1 : 0, undefined, at + took);
+      core.exit(enter(args, at), thrown ? 1 : 0, undefined, at + took);
     },
     /** The interval's points: a histogram with its buckets, sums as far as the order of adding doesn't show, and times counted back from the end. */
     points(at: number): Record<string, any> {
@@ -140,7 +141,7 @@ describe('metrics from worker threads', () => {
       const calls = interval > 1 && interval < 13 ? 0 : 400;
       for (let i = 0; i < calls; i++) {
         at += 1000 + Math.floor(random() * 1_000_000);
-        const n = Math.floor(random() * 10 ** Math.floor(random() * 12)), x = Math.floor(random() * 4) === 0 ? 0 : Math.floor(random() * 1e6) / 1024;
+        const n = Math.floor((random() - 0.1) * 10 ** Math.floor(random() * 12)), x = Math.floor(random() * 4) === 0 ? 0 : Math.floor(random() * 1e6) / 1024;
         const args = [n, x, ['GET', 'PUT', 'naïve – 東京', ''][Math.floor(random() * 4)], random() < 0.5];
         const took = Math.floor(random() * 5_000_000), thrown = random() < 0.1;
         one.call(args, at, took, thrown);
@@ -155,6 +156,10 @@ describe('metrics from worker threads', () => {
     }
     expect(seen).toBeGreaterThan(100);
     expect(main.core.health().refused).toEqual(one.core.health().refused);
+    // A counter doesn't go down, in no thread.
+    expect(main.core.health().refused.invalid_measurement).toBeGreaterThan(0);
+    // Attributes that a worker wrote take their own bytes in a batch.
+    expect(metricPointBytes([STRING], 0, new Encoded(new Uint8Array(9), 2, 7)) - metricPointBytes([], 0)).toBe(7);
   });
 
   it('keep a gauge at its latest value, whichever thread is read last', () => {
@@ -174,7 +179,7 @@ describe('metrics from worker threads', () => {
     take(main.core, threads[0].block);
     expect(latest(9000)).toEqual({ gauge: '4611686018427387905' });
     // Values from before that one don't count as series of the next interval.
-    for (let i = 0; i < 2000; i++) {
+    for (let i = 0; i <= 2000; i++) {
       threads[1].call([6, 0, '', true], 7000, 0);
       take(main.core, threads[1].block);
       if (i === 0) expect(latest(9500)).toEqual({ gauge: '4611686018427387905' });
@@ -201,6 +206,10 @@ describe('metrics from worker threads', () => {
     for (const n of [1 - 2 ** 53, 2n ** 53n + 1n]) other.call([n, 0, '', false], 10_000, 0);
     take(main.core, other.block);
     expect(main.points(11_000)['work.open [{"bool":false}]'].value).toEqual({ sum: '2' });
+    // Small ones take one place in the table together, whatever their type.
+    for (let i = 0; i < 4000; i++) other.call([BigInt(i % 2), 0, '', true], 12_000 + i, 0);
+    take(main.core, other.block);
+    expect(main.core.health().refused.queue_full).toBeUndefined();
   });
 
   it('mask what the worker masks, in series of their own', () => {
@@ -216,6 +225,32 @@ describe('metrics from worker threads', () => {
       ['work.sizes [{"bool":true},{"state":"redacted"}]', 1],
       ['work.sizes [{"state":"redacted"},{"string":"secret"}]', 1],
     ]);
+    expect(metricKey(['a', 'a'], [0], [false, true])).not.toBe(metricKey(['a', 'a'], [1], [true, false]));
+  });
+
+  it('go into the series for all beyond the limit, and are counted there one by one', () => {
+    const main = capturing(), other = worker(new WorkerMemory(buffers()), 1);
+    for (let i = 0; i < 2000; i++) main.call([1, 1, `label-${i}`, true], 1000 + i, 0);
+    for (let i = 0; i < 3; i++) other.call([1, 1, 'one more', true], 4000 + i, 0);
+    take(main.core, other.block);
+    // Three metrics have a label.
+    expect(main.core.health().refused).toEqual({ series_limit: 3 * 3 });
+  });
+
+  it('include a call that ends once its Observation has changed', async () => {
+    const main = capturing(), other = worker(new WorkerMemory(buffers()), 1);
+    const serve = async (revision: number) => {
+      const { payload, ...size } = configPackage(records, records.map(({ observation, record }) => ({ id: observation, revision, definitions: [record.artifact.definition_id] })));
+      const scope = { tenantId: 't', service: 's', environment: 'e', incarnation: 'r' };
+      const plan = await other.core.preparePackage(Buffer.from(JSON.stringify({ format: 'struct-config/1', kind: 'full', scope, result: { revision }, ...size })), payload, () => true, null);
+      expect(typeof plan === 'string' ? plan : other.core.publishPrepared(plan)).toBe(true);
+    };
+    await serve(1);
+    const open = other.enter([1, 1, 'a', true], 1000);
+    await serve(2);
+    other.core.exit(open, 0, undefined, 3000);
+    take(main.core, other.block);
+    expect(main.points(5000)['work.return []']?.value).toEqual({ sum: '1' });
   });
 
   it('are counted by Observation once a table has no room for another series, and fit again once read', () => {
@@ -270,23 +305,47 @@ describe('metrics from worker threads', () => {
     }
   });
 
-  it('stay whole when the app runs out of stack in the middle of a measurement', () => {
-    const block = new WorkerMemory(buffers()).claim(1)!, writer = new MetricWriter(block);
-    const calls = action(0, [STRING], false);
-    let tried = 0, added = 0, counted = 0;
-    const dive = (): void => {
-      try { dive(); } catch { /* On the way back from here, each call has a little more stack left. */ }
-      if (tried === 500) return;
-      try {
-        if (writer.add(calls, 1, [`job-${tried++}`], tried)) added++;
-      } catch { /* Out of stack somewhere in there. */ }
-    };
-    dive();
-    expect(added).toBeLessThan(tried);
-    const keys = new Set<string>();
-    readMetrics(block, { knows: () => true, measure: ({ key, value }) => { keys.add(key); counted += value as number; }, refuse: (reason) => { throw new Error(reason); } });
-    expect(counted).toBeGreaterThanOrEqual(added);
-    expect(keys.size).toBe(counted);
+  it('arrive once, wherever the main thread reads in between and the worker goes on, is terminated or fails', () => {
+    const calls = action(0, [STRING], false), refuse = (reason: string) => { throw new Error(reason); };
+    for (const then of ['goes on', 'is terminated', 'fails']) for (let nth = 0, there = true; there; nth++) {
+      const both = buffers(), main = new WorkerMemory(both).claim(1)!;
+      const read: Record<string, number> = { a: 0, b: 0 }, sure: Record<string, number> = { a: 0, b: 0 };
+      const target = { knows: () => true, refuse, measure: ({ key, value }: Measured) => (read[key.slice(3)] += value as number) };
+      let left = nth, stopped = false, tried = 0;
+      there = false;
+      const watched = <T extends object>(watching: T): T => new Proxy(watching, {
+        get(from, name, self) {
+          const memory = Reflect.get(from, name, self);
+          if (!ArrayBuffer.isView(memory)) return memory;
+          if (left-- === 0) {
+            there = true;
+            if (then !== 'fails') readMetrics(main, target);
+            stopped = then === 'is terminated';
+            if (then !== 'goes on') throw new Error(then);
+          }
+          // Nothing that a terminated worker still writes arrives.
+          return stopped ? (memory as Int32Array).slice() : memory;
+        },
+      });
+      const writer = new MetricWriter(watched(new WorkerMemory(both).block(0)));
+      for (const tables of ['doubles', 'bytes']) Reflect.set(writer, tables, watched(Reflect.get(writer, tables)));
+      for (const job of ['a', 'b', 'a', 'b', 'a']) if (!stopped) {
+        tried++;
+        try { writer.add(calls, 1, [job], 1); sure[job]++; } catch { /* What `then` says. */ }
+      }
+      Atomics.store(new Int32Array(both.shared, CONTROL_BYTES), ENDED, 1);
+      readMetrics(main, target);
+      expect(Object.keys(read)).toEqual(['a', 'b']);
+      if (sure.a + sure.b === tried) expect(read).toEqual(sure);
+      // The one it was at may have arrived too.
+      else for (const job in sure) expect([sure[job], tried - sure[job === 'a' ? 'b' : 'a']]).toContain(read[job]);
+    }
+    const block = new WorkerMemory(buffers()).claim(1)!, writer = new MetricWriter(block), next = () => writer.add(calls, 1, ['a'], 1);
+    let read = 0;
+    next();
+    // A worker that never pauses doesn't keep the main thread reading.
+    readMetrics(block, { knows: () => true, refuse, measure: () => { if (++read < 10) next(); } });
+    expect(read).toBe(1);
   });
 
   it('miss nothing while the worker measures, and are whole when it is terminated', { timeout: 60_000 }, async () => {
