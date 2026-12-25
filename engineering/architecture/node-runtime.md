@@ -12,6 +12,7 @@ covers:
   - sdks/node/src/observations/transform/**
   - sdks/node/src/observations/load*.ts
   - sdks/node/src/observations/transform-thread*.ts
+  - sdks/node/src/observations/worker-threads.ts
   - sdks/node/src/otel-factories.ts
   - sdks/node/src/otel-bindings.cjs
   - sdks/node/src/private-trace.cjs
@@ -145,6 +146,40 @@ See the tests `shares one preload SDK and stops polling on application shutdown 
 and `drains preload-owned spans at natural exit with $response ingest`.
 
 Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+## NODE-RUNTIME-12 — Share memory with worker threads without locks
+
+A worker thread of the app can be terminated between any two instructions. So neither it nor the main
+thread ever locks the memory they share, or waits for the other to use it.
+
+Reserve the memory once, on the main thread, and pass it on through Node's environment data, under a
+key that names the SDK version: two versions in one app must not read each other's.
+
+Give each worker one block. It alone writes messages and counts there, and publishes a message by
+moving the end once all its bytes are in place. The main thread alone reads them, sets guard slots,
+and frees a block only once its worker has ended. Two workers never write to the same place, except
+for numbers they add to atomically.
+
+Publish configuration beside the last one, which a worker may still be copying, and number it. A
+worker uses a copy only if no later publication had begun to replace it. Then set the guard slots of
+every worker. A guard that finds nothing to do clears its slot and checks the number again, so no
+change is missed. In the same way, the main thread first asks to be woken by a worker's call and then
+looks for messages.
+
+A worker adds up metrics in one of its block's two tables. To read one, the main thread first names
+the other. The worker marks that it is adding before it looks which table is named, so the main
+thread sees that mark, or nothing changes any more in the table it reads. If the worker stopped in
+the middle of adding, read that table another time. Write all numbers of a series in one copy: a
+worker can't be terminated halfway through that.
+
+See the tests `keeps every whole message of a worker terminated while it writes, and counts those with
+no room`, `hands a worker whole publications only, however often the main thread replaces them`,
+`misses no call of a worker, when the main thread first asks for one and then looks` and `miss nothing
+while the worker measures, and are whole when it is terminated`.
+
+Verified by: [worker-memory.test.ts](../../sdks/node/test/observations/worker-memory.test.ts)
+
+Verified by: [worker-metrics.test.ts](../../sdks/node/test/observations/worker-metrics.test.ts)
 
 ## NODE-HEALTH-1 — Retry Observation health independently
 

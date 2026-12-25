@@ -59,6 +59,10 @@ it.runIf(supported).each(['esm', 'commonjs'] as const)('a traced copy of the %s 
     metafile: true,
     logLevel: 'silent',
   });
+  // Loaded in worker threads only.
+  for (const file of ['worker-link.js', 'worker-runtime.js']) {
+    expect(Object.keys(metafile.inputs)).toContain(`dist/${dialect}/observations/runtime/${file}`);
+  }
   const target = path.join(copy, dialect);
   for (const file of [...Object.keys(metafile.inputs), path.join('dist', dialect, 'package.json')]) {
     cpSync(path.join(packageDir, file), path.join(target, file));

@@ -1913,6 +1913,8 @@ describe.runIf(supported)(`the preload on Node ${process.versions.node}`, () => 
       'observations/transform/safe-message.js',
       'observations/transform/unchanged-files.js',
       'observations/transform/unguarded-modules.js',
+      'observations/worker-threads.js',
+      'version.js',
     ]);
     expect(imports.filter((specifier) => specifier.startsWith('@babel'))).toEqual([]);
     // The thread's entry loads the transform only once it is running, so it can report a failure.
