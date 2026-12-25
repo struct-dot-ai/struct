@@ -42,7 +42,7 @@ jobs:
   alert:
     name: Tell a person
     needs: test
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -72,8 +72,8 @@ jobs:
             gh issue create --title "$TITLE" --assignee "$ASSIGNEE" --body "$body"
             exit
           fi
-          # The message's last line stays the same until something else fails.
+          # The message's last line stays the same until something else fails. Saved from a browser it ends in \r.
           posted=$(gh issue view "$issue" --json body,comments --jq '.body, .comments[].body')
-          if ! grep -qxF -- "$(tail -n 1 <<< "$MESSAGE")" <<< "$posted"; then
+          if ! grep -qF -- "$(tail -n 1 <<< "$MESSAGE")" <<< "$posted"; then
             gh issue comment "$issue" --body "$body"
           fi

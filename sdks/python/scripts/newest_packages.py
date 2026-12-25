@@ -5,8 +5,9 @@
 
 CI tests the SDK on locked versions, so it can't see what a new release breaks. This puts one
 package's newest release on top of the locked environment and runs that package's tests. It fails
-when a test that isn't in KNOWN fails, and when one in KNOWN passes again: take it out in the pull
-request that fixes it. .github/workflows/python-newest-packages.yml runs this every day.
+when a test that isn't in KNOWN fails, when a package can't be tested, and when a test in KNOWN
+passes again: take it out in the pull request that fixes it.
+.github/workflows/python-newest-packages.yml runs this every day.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from pathlib import Path
 
 SDK = Path(__file__).resolve().parents[1]
@@ -80,6 +82,11 @@ KNOWN = {
 }
 
 
+def newest_release(name: str) -> str:
+    with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/json", timeout=30) as response:
+        return json.load(response)["info"]["version"]
+
+
 def run_tests(package: str, version: str, junit: Path) -> int | None:
     name = package.partition("[")[0]
     group = ["--no-default-groups", "--group", GROUPS[name]] if name in GROUPS else []
@@ -95,29 +102,43 @@ def run_tests(package: str, version: str, junit: Path) -> int | None:
     except subprocess.TimeoutExpired:
         return None
     finally:
-        if process.poll() is None:
+        # Tests can leave processes behind, also when they pass.
+        with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        process.wait()
+
+
+def one_line(text: str) -> str:
+    return text.partition("\n")[0][:200].replace("`", "'")
 
 
 def judge(name: str, code: int | None, junit: Path) -> tuple[str, list[str]]:
     """A line for the table, and what a person has to look at."""
+    try:
+        cases = list(ET.parse(junit).iter("testcase"))
+    except (FileNotFoundError, ET.ParseError):
+        cases = []
     failed: dict[str, str] = {}
-    passed = 0
-    for case in ET.parse(junit).iter("testcase") if junit.exists() else ():
+    passed: list[str] = []
+    for case in cases:
+        test = case.get("name", "")
         problem = next((child for child in case if child.tag in ("failure", "error")), None)
         if problem is not None:
-            failed[case.get("name", "")] = (problem.get("message") or "").partition("\n")[0][:200].replace("`", "'")
+            failed[test] = one_line(problem.get("message") or "")
         elif case.find("skipped") is None:
-            passed += 1
-    if code is None:
-        return "**stopped**", [f"The tests hadn't finished after {PACKAGE_SECONDS} seconds."]
-    if code not in (0, 1) or not passed:
-        return "**didn't run**", ["The tests couldn't be installed or started. The log says why."]
+            passed.append(test)
     known = KNOWN.get(name, set())
     findings = [f"`{test}` fails: `{failed[test]}`" for test in sorted(failed.keys() - known)]
-    findings += [f"`{test}` passes again. Take it out of `KNOWN`." for test in sorted(known - failed.keys())]
-    line = f"{passed} passed"
+    if code is None:
+        findings.append(f"The tests hadn't finished after {PACKAGE_SECONDS} seconds.")
+    elif code != bool(failed) or not (passed or failed):  # pytest ends with 1 if a test failed, else with 0
+        findings.append(f"The tests couldn't be installed or started, or broke off (exit code {code}). The log says why.")
+    else:
+        findings += [
+            f"`{test}` passes again. Take it out of `KNOWN`." if test in passed else f"`{test}` is in `KNOWN`, but didn't run."
+            for test in sorted(known - failed.keys())
+        ]
+    line = f"{len(passed)} passed"
     if failed.keys() & known:
         line += f", {len(failed.keys() & known)} known to fail"
     if findings:
@@ -140,7 +161,7 @@ def message(findings: dict[str, list[str]]) -> str:
         f"Repeat it with `python3 sdks/python/scripts/newest_packages.py {packages}`. "
         "If a fix has to wait, add the tests to `KNOWN` in that file.",
     ]
-    same = sorted(release.split()[0] + finding.partition(" fails: ")[0] for release, found in findings.items() for finding in found)
+    same = sorted(release.split()[0] + finding.partition(": `")[0] for release, found in findings.items() for finding in found)
     return "\n".join([*lines, f"<!-- {hashlib.sha256(json.dumps(same).encode()).hexdigest()[:16]} -->"])
 
 
@@ -153,13 +174,17 @@ def main(only: list[str]) -> int:
         name = package.partition("[")[0]
         if only and name not in only:
             continue
-        with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/json", timeout=30) as response:
-            version = json.load(response)["info"]["version"]
-        print(f"::group::{name} {version}", flush=True)
-        with tempfile.TemporaryDirectory() as directory:
-            junit = Path(directory) / "junit.xml"
-            line, found = judge(name, run_tests(package, version, junit), junit)
-        print("::endgroup::", flush=True)
+        try:
+            version = newest_release(name)
+        except Exception as error:
+            version, line = "(unknown)", "**not tested**"
+            found = [f"PyPI didn't say which release is the newest: `{one_line(repr(error))}`"]
+        else:
+            print(f"::group::{name} {version}", flush=True)
+            with tempfile.TemporaryDirectory() as directory:
+                junit = Path(directory) / "junit.xml"
+                line, found = judge(name, run_tests(package, version, junit), junit)
+            print("::endgroup::", flush=True)
         table.append(f"| {name} | {version} | {line} |")
         if found:
             findings[f"{name} {version}"] = found
