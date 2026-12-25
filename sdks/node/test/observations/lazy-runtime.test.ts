@@ -1,7 +1,8 @@
 /**
  * an `init()` that starts no Observations loads none of the runtime, its JavaScript
  * core or its transport; one that starts them loads them before it returns. Neither loads Node's
- * bundled undici, which an ESM import of `node:http` would load through its lazy getters. This runs the built
+ * bundled undici, which an ESM import of `node:http` would load through its lazy getters, and nor
+ * do the first sends to an `http://` endpoint. This runs the built
  * package in child processes, through both the ESM and the CommonJS entry, so the real module
  * graph is what's checked (the unit suite replaces the runtime loader with a static import).
  */
@@ -52,6 +53,25 @@ const undici = process.moduleLoadList.some((name) => name.includes('undici'));
 Promise.resolve(struct.shutdown(1000)).finally(() => console.log(JSON.stringify({ before, after, started, undici })));
 `;
 
+// Sends one span and one log record to a receiver in the same process, through an `http.request`
+// replaced after init(), as a tracing library may do. `getBuiltinModule` loads no undici.
+const FIRST_SEND = `
+const http = process.getBuiltinModule('node:http');
+const { request } = http;
+const sent = [];
+let replaced = 0;
+const server = http.createServer((req, res) => { sent.push(req.url); res.end(); }).listen(0, '127.0.0.1', async () => {
+  struct.init({ ...JSON.parse(process.argv.at(-1)), endpoint: 'http://127.0.0.1:' + server.address().port });
+  http.request = (...args) => { replaced++; return request(...args); };
+  await struct.tool({ name: 'first' }, async () => undefined);
+  struct.getLogger().emit({ body: 'first' });
+  await struct.shutdown();
+  const undici = process.moduleLoadList.some((name) => name.includes('undici'));
+  console.log(JSON.stringify({ sent: sent.sort(), replaced, undici }));
+  server.close();
+});
+`;
+
 const ESM = `
 import { registerHooks } from 'node:module';
 const seen = new Set();
@@ -59,15 +79,17 @@ registerHooks({ resolve(specifier, context, next) { const r = next(specifier, co
 const files = () => [...seen].filter((u) => u.includes('/observations/runtime/')).map((u) => u.split('/').pop()).sort();
 const loaded = files;
 const { struct } = await import(${JSON.stringify(new URL('dist/esm/index.js', 'file://' + packageDir + '/').href)});
-${REPORT}`;
+`;
 
 const CJS = `
 const { struct } = require(${JSON.stringify(path.join(packageDir, 'dist/commonjs/index.js'))});
 const loaded = () => Object.keys(require.cache).filter((f) => f.includes('/observations/runtime/')).map((f) => f.split('/').pop()).sort();
-${REPORT}`;
+`;
 
-function run(entry: 'esm' | 'cjs', options: object): { before: string[]; after: string[]; started: boolean; undici: boolean } {
-  const args = entry === 'esm' ? ['--input-type=module', '-e', ESM, JSON.stringify(options)] : ['-e', CJS, JSON.stringify(options)];
+type Started = { before: string[]; after: string[]; started: boolean; undici: boolean };
+function run<T = Started>(entry: 'esm' | 'cjs', options: object, script = REPORT): T {
+  const args = entry === 'esm' ? ['--input-type=module', '-e', ESM + script] : ['-e', CJS + script];
+  args.push(JSON.stringify(options));
   const child = spawnSync(process.execPath, args, { cwd: packageDir, encoding: 'utf8', timeout: 20_000, env: { PATH: process.env.PATH } });
   expect(child.status, child.stderr).toBe(0);
   return JSON.parse(child.stdout.trim().split('\n').at(-1)!);
@@ -94,5 +116,13 @@ describe.each(['esm', 'cjs'] as const)('%s entry', (entry) => {
     expect(result.after).toEqual(expect.arrayContaining(['start.js', 'runtime.js', 'core.js']));
     expect(result.started).toBe(true);
     expect(result.undici).toBe(false);
+  });
+
+  it.skipIf(skip)('the first sends load no undici either, and use the http.request in place by then', () => {
+    expect(run<object>(entry, OPTIONS.ingestKey, FIRST_SEND)).toEqual({
+      sent: ['/v1/logs', '/v1/traces'],
+      replaced: 2,
+      undici: false,
+    });
   });
 });

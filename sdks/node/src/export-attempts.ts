@@ -12,6 +12,9 @@
  * hears nothing for that long ends, while one whose answer trickles in can last longer.
  */
 
+import { peekGlobalState } from "./global-state.js";
+import { nodeRequire } from "./node-require.js";
+import { httpModule } from "./observations/runtime/node-http.js";
 import { untraced } from "./untraced.js";
 
 /** How long an attempt waits without data from ingest. Ingest normally answers in milliseconds. */
@@ -106,6 +109,43 @@ class AttemptTimeoutTransport implements ExporterTransport {
   }
 }
 
+/** What the HTTP transport sends with, and the fields it keeps that in (0.220 to 0.222). */
+type HttpUtils = { agent: unknown; request: unknown };
+interface HttpTransport {
+  _utils?: HttpUtils | null;
+  _loadUtils?: () => Promise<HttpUtils>;
+  _parameters?: { url?: unknown; agentFactory?: unknown };
+}
+
+/**
+ * Keeps the first send to an `http://` URL from loading undici, Node's web client, which holds the
+ * app up for tens of milliseconds. The transport takes `request` from `import("http")`, and on
+ * Node 22 and later that reads three exports that load undici. `httpModule` has the same `request`
+ * and reads none of them. It is still taken at the first send, so tracing libraries can replace it
+ * before then.
+ *
+ * The transport keeps its own import on a Node without those exports, if an update moved its
+ * fields, and once undici is loaded. The import is quick then, and its `request` can be another
+ * one: it is what the app's first ES module import of `http` found, and OpenTelemetry may have
+ * replaced only the CommonJS one since. With that one, the app's own metrics would count Struct's
+ * requests.
+ */
+function sendWithoutUndici(transport: HttpTransport): void {
+  const load = transport._loadUtils;
+  const { url, agentFactory } = transport._parameters ?? {};
+  if (!("WebSocket" in httpModule) || typeof url !== "string" || !url.startsWith("http:")) return;
+  if (transport._utils !== null || typeof load !== "function" || typeof agentFactory !== "function") return;
+  transport._loadUtils = async () => {
+    const { moduleLoadList } = process as { moduleLoadList?: string[] };
+    if (transport._utils === null && moduleLoadList?.some((name) => name.includes("/undici/")) === false) {
+      // If the app loaded `http` before Struct's preload, this load starts tracing it, as the import did.
+      if (peekGlobalState()?.register?.esmHook) nodeRequire("node:http");
+      transport._utils = { agent: await agentFactory("http:"), request: httpModule.request };
+    }
+    return load.call(transport);
+  };
+}
+
 /**
  * Puts `AttemptTimeoutTransport` beneath the exporter's retries, and says whether it could.
  *
@@ -128,6 +168,7 @@ export function limitExportAttempts(exporter: object, debug?: (message: string) 
     (retrying as { retry: AttemptTimeoutTransport["retry"] }).retry = (data, timeoutMillis, inMillis) =>
       attempts.retry(data, timeoutMillis, inMillis);
   }
+  sendWithoutUndici(http as HttpTransport);
   return true;
 }
 
