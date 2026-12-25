@@ -261,7 +261,7 @@ const MAX_FINAL_REQUEST_BYTES = 1024 * 1024;
  * second longer than the quickest one so far. So a Struct that takes long for every answer still
  * gets more at once.
  */
-const FIRST_BYTES_ON_THE_WAY = 256 * 1024;
+const FIRST_BYTES_ON_THE_WAY = 128 * 1024;
 const QUICK_ANSWER_MS = 500;
 const onTheWay = { bytes: 0, limit: FIRST_BYTES_ON_THE_WAY, quickestMs: Infinity };
 

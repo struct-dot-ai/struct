@@ -394,7 +394,7 @@ size after each quick answer, up to 1 MiB. Send a larger batch alone. A backlog 
 round trips instead of one for every 100 records.
 
 These requests share the connection to Struct. At first, start another one only while all exporters
-together have less than 256 KiB on the way. Each quick answer raises that limit by the size of its
+together have less than 128 KiB on the way. Each quick answer raises that limit by the size of its
 request. An exporter with nothing on the way may always send one request. An answer is quick when
 it takes at most half a second longer than the quickest so far. This helps the requests of a slow
 upload finish before their three-second timeout, and still sends more at once to a distant Struct.

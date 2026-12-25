@@ -321,13 +321,13 @@ describe("the final send's requests", () => {
     const requests = (count: number) => Array.from({ length: count }, () => 100 * KIB);
     const logs = finalSend(100, 100 * KIB);
     const spans = finalSend(100, 100 * KIB);
-    // Requests start while less than 256 KiB is on the way. An exporter with none always starts one.
-    expect(logs.sizes()).toEqual(requests(3));
+    // Requests start while less than 128 KiB is on the way. An exporter with none always starts one.
+    expect(logs.sizes()).toEqual(requests(2));
     expect(spans.sizes()).toEqual(requests(1));
 
-    // Three quick answers raise the limit to 556 KiB: five requests besides the spans' one.
-    expect(logs.answerAfter(100)).toEqual(requests(5));
+    // Two quick answers raise the limit to 328 KiB: three requests besides the spans' one.
+    expect(logs.answerAfter(100)).toEqual(requests(3));
     // Slow answers leave it there.
-    expect(logs.answerAfter(600)).toEqual(requests(5));
+    expect(logs.answerAfter(600)).toEqual(requests(3));
   });
 });
