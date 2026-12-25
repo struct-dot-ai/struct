@@ -25,6 +25,7 @@ import type { InstrumentType as MetricInstrumentType, ResourceMetrics } from "@o
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 
 import { limitExportAttempts } from "./export-attempts.js";
+import { httpModule } from "./observations/runtime/node-http.js";
 import otel from "./otel-bindings.cjs";
 import { ProtobufLogsSerializer, ProtobufTraceSerializer } from "./otlp-serializers.js";
 
@@ -86,7 +87,11 @@ function httpConfiguration(target: StructTarget, signal: StructSignal, connectio
       "Content-Type": "application/x-protobuf",
       "x-struct-ingest-key": target.ingestKey,
     }),
-    agentFactory: (protocol: string) => connections.create(() => agentFor(protocol)),
+    // For `http:`, `agentFor` would load undici (see `sendWithoutUndici`).
+    agentFactory: (protocol: string) =>
+      connections.create(() =>
+        protocol === "http:" ? new httpModule.Agent({ keepAlive: true }) : agentFor(protocol)
+      ),
     compression: "none" as const,
     timeoutMillis: EXPORT_TIMEOUT_MS,
     concurrencyLimit: 30,
