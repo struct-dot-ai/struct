@@ -237,8 +237,8 @@ it('waits in a flush, up to its deadline, for room that an earlier runtime still
   setTimeout(() => (earlier.batches = 0), 200);
   f.capture(10);
   expect(await f.runtime.flushWithin(20)).toBe(false);
-  expect([f.delivery.flushersNow, f.accepted.length]).toEqual([0, 0]);
-  await f.runtime.forceFlush();
+  expect([f.delivery.flushersNow, f.accepted.length, f.runtime.reportUnsent()]).toEqual([0, 0, true]);
+  expect(await f.reports()).toEqual(['queue ' + abandoned]);
   expect(f.batches()).toEqual([numbers(10)]);
 });
 
