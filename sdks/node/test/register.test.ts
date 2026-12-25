@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { type AddressInfo, createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -71,6 +73,40 @@ function spansSince(index: number) {
     .slice(index)
     .flatMap((request) => itemsOf(decodeTraces(request.body)));
 }
+
+/** Answers the commands the Redis test sends, as a Redis server would. */
+const redisServer = () =>
+  createServer((socket) => {
+    const replies: Record<string, string> = {
+      HELLO: '%1\r\n+server\r\n+redis\r\n',
+      GET: '+private-reply\r\n',
+      INCR: '-ERR private-error\r\n',
+    };
+    let input = '';
+    let queued: string[] | undefined;
+    socket.on('data', (chunk) => {
+      input += chunk;
+      for (;;) {
+        // A command is its number of words, then the length and text of each word.
+        const lines = input.split('\r\n');
+        const size = 1 + 2 * Number(lines[0]!.slice(1));
+        if (lines.length <= size) return;
+        input = lines.slice(size).join('\r\n');
+        const command = lines[2]!.toUpperCase();
+        const reply = replies[command] ?? '+OK\r\n';
+        if (command === 'EXEC') {
+          socket.write(`*${queued!.length}\r\n${queued!.join('')}`);
+          queued = undefined;
+        } else if (queued) {
+          queued.push(reply);
+          socket.write('+QUEUED\r\n');
+        } else {
+          if (command === 'MULTI') queued = [];
+          socket.write(reply);
+        }
+      }
+    });
+  });
 
 it('keeps a configured root import dormant in both dialects', async () => {
   const before = sink.requests.length;
@@ -522,6 +558,66 @@ describe.skipIf(!supported)('plain Node startup', () => {
     expect(server?.parentSpanId).toBe(client?.spanId);
     expect(server?.traceId).toBe(client?.traceId);
   });
+
+  it.each([
+    { client: 'redis-v5', format: 'commonjs', flag: '--require' },
+    { client: 'redis-v5', format: 'module', flag: '--import' },
+    { client: 'redis-v6', format: 'commonjs', flag: '--require' },
+    { client: 'redis-v6', format: 'module', flag: '--import' },
+  ])(
+    'records $client commands without their arguments in a $format app',
+    async ({ client, format, flag }) => {
+      const redis = redisServer().listen(0, '127.0.0.1');
+      await once(redis, 'listening');
+      const { port } = redis.address() as AddressInfo;
+      const before = sink.to('/v1/traces').length;
+      const load =
+        format === 'module'
+          ? `import { createClient } from "${client}";`
+          : `const { createClient } = require("${client}");`;
+      try {
+        const { stderr } = await run([
+          flag,
+          register,
+          '--input-type=' + format,
+          '-e',
+          `
+          ${load}
+          (async () => {
+            const client = createClient({ url: "redis://127.0.0.1:${port}" });
+            await client.connect();
+            await client.set("private-key", "private-value");
+            await client.multi().set("private-key", "private-value").get("private-key").exec();
+            await client.incr("private-key").catch(() => {});
+            await client.close();
+          })();
+        `,
+        ]);
+        expect(stderr).toBe('');
+      } finally {
+        redis.close();
+      }
+      const recorded = (name: string, statusCode = 0) =>
+        expect.objectContaining({
+          name,
+          statusCode,
+          attributes: {
+            'db.system.name': 'redis',
+            'server.address': '127.0.0.1',
+            'server.port': port,
+          },
+        });
+      expect(spansSince(before)).toEqual([
+        recorded('redis-connect'),
+        recorded('redis-SET'),
+        recorded('redis-SET'),
+        recorded('redis-GET'),
+        recorded('redis-INCR', 2),
+      ]);
+      const sent = sink.to('/v1/traces').slice(before);
+      expect(sent.map(({ body }) => body.toString('latin1')).join()).not.toContain('private-');
+    }
+  );
 
   it.each(['trickle', '503:8'])(
     'bounds the drain when an OTLP receiver answers with %s',

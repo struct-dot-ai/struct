@@ -143,7 +143,7 @@ What `@struct-ai/sdk/register` sets up:
 - **Auto-instrumented libraries:**
   - Node `http` / `https` and `fetch` (`undici`) — does not send HTTP request or response bodies; skips `dd-trace` internal agent traffic.
   - `pg` 8 — sends database metadata only; strips SQL query text and parameter values and normalizes `pg.query*` span names to `pg.query`.
-  - `redis` 5 (`node-redis`) — sends the command name and metadata only; strips command arguments.
+  - `redis` 5 and, starting in `0.5.7`, 6 (`node-redis`) — sends the command name and metadata only; strips command arguments. Starting in `0.5.7`, these spans use the same attribute names as `pg` spans: `db.system.name`, `server.address`, and `server.port`. Earlier releases send `db.system`, `net.peer.name`, and `net.peer.port`. To update charts and monitors before you upgrade, set `OTEL_SEMCONV_STABILITY_OPT_IN=database/dup` on the earlier release, which then sends both sets of names.
   - Pino 10 — exports existing Pino log records with trace IDs while keeping your configured Pino output intact.
   - Node runtime metrics — event-loop and garbage-collection metrics (exported every 60 seconds with delta temporality for counters and histograms).
 - **Configuration & isolation:** reads `STRUCT_INGEST_KEY`, `STRUCT_INGEST_URL` (defaults to Struct's ingest endpoint), `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_PROPAGATORS`, `OTEL_SDK_DISABLED=true`, and OpenTelemetry sampler variables. Sends OTLP/HTTP protobuf and ignores `OTEL_EXPORTER_OTLP_*`.
