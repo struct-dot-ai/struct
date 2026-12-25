@@ -368,7 +368,10 @@ await finish();
       await run([...HOOK, 'src/options.mjs'], { WORKERS: JSON.stringify(workers) }, init);
       return received().flatMap((batch) => batch.events).map(({ fields }) => fields['work.n']);
     };
-    expect(await fields({}, { n: 1 }, { n: 2, init: { observations: false } }, { n: 3, init: { observationRedactAttributes: ['work.n'] } }, { n: 4, init: {} })).toEqual([{ int: '1' }, masked, { int: '4' }]);
+    expect(await fields({}, { n: 1 }, { n: 2, init: { observations: false } }, { n: 3, init: { observationRedactAttributes: ['work.n'] } }, { n: 4, init: { serviceName: 'other-service' } })).toEqual([{ int: '1' }, masked, { int: '4' }]);
+    // Whatever service a worker names, what it captures carries the main thread's.
+    const naming = (service: string) => api.batches.filter((batch) => Buffer.from(batch).includes(service)).length;
+    expect([naming(SERVICE), naming('other-service')]).toEqual([api.batches.length, 0]);
     expect(await fields({ observationRedactAttributes: ['work.*'] }, { n: 5 }, { n: 6, init: { observationRedactAttributes: ['other'] } })).toEqual([masked, masked]);
   });
 
