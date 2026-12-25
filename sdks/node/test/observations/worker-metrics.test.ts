@@ -14,13 +14,12 @@ import { type Block, WorkerMemory } from '../../src/observations/runtime/worker-
 import { type Measured, readMetrics } from '../../src/observations/runtime/worker-metrics.js';
 import { type Defined, nothingDefined, RecordReader, RecordWriter } from '../../src/observations/runtime/worker-records.js';
 import { BLOCK_BYTES, CONTROL_BYTES, MAX_BLOCKS } from '../../src/observations/worker-threads.js';
-import { cleanupHarness, compile, configPackage, decodeAll } from './runtime-harness.js';
+import { cleanupHarness, compile, configPackage, decodeAll, workerCode } from './runtime-harness.js';
 
 afterAll(cleanupHarness);
 
 const growable = (length: number, maxByteLength: number) => new SharedArrayBuffer(length, { maxByteLength });
 const buffers = () => ({ shared: growable(CONTROL_BYTES, CONTROL_BYTES + MAX_BLOCKS * BLOCK_BYTES), config: growable(0, 1 << 20) });
-const source = (file: string) => JSON.stringify(new URL(`../../src/observations/runtime/${file}`, import.meta.url).href);
 
 /** Repeatable random numbers from 0 to 1. */
 function randomFrom(seed: number): () => number {
@@ -237,10 +236,10 @@ describe('metrics from worker threads', () => {
     }) as unknown as MetricAction;
     const both = buffers(), shared = new WorkerMemory(both);
     const done = new Int32Array(new SharedArrayBuffer(4));
-    const thread = new Worker(
+    const { code, options } = await workerCode(
       `import { threadId, workerData } from 'node:worker_threads';
-       import { WorkerMemory } from ${source('worker-memory.ts')};
-       import { RecordWriter } from ${source('worker-records.ts')};
+       import { WorkerMemory } from './worker-memory.js';
+       import { RecordWriter } from './worker-records.js';
        const { count, size, last, done } = workerData;
        const writer = new RecordWriter(new WorkerMemory(workerData).claim(threadId));
        for (let i = 1; ; i++) {
@@ -248,10 +247,10 @@ describe('metrics from worker threads', () => {
          writer.measure(size, 1.5 ** (i % 900 - 450), [], i);
          writer.measure(last, i, [i % 3, i % 2 / 2], i);
          Atomics.store(done, 0, i);
-       }`,
-      { eval: true, execArgv: ['--import', 'tsx', '--input-type=module'],
-        workerData: { ...both, done, count: action(0, [STRING], false), size: action(HISTOGRAM, [], true), last: action(GAUGE, [INT, FLOAT], false) } }
+       }`
     );
+    const actions = { count: action(0, [STRING], false), size: action(HISTOGRAM, [], true), last: action(GAUGE, [INT, FLOAT], false) };
+    const thread = new Worker(code, { ...options, workerData: { ...both, done, ...actions } });
     const failed = once(thread, 'error').then(([error]) => { throw error; });
     let calls = 0, sizes = 0, latest = 0, reads = 0;
     const keys = new Set<string>();

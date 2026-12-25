@@ -5,7 +5,7 @@
 import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 import {
   type Contribution,
@@ -20,6 +20,9 @@ import { BOOL, FLOAT, INT, LongText, MISSING, REDACTED, STRING } from '../../src
 import { type Block, CALLS, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
 import { RecordReader, type RecordTarget, RecordWriter } from '../../src/observations/runtime/worker-records.js';
 import { BLOCK_BYTES, CONTROL_BYTES, MAX_BLOCKS, RING_BYTES } from '../../src/observations/worker-threads.js';
+import { cleanupHarness, workerCode } from './runtime-harness.js';
+
+afterAll(cleanupHarness);
 
 const TRACE = '0123456789abcdef0123456789abcdef';
 const SPAN = '0102030405060708';
@@ -30,7 +33,6 @@ const buffers = (configBytes = 1 << 20) => ({
   config: growable(0, configBytes),
 });
 const memory = () => new WorkerMemory(buffers());
-const source = (file: string) => JSON.stringify(new URL(`../../src/observations/runtime/${file}`, import.meta.url).href);
 
 function entry(name: string, signature: number[], overlayId?: string): Entry {
   const id = new Uint8Array(32).fill(name.length);
@@ -230,15 +232,15 @@ describe('the memory workers share with the main thread', () => {
 
   it('keeps every whole record of a worker terminated while it writes', { timeout: 60_000 }, async () => {
     const both = buffers(), shared = new WorkerMemory(both);
-    const worker = new Worker(
+    const { code, options } = await workerCode(
       `import { threadId, workerData } from 'node:worker_threads';
-       import { WorkerMemory } from ${source('worker-memory.ts')};
-       import { RecordWriter } from ${source('worker-records.ts')};
-       import { EventRecord } from ${source('core/codec.ts')};
+       import { WorkerMemory } from './worker-memory.js';
+       import { RecordWriter } from './worker-records.js';
+       import { EventRecord } from './core/codec.js';
        const writer = new RecordWriter(new WorkerMemory(workerData).claim(threadId));
-       for (let i = 0; ; i++) writer.write(new EventRecord(workerData.entry, i, null, null, 0, [i, 'x'.repeat(i % 500)]));`,
-      { eval: true, execArgv: ['--import', 'tsx', '--input-type=module'], workerData: { ...both, entry: entry('work', [INT, STRING]) } }
+       for (let i = 0; ; i++) writer.write(new EventRecord(workerData.entry, i, null, null, 0, [i, 'x'.repeat(i % 500)]));`
     );
+    const worker = new Worker(code, { ...options, workerData: { ...both, entry: entry('work', [INT, STRING]) } });
     const failed = once(worker, 'error').then(([error]) => { throw error; });
     const kept = new Kept();
     let reader: RecordReader | undefined;
@@ -261,9 +263,9 @@ describe('the memory workers share with the main thread', () => {
 
   it('hands a worker whole publications only, however often the main thread replaces them', { timeout: 60_000 }, async () => {
     const both = buffers(1 << 22), shared = new WorkerMemory(both);
-    const worker = new Worker(
+    const { code, options } = await workerCode(
       `import { parentPort, workerData } from 'node:worker_threads';
-       import { WorkerMemory } from ${source('worker-memory.ts')};
+       import { WorkerMemory } from './worker-memory.js';
        const memory = new WorkerMemory(workerData);
        parentPort.postMessage('reading');
        let whole = 0, torn = 0, replaced = 0;
@@ -273,9 +275,9 @@ describe('the memory workers share with the main thread', () => {
          else if ([read.descriptor, read.payload, read.extras].every((part, i) => part.length === (version * (i + 3)) % 9000 && part.every((byte) => byte === (version & 255)))) whole++;
          else torn++;
        }
-       parentPort.postMessage({ whole, torn, replaced });`,
-      { eval: true, execArgv: ['--import', 'tsx', '--input-type=module'], workerData: both }
+       parentPort.postMessage({ whole, torn, replaced });`
     );
+    const worker = new Worker(code, { ...options, workerData: both });
     await once(worker, 'message');
     const part = (version: number, i: number) => new Uint8Array((version * (i + 3)) % 9000).fill(version & 255);
     for (let version = 1; version <= 20_001; version++) {
