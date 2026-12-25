@@ -473,14 +473,16 @@ The AI SDK reports the end of a `streamText` call only when its answer is read t
 the end or aborted. A visitor can leave before that, so do one of these in a server:
 
 - Pass the request's signal (`abortSignal: req.signal`). The call is then recorded
-  as aborted right away, and the model stops writing.
+  as aborted right away, and the model stops writing. Also pass
+  `consumeSseStream: consumeStream` (from `ai`) to `toUIMessageStreamResponse()`.
+  Node can lose the signal, and then this reads the answer to the end.
 - Call `void result.consumeStream()`. The call is then recorded with its token
   counts, but the model writes the whole answer.
 
 Starting in `0.5.7`, a call is also recorded if your code only stops reading. It
 usually has no token counts and lasts only until the answer started. Struct gets it
 once Node has cleared the answer from memory. That can take minutes, or longer in an
-app with little traffic.
+app with little traffic. If the process stops first, Struct doesn't get the call.
 
 ### LLM SDKs used directly — manual agent + tool scopes required
 

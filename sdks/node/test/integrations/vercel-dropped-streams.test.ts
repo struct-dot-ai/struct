@@ -7,7 +7,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
-import { SpanStatusCode } from "@opentelemetry/api";
+import { diag, SpanStatusCode } from "@opentelemetry/api";
 import { hrTimeToMilliseconds } from "@opentelemetry/core";
 import { InMemorySpanExporter, SimpleSpanProcessor, type ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { createUIMessageStream, createUIMessageStreamResponse, stepCountIs, streamText, tool } from "ai";
@@ -83,13 +83,16 @@ async function setUp() {
   const exporter = new InMemorySpanExporter();
   sdk.addSpanProcessor(new SimpleSpanProcessor(exporter));
   await patch(sdk);
-  const { callStates } = (getIntegrationsState().vercelAi as { entry: { callStates: Map<string, unknown> } }).entry;
+  type Calls = Map<string, unknown>;
+  const { callStates, tracer } = (getIntegrationsState().vercelAi as { entry: { callStates: Calls; tracer: { calls: Calls } } }).entry;
   const spans = () => exporter.getFinishedSpans();
   const recorded = () => spans().map((span) => [span.name, span.status.code]);
+  /** How many calls the AI SDK's integration and Struct's tracer still keep. */
+  const kept = () => [callStates.size, tracer.calls.size];
   /** Clears memory until Struct has `count` spans, and nothing of the calls is left. */
   const cleared = (count: number) =>
-    vi.waitFor(() => (collectGarbage(), expect(spans()).toHaveLength(count), expect(callStates.size).toBe(0)));
-  return { sdk, spans, recorded, cleared, callStates };
+    vi.waitFor(() => (collectGarbage(), expect(spans()).toHaveLength(count), expect(kept()).toEqual([0, 0])));
+  return { sdk, spans, recorded, cleared, kept };
 }
 
 const never = () => new Promise<never>(() => undefined);
@@ -140,19 +143,33 @@ describe("an answer that the app drops", () => {
     expect(spans()[0]!.attributes["gen_ai.usage.output_tokens"]).toBe(2);
   });
 
+  const visitUntilTheTool = async (weather: Promise<string>) => {
+    const visitor = askForTheWeather(weather).toUIMessageStreamResponse().body!.getReader();
+    for (let got = ""; !got.includes("tool-input-available"); ) got += new TextDecoder().decode((await visitor.read()).value);
+    await visitor.cancel();
+  };
+
   it("is recorded with the tool that was still running", async () => {
     const { spans, recorded, cleared } = await setUp();
     let finish!: (weather: string) => void;
-    const running = new Promise<string>((resolve) => (finish = resolve));
-    const visitor = askForTheWeather(running).toUIMessageStreamResponse().body!.getReader();
-    for (let got = ""; !got.includes("tool-input-available"); ) got += new TextDecoder().decode((await visitor.read()).value);
-    await visitor.cancel();
+    await visitUntilTheTool(new Promise((resolve) => (finish = resolve)));
     await clearOften();
     expect(recorded()).toEqual([["chat gpt", OK]]);
     finish("rain");
     await cleared(3);
     expect(recorded()).toEqual([["chat gpt", OK], ["execute_tool get_weather", OK], ["invoke_agent shop", UNSET]]);
-    expect(spans()[1]!.attributes["gen_ai.tool.call.id"]).toBe("call_1");
+    const [, weather, agent] = spans();
+    expect(hrTimeToMilliseconds(agent!.endTime) - hrTimeToMilliseconds(weather!.startTime)).toBeGreaterThan(50); // with the tool's end
+  });
+
+  it("is recorded with a tool that never ends", async () => {
+    const { recorded, cleared } = await setUp();
+    const warning = vi.spyOn(diag, "warn"); // OpenTelemetry warns about a span that ends before it starts
+    await visitUntilTheTool(never());
+    await cleared(3);
+    expect(recorded()).toEqual([["chat gpt", OK], ["execute_tool get_weather", UNSET], ["invoke_agent shop", UNSET]]);
+    expect(warning).not.toHaveBeenCalled();
+    warning.mockRestore();
   });
 
   it("leaves the app's own agent span alone", async () => {
@@ -186,14 +203,17 @@ describe("an answer that the app still reads", () => {
     })],
   ])("isn't taken for a dropped one while the app reads it%s", async (_, telemetry) => {
     const { spans, recorded } = await setUp();
+    const { textStream } = ask(telemetry());
+    await ask({ model: answering(SHORT), ...telemetry() }).consumeStream(); // a second call, begun after this one
     let pieces = 0;
-    for await (const _ of ask(telemetry()).textStream) {
+    for await (const _ of textStream) {
       if (++pieces % 10 === 0) collectGarbage();
       await wait(1);
     }
     expect(pieces).toBe(60);
-    expect(recorded()).toEqual([["chat gpt", OK], ["invoke_agent shop", OK]]);
-    expect(spans()[0]!.attributes["gen_ai.usage.output_tokens"]).toBe(2);
+    const whole = [["chat gpt", OK], ["invoke_agent shop", OK]];
+    expect(recorded()).toEqual([...whole, ...whole]);
+    expect(spans()[2]!.attributes["gen_ai.usage.output_tokens"]).toBe(2);
   });
 
   it("isn't taken for a dropped one while a tool runs", async () => {
@@ -213,9 +233,9 @@ describe("a call that the AI SDK ends without its model call", () => {
   const failing = () => ask({ model: answering([...LONG.slice(0, 5), { type: "error", error: new Error("overloaded") }]) }).consumeStream();
 
   it("ends the model call as failed when the provider reports an error halfway", async () => {
-    const { spans, recorded, callStates } = await setUp();
+    const { spans, recorded, kept } = await setUp();
     await failing();
-    expect(callStates.size).toBe(0);
+    expect(kept()).toEqual([0, 0]);
     expect(recorded()).toEqual([["chat gpt", ERROR], ["invoke_agent shop", ERROR]]);
     expect(spans().map((span) => span.attributes["error.type"])).toEqual(["_OTHER", "_OTHER"]);
   });
