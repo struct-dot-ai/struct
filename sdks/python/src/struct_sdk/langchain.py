@@ -683,38 +683,58 @@ class _ModelCall:
     The suppression key also reaches the app's own code: its callbacks, what it does
     between the pieces of a streamed answer, and what it does after an async call."""
 
-    __slots__ = ("runs", "key", "started_on")
+    __slots__ = ("runs", "keys", "started_on")
 
     def __init__(self, runs: dict[str, _RunState], key: str) -> None:
+        from struct_sdk.core import _GENAI_SUPPRESS_KEY, _otel_context
+
         self.runs = runs
-        self.key = key
+        self.keys = [key]
         self.started_on = _task_or_thread()
+        # A model or a callback can make this call inside another LangChain call. This
+        # call then stays in the outer one's place, whose request may still come.
+        outer = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
+        still_open = [other for other in getattr(outer, "keys", ()) if other in runs]
+        if still_open:
+            frame: Any = sys._getframe(1)
+            while frame is not None and str(frame.f_globals.get("__name__")).startswith(("struct_sdk.", "langchain_core.")):
+                frame = frame.f_back
+            if _langchain_code(frame):
+                self.keys += still_open
 
     def __call__(self) -> bool:
-        frame: Any = sys._getframe(1)
-        while frame is not None:
-            module, name = str(frame.f_globals.get("__name__")), frame.f_code.co_name
-            if module.startswith("langchain_core.language_models."):
-                return True
-            if module == "langchain_core.callbacks.manager":
-                return False
-            # LangChain runs sync callbacks, and models without async methods, on
-            # threads of their own.
-            if name.startswith("on_") or name in ("_generate", "_stream", "_call"):
-                from langchain_core.language_models import BaseLanguageModel
+        running = _langchain_code(sys._getframe(1))
+        if running:
+            return running == "model"
+        # Until the model's first answer, take a call on another task or thread for the
+        # model's: LangChain's OpenAI and Anthropic packages open async streams with
+        # ``asyncio.wait_for``, which starts a task before Python 3.12. A task that an
+        # app's callback starts looks the same.
+        runs = [self.runs.get(key) for key in self.keys]
+        return any(run is not None and not run.answering for run in runs) and self.started_on != _task_or_thread()
 
-                owner = frame.f_locals.get("self")
-                if isinstance(owner, BaseLanguageModel):
-                    return True
-                if isinstance(owner, BaseCallbackHandler):
-                    return False
-            frame = frame.f_back
-        # No LangChain code is running. Until the model's first answer, take a call on
-        # another task or thread for the model's: LangChain's OpenAI and Anthropic
-        # packages open async streams with ``asyncio.wait_for``, which starts a task
-        # before Python 3.12. A task that an app's callback starts looks the same.
-        run = self.runs.get(self.key)
-        return run is not None and not run.answering and self.started_on != _task_or_thread()
+
+def _langchain_code(frame: Any) -> Optional[str]:
+    """What the closest LangChain code on the stack runs: a ``"model"``, or an app's
+    ``"callback"``."""
+    while frame is not None:
+        module, name = str(frame.f_globals.get("__name__")), frame.f_code.co_name
+        if module.startswith("langchain_core.language_models."):
+            return "model"
+        if module == "langchain_core.callbacks.manager":
+            return "callback"
+        # LangChain runs sync callbacks, and models without async methods, on threads
+        # of their own.
+        if name.startswith("on_") or name in ("_generate", "_stream", "_call"):
+            from langchain_core.language_models import BaseLanguageModel
+
+            owner = frame.f_locals.get("self")
+            if isinstance(owner, BaseLanguageModel):
+                return "model"
+            if isinstance(owner, BaseCallbackHandler):
+                return "callback"
+        frame = frame.f_back
+    return None
 
 
 def _task_or_thread() -> int:

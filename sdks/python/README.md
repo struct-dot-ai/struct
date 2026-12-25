@@ -563,10 +563,12 @@ answer and in a LangChain callback.
 
 While LangChain waits for a model's answer, Struct takes a call on another task
 or thread for LangChain's own and adds no span for it. This can hide a call that
-your callback starts with `asyncio.gather` when a LangChain call begins. It can
-also hide a call you start that way after a LangChain call that never got its
-answer, because a callback refused it or, before `langchain-core` 1.9.2, because
-it was cancelled.
+your callback makes through `asyncio.gather` or, before Python 3.12,
+`asyncio.wait_for`. It can also hide a call you make that way after a LangChain
+call that never got its answer, because a callback refused it or, before
+`langchain-core` 1.9.2, because it was cancelled. Once a streamed answer has
+begun, a call on another task or thread has its own span, even if your own model
+class makes it.
 
 #### LiteLLM
 

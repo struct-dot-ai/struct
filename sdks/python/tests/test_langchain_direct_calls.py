@@ -146,6 +146,18 @@ class _ChatWithItsOwnThreads(_Chat):
         return await asyncio.create_task(self.provider.aask(messages[0].content, **more))
 
 
+class _ChatThatChecksFirst(_ChatWithItsOwnThreads):
+    """Calls another LangChain model before it makes its own request."""
+
+    def _ask(self, messages: Any, **more: Any) -> Any:
+        _Chat(provider=self.provider).invoke("check")
+        return super()._ask(messages, **more)
+
+    async def _aask(self, messages: Any, **more: Any) -> Any:
+        await _Chat(provider=self.provider).ainvoke("check")
+        return await super()._aask(messages, **more)
+
+
 class _ChatThatStreamsElsewhere(_Chat):
     """Returns another method's stream, as ``ChatOpenAI`` does for the Responses API."""
 
@@ -373,8 +385,11 @@ async def test_an_apps_own_call_is_recorded_after_a_call_langchain_never_answere
     # LangChain doesn't always tell its callbacks that such a call is over.
     await langchain(app)
     await app.direct()
-
     assert _recorded(span_exporter)["direct"] == 1
+
+    await app.langchain().ainvoke("hi")
+    await asyncio.create_task(app.direct())
+    assert _recorded(span_exporter)["direct"] == 2
 
 
 # --- the app's call from its own LangChain callbacks -------------------------
@@ -469,7 +484,7 @@ async def test_an_apps_own_call_from_a_callback_is_recorded(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("chat", [_ChatWithItsOwnThreads, _ChatThatStreamsElsewhere])
+@pytest.mark.parametrize("chat", [_ChatWithItsOwnThreads, _ChatThatChecksFirst, _ChatThatStreamsElsewhere])
 @pytest.mark.parametrize("run", _RUNS)
 async def test_a_langchain_models_request_is_recorded_once(
     app: _App, span_exporter: InMemorySpanExporter, run: Any, chat: Any
@@ -477,6 +492,23 @@ async def test_a_langchain_models_request_is_recorded_once(
     await run(app.langchain(chat), "hi")
 
     assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [_ainvoke, _astream])
+async def test_a_langchain_models_request_is_recorded_once_after_a_callbacks_langchain_call(
+    app: _App, span_exporter: InMemorySpanExporter, run: Any
+) -> None:
+    class Checks(AsyncCallbackHandler):
+        run_inline = True
+
+        async def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+            await app.langchain().ainvoke("check")
+
+    await run(app.langchain(_ChatWithItsOwnThreads, callbacks=[Checks()]), "hi")
+
+    assert app.provider.asked_for == ["check", "hi"]
+    assert _recorded(span_exporter) == {"langchain": 2}
 
 
 @pytest.mark.asyncio
