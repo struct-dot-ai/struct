@@ -44,7 +44,7 @@ import { propagateUserPromptToParent as sharedPropagateUserPromptToParent } from
 import { instrumentCall } from "../instrument.js";
 import { loadCopies, loadOptionalCopies } from "./load.js";
 import { createOwnershipSlot } from "./shared-ownership.js";
-import { followStream } from "./stream-reader.js";
+import { followStream, readIn, settle, standIn } from "./stream-reader.js";
 import { getSharedRegistry } from "./weak-registry.js";
 import {
   GEN_AI,
@@ -601,7 +601,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
 
     // The entire branch-dispatch region below — reading `ee.on`/`.then`/
     // `Symbol.asyncIterator`, registering `.on(...)` listeners, invoking
-    // `.then(...)`, and calling `instrumentRawStream` — runs SYNCHRONOUSLY
+    // `.then(...)`, and calling `instrumentSyncIterable` — runs SYNCHRONOUSLY
     // on the success path of the customer's `.stream()`/`.create()` call, and
     // was previously unguarded (round-4 only hardened the ASYNC observer
     // callbacks registered inside it, e.g. the onFulfilled/onRejected
@@ -704,8 +704,9 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         observerChain.catch?.(() => {});
         return stream;
       } else if (ee && typeof ee[Symbol.asyncIterator] === "function") {
-        // The stream itself, without a promise around it.
-        instrumentRawStream(ee);
+        // Wrap the async iterator so each .next() runs inside the captured
+        // ALS store.
+        instrumentSyncIterable(ee);
       }
 
       return stream;
@@ -799,11 +800,12 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       } = {};
       try {
         followStream(it as AsyncIterable<unknown>, () => finalized, (inner) => {
-          return {
-            next: () =>
+          return standIn(inner, {
+            next: (...args) =>
               runWithStore(storeSnapshot, () => {
                 iteratorCalls++;
-                return inner.next().then(
+                return settle(
+                  () => inner.next(...args),
                   (res) => {
                     iteratorCalls--;
                     // accumulate()/accToResponseMessage() inspect provider-owned
@@ -834,10 +836,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 // cleanup rejection is recorded as ERROR rather than the span
                 // being closed OK while the caller receives a rejection.
                 iteratorCalls++;
-                const ret = inner.return
-                  ? inner.return(v)
-                  : Promise.resolve({ value: v, done: true as const });
-                return Promise.resolve(ret).then(
+                return settle(
+                  () => Promise.resolve(inner.return ? inner.return(v) : { value: v, done: true as const }),
                   (res) => {
                     finalize(accToResponseMessage(acc), undefined); // early break — close OK
                     return res;
@@ -855,7 +855,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 finalize(undefined, e);
                 return inner.throw ? inner.throw(e) : Promise.reject(e);
               }),
-          };
+          });
         });
       } catch {
         // The resolved stream object is frozen/sealed or the property is
@@ -868,6 +868,26 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         finalize(undefined, undefined);
       }
       return raw;
+    }
+
+    function instrumentSyncIterable(target: {
+      [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+    }): void {
+      const originalIter = target[Symbol.asyncIterator]!.bind(target);
+      try {
+        target[Symbol.asyncIterator] = () => readIn(storeSnapshot, originalIter());
+      } catch {
+        // Same hazard class as instrumentRawStream above: the target is
+        // frozen/sealed or the property is non-writable. This call happens
+        // synchronously inside wrapStream itself (not inside a promise
+        // callback), so an uncaught throw here would surface as a
+        // SYNCHRONOUS exception out of the user's `.stream()`/`.create()`
+        // call — turning a successful request into a hard failure. Degrade
+        // gracefully instead: end the span with no telemetry and leave the
+        // iterable completely untouched (the failed assignment never took
+        // effect).
+        finalize(undefined, undefined);
+      }
     }
 
     function accumulate(acc: Record<string, unknown>, ev: unknown): void {

@@ -1,9 +1,9 @@
 import type { StructSDK } from "../core.js";
-import { getStore, runWithContext } from "../context.js";
+import { getStore, runWithContext, runWithStore } from "../context.js";
 import { getIntegrationsState, peekGlobalState } from "../global-state.js";
 import { StructCallbackHandler } from "./langchain-callback.js";
 import { loadCopies } from "./load.js";
-import { followReaders, followStream, inStore } from "./stream-reader.js";
+import { readIn } from "./stream-reader.js";
 import { getSharedRegistry } from "./weak-registry.js";
 
 /**
@@ -693,8 +693,9 @@ function wrapSuppressedStreamIterator(proto: Record<string, unknown>, method: st
     if (ownerHandler === undefined) {
       return (original as Function).apply(this, args);
     }
+    const inner = (original as Function).apply(this, args) as AsyncGenerator<unknown>;
     const snapshot = { ...(getStore() ?? {}), suppressGenAi: true, langchainHandler: ownerHandler };
-    return followReaders(() => (original as Function).apply(this, args), inStore(snapshot))();
+    return readIn(snapshot, inner);
   };
   wrapped[STRUCT_WRAPPED] = true;
   wrapped[SUPPRESS_ORIGINAL] = original;
@@ -875,7 +876,7 @@ function wrapIteratorWithSuppression(
   streamLike: unknown,
   suppressedSnapshot: ReturnType<typeof getStore>
 ): void {
-  const it = streamLike as {
+  const it = streamLike as Partial<AsyncIterator<unknown>> & {
     [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
   };
   try {
@@ -884,12 +885,23 @@ function wrapIteratorWithSuppression(
     // runs synchronously right after `await original.stream()` resolves — an
     // escaped throw would reject the customer's successful call.
     if (!it || typeof it[Symbol.asyncIterator] !== "function") return;
-    // Reads need only the newest call's context, so the next call to get this stream replaces this one.
-    followStream(it as AsyncIterable<unknown>, () => true, inStore(suppressedSnapshot));
+    const originalIter = it[Symbol.asyncIterator]!.bind(it);
+    it[Symbol.asyncIterator] = () => {
+      const inner = originalIter();
+      return inner === it ? inner : readIn(suppressedSnapshot, inner);
+    };
+    // LangChain's stream is its own reader, and native methods such as getReader() refuse a
+    // stand-in. So these go on the stream itself.
+    for (const name of ["next", "return", "throw"] as const) {
+      const own = it[name];
+      if (typeof own !== "function") continue;
+      const value = (...args: unknown[]) => runWithStore(suppressedSnapshot, () => Reflect.apply(own, it, args));
+      Object.defineProperty(it, name, { value, writable: true, configurable: true });
+    }
   } catch {
-    // Same hazard class as anthropic.ts's instrumentRawStream (Task-10
-    // review fix): the LangChain-created stream returned by
-    // `Runnable.prototype.stream` (a host-owned
+    // Same hazard class as anthropic.ts's instrumentRawStream /
+    // instrumentSyncIterable (Task-10 review fix): the LangChain-created
+    // stream returned by `Runnable.prototype.stream` (a host-owned
     // IterableReadableStream-like object) may be frozen/sealed, or otherwise
     // have a non-writable/non-configurable Symbol.asyncIterator — assigning
     // to it throws a TypeError in strict mode. This call happens

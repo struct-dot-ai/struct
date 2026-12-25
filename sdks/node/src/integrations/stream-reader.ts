@@ -1,132 +1,85 @@
 import { runWithStore, type StructContext } from "../context.js";
-import { getIntegrationsState } from "../global-state.js";
 
-type Read = (...args: unknown[]) => Promise<IteratorResult<unknown>>;
+type Reader = AsyncIterator<unknown>;
 
-/** The methods of a stream's reader that `for await` calls. */
-export interface ReaderMethods {
-  next: Read;
-  return?: Read;
-  throw?: Read;
-}
-
-/** Gets a reader's own methods and returns the ones that take their place. */
-type Wrap = (own: ReaderMethods) => ReaderMethods;
-
-const METHODS = ["next", "return", "throw"] as const;
-
-/** What a call put on a reader, and the methods it replaced. */
-interface Change {
-  call: object;
-  put: ReaderMethods;
-  own: ReaderMethods;
-  order: number;
-}
-
-/** A call that follows a stream until it `isOver`. */
-interface Call {
-  wrap: Wrap;
-  isOver: () => boolean;
-}
-
-/** What Struct put on readers and streams. Every copy of the SDK in the process shares it. */
-interface Followed {
-  changes: WeakMap<object, Change>;
-  changesMade: number;
-  /** What each opener Struct put on a stream replaced, and the calls that follow that stream. */
-  openers: WeakMap<object, { own: () => AsyncIterator<unknown>; calls: Call[] }>;
-}
-
-const ownFollowed: Followed = { changes: new WeakMap(), changesMade: 0, openers: new WeakMap() };
-
-function sharedFollowed(): Followed {
-  try {
-    const integrations = getIntegrationsState();
-    const shared = integrations.followedStreams as Followed | undefined;
-    if (shared?.changes instanceof WeakMap && shared.openers instanceof WeakMap) return shared;
-    integrations.followedStreams = ownFollowed;
-  } catch {
-    // The shared state is frozen, so this copy keeps its own.
+/**
+ * What the app gets for a reader that Struct follows: `methods`, and everything else from the
+ * reader its AI package made. Looping over the rest after a `next()` by hand and `await using`
+ * then work as they do without Struct. The package's reader itself stays as it is, since it may be
+ * frozen or serve several calls.
+ */
+export function standIn(reader: Reader, methods: Required<Reader>): Reader {
+  const own: Reader & Partial<AsyncIterable<unknown>> = { ...methods };
+  if (Symbol.asyncIterator in reader) {
+    // Anthropic's reader returns itself by name, not `this`, once the package's own tracing is on.
+    // A loop over the rest would go around the stand-in.
+    own[Symbol.asyncIterator] = function (this: Reader) {
+      const looped = (reader as AsyncIterableIterator<unknown>)[Symbol.asyncIterator]();
+      return looped === reader ? this : looped;
+    };
   }
-  return ownFollowed;
+  // Ordinary properties, so that another tracer can replace them and an app can copy them.
+  return Object.create(reader, Object.getOwnPropertyDescriptors(own)) as Reader;
+}
+
+/** A stand-in for `reader` that reads in `store`, so work it does later keeps its call's context. */
+export function readIn(store: StructContext | undefined, reader: Reader): Reader {
+  return standIn(reader, {
+    next: (...args) => runWithStore(store, () => reader.next(...args)),
+    return: (value) =>
+      runWithStore(store, () => (reader.return ? reader.return(value) : Promise.resolve({ value, done: true }))),
+    throw: (err) => runWithStore(store, () => (reader.throw ? reader.throw(err) : Promise.reject(err))),
+  });
 }
 
 /**
- * Lets Struct follow the readers that a stream hands out through `open`. `wrap` gets the
- * package's own `next`, `return` and `throw`, and what it returns takes their place on the reader.
- * The app keeps the package's reader, so whatever else that reader offers still works: looping
- * over the rest after a `next()` by hand, `await using`, and anything a newer version adds.
- *
- * If the methods can't be put on the reader, or an earlier call already changed it, the app gets a
- * stand-in that has them and inherits everything else. A stand-in goes straight to the package's
- * own methods, so a read passes through one layer, however many calls had the reader before.
+ * `answer().then(onResult, onError)`, for a reader that may also answer or throw at once, as
+ * `for await` allows. The app then gets that at once too.
  */
-export function followReaders<T>(open: () => T, wrap: Wrap): () => T {
-  const call = {};
-  return () => {
-    const followed = sharedFollowed();
-    const madeBefore = followed.changesMade;
-    const reader = open();
-    if (typeof reader !== "object" || reader === null) return reader;
-    const change = followed.changes.get(reader);
-    // A stream may hand out the same reader again: LangChain's stream is its own reader.
-    if (change?.call === call) return reader;
-    // A change made while `open` ran comes from another call, whose stream this one gets its reader
-    // from. It stays, so that both calls are recorded.
-    const earlier = change && change.order <= madeBefore ? change : undefined;
-    try {
-      const own = {} as ReaderMethods;
-      for (const name of METHODS) {
-        const method = (reader as Partial<ReaderMethods>)[name];
-        if (typeof method !== "function") continue;
-        // The package may have given the reader a new method since the earlier call.
-        own[name] = method === earlier?.put[name] ? earlier.own[name]! : (...args) => Reflect.apply(method, reader, args);
-      }
-      const put = wrap(own);
-      const methods: PropertyDescriptorMap = {};
-      for (const name of METHODS) {
-        if (put[name]) methods[name] = { value: put[name], writable: true, configurable: true };
-      }
-      if (earlier || !putAll(reader, methods)) return Object.create(reader, methods) as T;
-      followed.changes.set(reader, { call, put, own, order: ++followed.changesMade });
-    } catch {
-      // The reader's own methods can't even be looked up: leave it to the app as it is.
-    }
-    return reader;
-  };
+export function settle<T>(
+  answer: () => Promise<T>,
+  onResult: (result: T) => T,
+  onError: (err: unknown) => never
+): Promise<T> {
+  let given: any;
+  try {
+    given = answer();
+  } catch (err) {
+    onError(err);
+  }
+  return typeof given?.then === "function" ? given.then(onResult, onError) : (onResult(given) as any);
 }
+
+/** A call that follows a stream until it `isOver`. `follow` puts it around a reader of the stream. */
+interface Call {
+  isOver: () => boolean;
+  follow: (reader: Reader) => Reader;
+}
+
+type Opener = (() => Reader) & { [FOLLOWED]?: Followed };
+
+/** Kept on the opener Struct puts on a stream, where any copy of the SDK in the process finds it. */
+interface Followed {
+  opener: Opener;
+  /** What opened the stream before any call followed it. */
+  own: () => Reader;
+  calls: Call[];
+}
+
+const FOLLOWED = Symbol.for("@struct-ai/sdk.followedStream/1");
 
 /**
  * Lets a call follow every reader the app opens on `stream`. A package may return one stream for
  * several calls. Those that are over come off it, and the others stay, so that each is recorded.
  */
-export function followStream(stream: AsyncIterable<unknown>, isOver: () => boolean, wrap: Wrap): void {
-  const { openers } = sharedFollowed();
-  const open = stream[Symbol.asyncIterator];
-  const { own, calls: earlier } = openers.get(open) ?? { own: open.bind(stream), calls: [] };
-  const calls = [...earlier.filter((call) => !call.isOver()), { wrap, isOver }];
+export function followStream(stream: AsyncIterable<unknown>, isOver: Call["isOver"], follow: Call["follow"]): void {
+  const open: Opener = stream[Symbol.asyncIterator];
+  const followed = open[FOLLOWED];
+  // Another tracer's wrapper around Struct's opener may carry a copy of what is on it.
+  const { own, calls } = followed?.opener === open ? followed : { own: open.bind(stream), calls: [] };
+  const following = [...calls.filter((call) => !call.isOver()), { isOver, follow }];
   // The newest call goes innermost, so that the package reads in its context.
-  const opener = followReaders(own, (methods) => calls.reduceRight((inner, call) => call.wrap(inner), methods));
+  const opener: Opener = () => following.reduceRight((reader, call) => call.follow(reader), own());
+  opener[FOLLOWED] = { opener, own, calls: following };
   stream[Symbol.asyncIterator] = opener;
-  openers.set(opener, { own, calls });
-}
-
-/** Puts every one of `methods` on `reader`, or leaves it as it was and returns false. */
-function putAll(reader: object, methods: PropertyDescriptorMap): boolean {
-  try {
-    const changeable = Object.keys(methods).every(
-      (name) => Object.getOwnPropertyDescriptor(reader, name)?.configurable ?? Object.isExtensible(reader)
-    );
-    if (changeable) Object.defineProperties(reader, methods);
-    return changeable;
-  } catch {
-    return false;
-  }
-}
-
-/** Runs every read in `store`, so work the reader does later keeps the context its call had. */
-export function inStore(store: StructContext | undefined): Wrap {
-  const run = (method: Read | undefined): Read | undefined =>
-    method && ((...args) => runWithStore(store, () => method(...args)));
-  return (own) => ({ next: run(own.next)!, return: run(own.return), throw: run(own.throw) });
 }
