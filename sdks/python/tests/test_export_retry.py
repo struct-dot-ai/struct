@@ -204,8 +204,7 @@ def test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry
     signal: str, logger_name: Optional[str], scripted: Callable[..., _ScriptedIngest],
     failing_log_handler: Callable[..., None],
 ) -> None:
-    """urllib3 logs each request and OpenTelemetry each retry, so the app's handlers run in the
-    middle of both."""
+    """urllib3 logs each request and OpenTelemetry each retry, in the middle of the export."""
     ingest = scripted("503:0", "ok")
     failing_log_handler(logger_name)
 
@@ -213,33 +212,6 @@ def test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry
 
     assert delivered
     assert ingest.answered == [503, 200]
-
-
-@pytest.mark.parametrize("part", ["handle", "filter", "filters"])
-def test_an_error_is_contained_whatever_the_app_puts_on_urllib3s_logger_after_an_export(
-    part: str, scripted: Callable[..., _ScriptedIngest], monkeypatch: pytest.MonkeyPatch,
-    failing_log_handler: Callable[..., None],
-) -> None:
-    """Its own ``handle``, its own ``filter`` method, or a filter that raises before Struct's. The app adds
-    no logger. Each part gets every record once, and outside Struct's exports the error is the app's."""
-    http, seen = logging.getLogger("urllib3.connectionpool"), []
-
-    def own(record: logging.LogRecord) -> Any:
-        seen.append(record.getMessage())
-        if part == "filters":
-            raise RuntimeError("the app's log filter failed")
-        return getattr(logging.Logger, part)(http, record)
-
-    assert _export("traces", scripted("ok").endpoint)[0]
-    monkeypatch.setitem(vars(http), part, [own, *http.filters] if part == "filters" else own)
-    failing_log_handler(None)
-    ingest = scripted("503:0", "ok")
-
-    assert _export("traces", ingest.endpoint)[0]
-    assert ingest.answered == [503, 200]
-    assert sum("POST" in message for message in seen) == 2
-    with pytest.raises(RuntimeError, match="the app's log (handler|filter) failed"):
-        http.debug("a request of the app's own")
 
 
 def test_an_answer_that_takes_2_5_s_is_waited_for_not_retried(

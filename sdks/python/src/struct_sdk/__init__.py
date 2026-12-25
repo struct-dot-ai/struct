@@ -7,11 +7,8 @@ Usage:
     # Then use your agent framework as normal — telemetry is captured automatically.
 """
 
-from struct_sdk import _logging
-
-with _logging.importing():
-    from struct_sdk._metrics import metric_reader
-    from struct_sdk.core import ContentCaptureMode, StructSDK
+from struct_sdk._metrics import metric_reader
+from struct_sdk.core import ContentCaptureMode, StructSDK
 
 struct = StructSDK()
 

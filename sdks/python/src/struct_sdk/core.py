@@ -79,9 +79,7 @@ from opentelemetry.util.types import AttributeValue
 import requests
 from requests.adapters import HTTPAdapter
 
-from struct_sdk import _logging
 from struct_sdk._fork_safe_http import fork_safe_session
-from struct_sdk._logging import in_struct_export as _in_struct_export
 from struct_sdk._logging import own_logger
 from struct_sdk._otel_logs import (
     BatchLogRecordProcessor,
@@ -617,6 +615,37 @@ _EXPORT_TIMEOUT_SECONDS = 10.0
 # normally answers in milliseconds.
 _EXPORT_ATTEMPT_TIMEOUT_SECONDS = 3.0
 
+# What this thread or task does for Struct, if anything: "sending" (or polling), "collecting" metrics,
+# which runs the host's callbacks, or "collecting for the host", whose only reader is then Struct's.
+_in_struct_export: contextvars.ContextVar[str] = contextvars.ContextVar("struct_sdk_in_struct_export", default="")
+
+
+class _StructExportDiagnostics(logging.Filter):
+    """Struct's exporters log retries at WARNING and dropped batches at ERROR
+    into the host's logs, and OpenTelemetry's metrics SDK logs an ERROR for a
+    host callback that raises while Struct's reader collects. Those faults are
+    already handled, so records from Struct's own export and collection activity
+    move to DEBUG under struct_sdk; records from the host's own exporters and
+    readers pass through. What the host's only reader reports keeps its level."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        work = _in_struct_export.get()
+        if not work:
+            return True
+        source = "OpenTelemetry metrics" if record.name.startswith(_METRICS_SDK_LOGGERS) else "OTLP exporter"
+        level, exc_info = (record.levelno, record.exc_info) if work == "collecting for the host" else (logging.DEBUG, None)
+        _safe(lambda: logger.log(level, "%s: %s", source, record.getMessage(), exc_info=exc_info), site="export.diagnostic")
+        return False
+
+
+def _not_about_struct(record: logging.LogRecord) -> bool:
+    """Leaves out what urllib3 logs about Struct's own requests, a line or two for each at DEBUG. Moved to
+    struct_sdk, they would pass a host's handler that sends logs over HTTP and keeps only urllib3's away
+    from itself: it sends them, Struct traces and uploads that request, urllib3 logs the upload, and so on."""
+    return _in_struct_export.get() != "sending"
+
+
+_EXPORT_DIAGNOSTICS = _StructExportDiagnostics()
 _exporter_loggers_lock = threading.Lock()
 _exporter_loggers_seen = 0
 
@@ -644,29 +673,37 @@ _BATCH_PROCESSOR_LOGGERS = (
 _METRICS_SDK_LOGGERS = "opentelemetry.sdk.metrics"
 
 
-def _filter_exporter_loggers(again: bool = False) -> None:
+def _filter_exporter_loggers() -> None:
     # Filters on a parent logger skip records logged on its children, and the
-    # module loggers differ across releases, so filter every OpenTelemetry and
-    # urllib3 logger, rescanning only when new loggers exist or for ``again``.
+    # module loggers differ across releases, so filter every urllib3,
+    # opentelemetry.exporter* and metrics SDK logger, rescanning only when new
+    # loggers exist.
     global _exporter_loggers_seen
     loggers = logging.Logger.manager.loggerDict
-    if len(loggers) == _exporter_loggers_seen and not again:
+    if len(loggers) == _exporter_loggers_seen:
         return
     with _exporter_loggers_lock:
-        known = list(loggers.items())  # The app's threads may add more meanwhile.
-        for name, candidate in known:
-            if name.partition(".")[0] in ("opentelemetry", "urllib3") and isinstance(candidate, logging.Logger):
-                moved_as = "OpenTelemetry metrics" if name.startswith(_METRICS_SDK_LOGGERS) else None
-                if name.startswith("opentelemetry.exporter") or name in _BATCH_PROCESSOR_LOGGERS:
-                    moved_as = "OTLP exporter"
-                _logging.contain(candidate, moved_as)
-        _exporter_loggers_seen = len(known)
+        for name, candidate in list(loggers.items()):
+            if name.partition(".")[0] == "urllib3" and isinstance(candidate, logging.Logger):
+                if _not_about_struct not in candidate.filters:
+                    # Before the host's, which may raise. A new list: another thread may be going through this one.
+                    candidate.filters = [_not_about_struct, *candidate.filters]
+            elif (
+                (
+                    name.startswith(("opentelemetry.exporter", _METRICS_SDK_LOGGERS))
+                    or name in _BATCH_PROCESSOR_LOGGERS
+                )
+                and isinstance(candidate, logging.Logger)
+                and _EXPORT_DIAGNOSTICS not in candidate.filters
+            ):
+                candidate.addFilter(_EXPORT_DIAGNOSTICS)
+        _exporter_loggers_seen = len(loggers)
 
 
 @contextlib.contextmanager
-def _struct_export_scope(*, host_records: bool = False) -> Any:
-    _filter_exporter_loggers(again=_logging.displaced())
-    token = _in_struct_export.set(not host_records)
+def _struct_export_scope(work: str = "sending") -> Any:
+    _filter_exporter_loggers()
+    token = _in_struct_export.set(work)
     try:
         yield
     finally:
@@ -1199,7 +1236,7 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             super().on_end(span)
         finally:
@@ -1209,7 +1246,7 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
 class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):
     def enqueue_translated(self, record: Any) -> None:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             self._batch_processor.emit(record)
         finally:
@@ -1217,7 +1254,7 @@ class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):
 
     def on_emit(self, *args: Any, **kwargs: Any) -> Any:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             return super().on_emit(*args, **kwargs)  # type: ignore[misc]
         finally:
@@ -1320,7 +1357,7 @@ class _StructMetricReader(PeriodicExportingMetricReader):
 
     def _ticker(self) -> None:
         # The reader's thread logs a collection that timed out from here, outside ``collect``.
-        with _struct_export_scope(host_records=True):
+        with _struct_export_scope("collecting for the host"):
             super()._ticker()
 
     # ``collect`` is final for type checkers only. Every collection goes through
@@ -1330,11 +1367,11 @@ class _StructMetricReader(PeriodicExportingMetricReader):
         if self._abandoned or (not self._restart_after_fork and self._pid != os.getpid()):
             return
         if not self._isolate_collection:
-            with _struct_export_scope(host_records=True):
+            with _struct_export_scope("collecting for the host"):
                 super().collect(timeout_millis=timeout_millis)
             return
         collect = super().collect
-        with _struct_export_scope():
+        with _struct_export_scope("collecting"):
             _safe(lambda: collect(timeout_millis=timeout_millis), site="metrics.collect")
 
     def _receive_metrics(self, metrics_data: Any, timeout_millis: float = 10_000, **kwargs: Any) -> None:
@@ -1821,9 +1858,7 @@ class StructSDK:
             return
         self._activation_pid = os.getpid()
         try:
-            # OpenTelemetry logs what's wrong with its own settings, for the host to see.
-            with _struct_export_scope(host_records=True):
-                self._activate(**self._configuration)
+            self._activate(**self._configuration)
         finally:
             if not self._initialized:
                 # Failed attempts keep their cleanup owner; init may retry.
