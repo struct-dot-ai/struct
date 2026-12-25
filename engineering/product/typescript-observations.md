@@ -138,7 +138,7 @@ so an app's startup can run `struct.init()` again in a logger's or job pool's wo
 runtime there, sends no health condition and writes at most one debug line, so it cannot make a
 working service look unsupported. See
 [worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts), and
-[SDK-TS-78](#sdk-ts-78--worker-threads-record-and-the-main-thread-does-everything-else) for what a
+[SDK-TS-79](#sdk-ts-79--worker-threads-record-and-the-main-thread-does-everything-else) for what a
 worker records.
 
 See the test `honors the off switches and a remote stop`.
@@ -377,7 +377,7 @@ See the tests `ends a flush once all that waited when it started has arrived, wh
 
 Verified by: [queue-drain.test.ts](../../sdks/node/test/observations/queue-drain.test.ts)
 
-## SDK-TS-78 — Worker threads record, and the main thread does everything else
+## SDK-TS-79 — Worker threads record, and the main thread does everything else
 
 Capture in every worker thread that runs first-party code, from its first call on. The main thread
 owns Observations, the queue, delivery and health for all threads: it publishes configuration and
