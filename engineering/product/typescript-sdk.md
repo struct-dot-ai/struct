@@ -163,10 +163,43 @@ See the tests `uses the last counts Anthropic sends` and
 
 Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
 
+All of this needs the application to read the stream through the package. If it takes the raw response
+with `.asResponse()`, Struct can't see the stream end. End the span when the headers arrive, as a
+success and without token counts. A later abort or failure doesn't change it.
+
+See the test `records a streamed call whose raw response the app takes`.
+
+Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
+
 ## SDK-TS-16 — The host call runs once and its outcome is unchanged
 
 Execute the application callback exactly once. Even if span creation fails, return the original
 value or propagate the same application exception. Retrying the callback could repeat side effects.
+
+A model provider's response belongs to the application, and its body can be read only once. When the
+headers arrive, act on what the application has asked for:
+
+- **The parsed answer:** record that same answer. The call is a success even if the application's own
+  parser, such as a schema check in `responses.parse()`, then rejects it.
+- **Only the raw response, with `.asResponse()`:** leave the body unread. Record a success that ends at
+  the headers, without token counts. A later failure to read the body doesn't change it.
+- **Nothing yet:** ask for the parsed answer, so that a call awaited late or never used is recorded in
+  full. This has the same effects as the application awaiting the call. The application's own parser
+  in `responses.parse()` runs as soon as the answer is complete, before the application awaits it,
+  and only once. It runs even if the application never uses the result. An application that first
+  calls `.asResponse()` after this can't read the body.
+
+If Struct can't follow the promise, end the span as a success without token counts and leave the
+promise alone. Once the span has ended, the methods Struct replaced on the promise must not keep it
+in memory.
+
+See the tests `lets responses.parse() read the body`,
+`hands over the raw response before its body arrives, unread`,
+`records a call in full when its answer arrives, though the app comes for it later`,
+`runs the app's parser once, when the whole answer is here` and
+`frees a finished call's record while the app keeps the promise`.
+
+Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
 
 See the test `tracer.startSpan throws — falls through to the original (no span)`.
 
