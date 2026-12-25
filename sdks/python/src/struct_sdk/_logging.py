@@ -7,13 +7,17 @@ import logging
 from typing import Any, cast
 
 
+def _is_pythons(logger: Any, method: str) -> bool:
+    """The app may have a logger class of its own, or have put its own on this logger or in place of it."""
+    return getattr(getattr(logger, method, None), "__func__", None) is getattr(logging.Logger, method)
+
+
 def _contained(method: str) -> Any:
     def log(self: _OwnLogger, *args: Any, **kwargs: Any) -> None:
-        # The record names the code that logged. A method of the app's own may not take this, or pass its own.
-        kind = type(self._logger)
-        if getattr(kind, "_log", None) is logging.Logger._log and getattr(kind, method) is getattr(logging.Logger, method):
-            kwargs["stacklevel"] = 2
         try:
+            # The record names the code that logged. A method of the app's may not take this, or pass its own.
+            if _is_pythons(self._logger, method) and _is_pythons(self._logger, "_log"):
+                kwargs["stacklevel"] = 2
             getattr(self._logger, method)(*args, **kwargs)
         except Exception:  # A report would go to the same handlers.
             pass

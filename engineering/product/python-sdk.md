@@ -72,8 +72,8 @@ application's call. Log only through `own_logger`, which does this. Let control 
 `KeyboardInterrupt` and `SystemExit` through.
 
 Each message names the code in Struct that logged it. From 0.5.36, it can name `log()` in
-`_logging.py` instead in two cases: the application's logger class replaces Python's logging
-methods, or its handler looks up the caller itself, as the one in loguru's guide does.
+`_logging.py` instead in two cases: the application's logger has its own versions of Python's
+logging methods, or its handler looks up the caller itself, as the one in loguru's guide does.
 
 What OpenTelemetry's exporters and metrics SDK log about Struct's own exports and collections goes
 through it too, to DEBUG under `struct_sdk`, and never straight to the application's handlers. Where

@@ -97,6 +97,14 @@ def test_a_message_of_structs_reaches_a_logger_that_is_not_pythons() -> None:
     get_logger.return_value.warning.assert_called_once_with("a %s", "message")
 
 
+def test_a_message_of_structs_reaches_a_function_the_app_put_on_the_logger() -> None:
+    """It need not take all that Python's own does."""
+    name, got = f"struct_sdk.{uuid.uuid4()}", []
+    logging.getLogger(name).warning = lambda msg, *args: got.append(msg % args)  # type: ignore[method-assign]
+    own_logger(name).warning("a %s", "message")
+    assert got == ["a message"]
+
+
 def test_a_handler_that_looks_up_the_caller_itself_finds_own_logger() -> None:
     """The one in loguru's guide does. It has no way to know that ``own_logger`` only passes the message on."""
     found = []
