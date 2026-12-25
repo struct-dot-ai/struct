@@ -45,6 +45,7 @@ import { instrumentCall } from "../instrument.js";
 import { observeAnswer } from "../observe-answer.js";
 import { loadCopies, loadOptionalCopies } from "./load.js";
 import { createOwnershipSlot } from "./shared-ownership.js";
+import { followStream, readIn, settle, standIn } from "./stream-reader.js";
 import { getSharedRegistry } from "./weak-registry.js";
 import {
   GEN_AI,
@@ -365,11 +366,11 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
   return function wrappedCreate(
     this: unknown,
     params: CreateParams,
-    opts?: unknown
+    _opts?: unknown
   ): unknown {
     const patchCtx = activePatchCtx.value;
     if (!patchCtx) {
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
     // CLASS RULE: detection => propagation, immediately and on EVERY path
     // (see openai.ts). Guarded; write-once makes repeats harmless.
@@ -377,7 +378,7 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
     propagateProviderToParent(provider);
     if (isGenAiSuppressed()) {
       // A framework layer owns this chat span — run the call, emit no span.
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
     // Preflight reads touch CALLER-owned `params` — a Proxy / lazy request
     // object can have throwing getters; a throw here would prevent the API
@@ -388,16 +389,12 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
       streaming = !!(params && params.stream === true);
       model = params?.model ?? "unknown";
     } catch {
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
     // If params.stream is true, Messages.create delegates to the streaming path.
     // We still need to instrument the returned stream like we do in messages.stream.
     if (streaming) {
-      return wrapStream(original as StreamMethod).call(
-        this as object,
-        params,
-        opts
-      );
+      return (wrapStream(original as StreamMethod) as Function).apply(this, arguments);
     }
 
     const { tracer, sdk, logger } = patchCtx;
@@ -407,7 +404,7 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
     // telemetry side-effect degrades via safe(). Log-record→span linkage is
     // carried by the explicit span passed to the emitters, so no
     // `otelContext.with(...)` is needed around the call.
-    return instrumentCall(() => (original as Function).call(this, params, opts), {
+    return instrumentCall(() => (original as Function).apply(this, arguments), {
       tracer,
       spanName: `chat ${model}`,
       spanKind: SpanKind.CLIENT,
@@ -426,11 +423,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
   return function wrappedStream(
     this: unknown,
     params: CreateParams,
-    opts?: unknown
+    _opts?: unknown
   ): unknown {
     const patchCtx = activePatchCtx.value;
     if (!patchCtx) {
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
     // CLASS RULE: detection => propagation, immediately and on EVERY path —
     // when suppressed (langchain owns the span), the raw client here is the
@@ -439,7 +436,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     propagateProviderToParent(streamProvider);
     if (isGenAiSuppressed()) {
       // A framework layer owns this chat span — run the call, emit no span.
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
     const { tracer, sdk, logger } = patchCtx;
     const internalLogger = sdk.getInternalLogger();
@@ -449,7 +446,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     try {
       model = params?.model ?? "unknown";
     } catch {
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
 
     // Span creation itself can fail. If it does, fall through to calling
@@ -472,7 +469,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     );
 
     if (!span || !ctx) {
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
 
     const liveSpan: Span = span;
@@ -493,6 +490,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         fallbackModel = event.content_block.to?.model ?? fallbackModel;
       }
     };
+    /** Takes the call off its stream, and off the stream's signal. Other calls may get that stream. */
+    const letGo: Array<() => void> = [];
     let finalized = false;
     const finalize = (
       result: ResponseMessage | undefined,
@@ -501,6 +500,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     ) => {
       if (finalized) return;
       finalized = true;
+      for (const step of letGo) safe(step, "anthropic.stream.let_go", internalLogger);
       runWithStore(storeSnapshot, () => {
         if (err) {
           if (Object.keys(usage).length > 0) {
@@ -596,7 +596,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       // linkage is carried by the explicit span passed inside
       // setChatRequestAttrs, not by ambient context.
       stream = runWithContext({ suppressGenAi: true }, () =>
-        (original as Function).call(this, params, opts)
+        (original as Function).apply(this, arguments)
       );
     } catch (err) {
       // Sync throw from the original call would otherwise leak the span —
@@ -779,11 +779,16 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         const sig = ctrl?.signal;
         if (sig) {
           const onAbort = () => {
-            abortReason = (sig as { reason?: unknown }).reason ?? new Error("aborted");
+            abortReason = new Error("aborted");
+            const readReason = () => {
+              abortReason = (sig as { reason?: unknown }).reason ?? abortReason;
+            };
+            safe(readReason, "anthropic.stream.abort_reason", internalLogger);
             if (iteratorCalls === 0) finalize(undefined, abortReason);
           };
           if (sig.aborted) onAbort();
           else sig.addEventListener("abort", onAbort, { once: true });
+          letGo.push(() => sig.removeEventListener("abort", onAbort));
         }
       } catch {
         // Swallow — no abort-driven finalize wiring for this stream, but
@@ -795,15 +800,15 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         model?: string;
         stopReason?: string;
       } = {};
-      const originalIter = it[Symbol.asyncIterator]!.bind(it);
+      if (finalized) return raw; // aborted before the app got the stream
       try {
-        it[Symbol.asyncIterator] = () => {
-          const inner = originalIter();
-          return {
-            next: () =>
+        const follow = (reader: AsyncIterator<unknown>) =>
+          standIn(reader, (inner) => ({
+            next: (...args) =>
               runWithStore(storeSnapshot, () => {
                 iteratorCalls++;
-                return inner.next().then(
+                return settle(
+                  () => inner.next(...args),
                   (res) => {
                     iteratorCalls--;
                     // accumulate()/accToResponseMessage() inspect provider-owned
@@ -834,12 +839,15 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 // cleanup rejection is recorded as ERROR rather than the span
                 // being closed OK while the caller receives a rejection.
                 iteratorCalls++;
-                const ret = inner.return
-                  ? inner.return(v)
-                  : Promise.resolve({ value: v, done: true as const });
-                return Promise.resolve(ret).then(
+                return settle(
+                  () => (inner.return ? inner.return(v) : Promise.resolve({ value: v, done: true as const })),
                   (res) => {
-                    finalize(accToResponseMessage(acc), undefined); // early break — close OK
+                    let message: ResponseMessage | undefined;
+                    const assemble = () => {
+                      message = accToResponseMessage(acc);
+                    };
+                    safe(assemble, "anthropic.stream.assemble", internalLogger);
+                    finalize(message, undefined); // early break — close OK
                     return res;
                   },
                   (err) => {
@@ -855,8 +863,9 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 finalize(undefined, e);
                 return inner.throw ? inner.throw(e) : Promise.reject(e);
               }),
-          };
-        };
+          }));
+        const end = (err?: unknown) => finalize(undefined, err);
+        letGo.push(followStream(it as AsyncIterable<unknown>, { follow, end }));
       } catch {
         // The resolved stream object is frozen/sealed or the property is
         // non-writable — assigning Symbol.asyncIterator threw. A successful
@@ -873,29 +882,10 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     function instrumentSyncIterable(target: {
       [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
     }): void {
-      const originalIter = target[Symbol.asyncIterator]!.bind(target);
       try {
-        target[Symbol.asyncIterator] = () => {
-          const inner = originalIter();
-          const wrapped: AsyncIterator<unknown> = {
-            next() {
-              return runWithStore(storeSnapshot, () => inner.next());
-            },
-            return(value?: unknown) {
-              return runWithStore(storeSnapshot, () =>
-                inner.return
-                  ? inner.return(value)
-                  : Promise.resolve({ value, done: true })
-              );
-            },
-            throw(err?: unknown) {
-              return runWithStore(storeSnapshot, () =>
-                inner.throw ? inner.throw(err) : Promise.reject(err)
-              );
-            },
-          };
-          return wrapped;
-        };
+        const end = () => leave();
+        const follow = (reader: AsyncIterator<unknown>) => readIn(storeSnapshot, reader, end);
+        const leave: () => void = followStream(target as AsyncIterable<unknown>, { follow, end });
       } catch {
         // Same hazard class as instrumentRawStream above: the target is
         // frozen/sealed or the property is non-writable. This call happens

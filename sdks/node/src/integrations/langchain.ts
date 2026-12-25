@@ -1,8 +1,9 @@
-import type { StructSDK } from "../core.js";
-import { getStore, runWithContext, runWithStore } from "../context.js";
+import { defaultInternalLogger, safe, type StructSDK } from "../core.js";
+import { getStore, runWithContext, type StructContext } from "../context.js";
 import { getIntegrationsState, peekGlobalState } from "../global-state.js";
 import { StructCallbackHandler } from "./langchain-callback.js";
 import { loadCopies } from "./load.js";
+import { followMethod, followStream, readIn } from "./stream-reader.js";
 import { getSharedRegistry } from "./weak-registry.js";
 
 /**
@@ -592,7 +593,8 @@ function wrapSuppressedStreamShadow(
     return runWithContext(
       { ...suppressPatch, streamRuns, streamRunOwners, langchainHandler: ownerHandler },
       async () => {
-        const result = await streamOrEndRuns(original, this, args, streamRuns, streamRunOwners, ownerHandler);
+        const call = streamCall(streamRuns, streamRunOwners, ownerHandler);
+        const result = await streamOrEndRuns(original, this, args, call);
         const suppressedSnapshot = {
           ...(getStore() ?? {}),
           ...suppressPatch,
@@ -601,9 +603,9 @@ function wrapSuppressedStreamShadow(
           langchainHandler: ownerHandler,
         };
         if (activeOwner !== undefined) {
-          wrapIteratorWithSuppression(result, suppressedSnapshot);
+          wrapIteratorWithSuppression(result, suppressedSnapshot, call);
         }
-        endRunsOnReturn(result, streamRuns, streamRunOwners, ownerHandler);
+        endRunsOnReturn(result, call);
         return result;
       }
     );
@@ -660,20 +662,52 @@ function cancelStreamRuns(
   }
 }
 
-/**
- * Once `pending` settles, either way, end the stream's open runs: the caller stopped the
- * stream, and LangChain sends no end callback then. `pending` itself passes through untouched.
- */
-function afterSettling(
-  pending: unknown,
+/** A `stream()` call, until the stream it got has ended. Other calls may get that stream too. */
+interface StreamCall {
+  /** Each of these takes the call off one of the stream's methods, or off its signal. */
+  letGo: Array<() => void>;
+  /** Takes those steps, or only the ones added since there were `from`. */
+  leave: (from?: number) => void;
+  /** Whether Struct would see a later `return()`, and end the runs that are still open then. */
+  seesReturn: boolean;
+  /** Takes `step` once no run is open. */
+  afterRuns: (step: () => void) => void;
+  /** There is nothing left to read. */
+  ended: () => void;
+  /** The caller stopped the stream. LangChain sends no end callback then, so the open runs end here. */
+  stopped: () => void;
+}
+
+function streamCall(
   runs: Set<string>,
   owners: StreamRunOwners,
   ownerHandler: StructCallbackHandler | undefined
-): void {
-  const end = () => {
-    cancelStreamRuns(runs, owners, ownerHandler);
+): StreamCall {
+  const call: StreamCall = {
+    letGo: [],
+    leave: (from = 0) => {
+      for (const step of call.letGo.splice(from)) safe(step, "langchain.stream.let_go", defaultInternalLogger);
+    },
+    seesReturn: false,
+    afterRuns: (step) => {
+      if (runs.size === 0) return step();
+      runs.delete = (run) => {
+        const deleted = Set.prototype.delete.call(runs, run);
+        if (runs.size === 0) step();
+        return deleted;
+      };
+    },
+    ended: () => {
+      // LangChain may still report the end of an open run, so it doesn't end here.
+      if (call.seesReturn) call.afterRuns(call.leave);
+      else call.leave();
+    },
+    stopped: () => {
+      safe(() => cancelStreamRuns(runs, owners, ownerHandler), "langchain.stream.end_runs", defaultInternalLogger);
+      call.leave();
+    },
   };
-  void Promise.resolve(pending).then(end, end);
+  return call;
 }
 
 /**
@@ -692,16 +726,9 @@ function wrapSuppressedStreamIterator(proto: Record<string, unknown>, method: st
     if (ownerHandler === undefined) {
       return (original as Function).apply(this, args);
     }
-    const inner = (original as Function).apply(this, args) as AsyncGenerator<unknown>;
+    let generator = (original as Function).apply(this, args) as AsyncIterator<unknown>;
     const snapshot = { ...(getStore() ?? {}), suppressGenAi: true, langchainHandler: ownerHandler };
-    const generator: AsyncGenerator<unknown> = {
-      next: (...a: [] | [unknown]) => runWithStore(snapshot, () => inner.next(...a)),
-      return: (value?: unknown) => runWithStore(snapshot, () => inner.return(value)),
-      throw: (err?: unknown) => runWithStore(snapshot, () => inner.throw(err)),
-      [Symbol.asyncIterator]() {
-        return generator;
-      },
-    };
+    safe(() => (generator = readIn(snapshot, generator)), "langchain.stream.read_in", defaultInternalLogger);
     return generator;
   };
   wrapped[STRUCT_WRAPPED] = true;
@@ -710,18 +737,22 @@ function wrapSuppressedStreamIterator(proto: Record<string, unknown>, method: st
   return true;
 }
 
-function endRunsOnReturn(
-  stream: unknown,
-  runs: Set<string>,
-  owners: StreamRunOwners,
-  ownerHandler: StructCallbackHandler | undefined
-): void {
+/** Lets `call` follow a method of `target`. Returns whether that worked. */
+function follows(call: StreamCall, ...method: Parameters<typeof followMethod>): boolean {
+  try {
+    call.letGo.push(followMethod(...method));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function endRunsOnReturn(stream: unknown, call: StreamCall): void {
   try {
     const generator = (typeof stream === "object" && stream !== null ? sharedGenerators().get(stream) : undefined) as
-      | { return?: (...a: unknown[]) => unknown; next?: (...a: unknown[]) => unknown; signal?: unknown }
+      | { return?: unknown; signal?: unknown }
       | undefined;
-    const ret = generator?.return;
-    if (!generator || typeof ret !== "function") return;
+    if (typeof generator?.return !== "function") return;
     // LangChain's own generator holds the effective signal: the caller's `signal` and `timeout`
     // already combined. Reading it there never touches the caller's options again.
     let signal: unknown;
@@ -730,27 +761,19 @@ function endRunsOnReturn(
     } catch {
       signal = undefined;
     }
-    const detach = endRunsOnAbort(signal, runs, owners, ownerHandler);
-    generator.return = function (this: unknown, ...a: unknown[]) {
-      detach();
-      const pending = ret.apply(this, a);
-      afterSettling(pending, runs, owners, ownerHandler);
-      return pending;
-    };
+    const detach = endRunsOnAbort(signal, call);
+    if (!detach) return;
     // The abort listener goes once the stream ends: completed, failed or aborted.
-    const next = generator.next;
-    if (typeof next === "function") {
-      generator.next = function (this: unknown, ...a: unknown[]) {
-        const pending = next.apply(this, a);
-        void Promise.resolve(pending).then(
-          (result) => {
-            if ((result as { done?: boolean } | undefined)?.done) detach();
-          },
-          () => detach()
-        );
-        return pending;
-      };
-    }
+    const ended = () => {
+      detach();
+      call.ended();
+    };
+    const from = call.letGo.length;
+    call.letGo.push(detach);
+    const seesEnd = follows(call, generator, "next", { over: ended });
+    call.seesReturn = follows(call, generator, "return", { before: detach, over: call.stopped });
+    // If Struct doesn't see all of that, the call leaves the generator with its last run.
+    if (!seesEnd || !call.seesReturn) call.afterRuns(() => call.leave(from));
   } catch {
     // A generator we can't instrument still works; an early stop then keeps its runs.
   }
@@ -765,14 +788,12 @@ async function streamOrEndRuns(
   original: Function,
   self: unknown,
   args: unknown[],
-  runs: Set<string>,
-  owners: StreamRunOwners,
-  ownerHandler: StructCallbackHandler | undefined
+  call: StreamCall
 ): Promise<unknown> {
   try {
     return await original.apply(self, args);
   } catch (err) {
-    cancelStreamRuns(runs, owners, ownerHandler);
+    call.stopped();
     throw err;
   }
 }
@@ -780,16 +801,11 @@ async function streamOrEndRuns(
 /**
  * A stream given `{ signal }` or `{ timeout }`: LangChain's generator checks the signal before each pull and races
  * a pending pull against it, so an abort fails the stream without an end or error callback and
- * without returning the generator. One listener per stream ends its runs on abort; the returned
- * function removes it, called when the stream ends. The abort error itself reaches the caller
- * unchanged.
+ * without returning the generator. One listener per call ends its runs on abort; the returned
+ * function removes it, called when the stream ends. If the signal is already aborted, there is
+ * nothing to remove or to follow. The abort error itself reaches the caller unchanged.
  */
-function endRunsOnAbort(
-  signal: unknown,
-  runs: Set<string>,
-  owners: StreamRunOwners,
-  ownerHandler: StructCallbackHandler | undefined
-): () => void {
+function endRunsOnAbort(signal: unknown, call: StreamCall): (() => void) | undefined {
   const target = signal as
     | {
         aborted?: boolean;
@@ -805,23 +821,21 @@ function endRunsOnAbort(
   ) {
     return () => undefined;
   }
-  const end = () => {
-    cancelStreamRuns(runs, owners, ownerHandler);
-  };
   if (target.aborted === true) {
-    end();
-    return () => undefined;
+    call.stopped();
+    return undefined;
   }
   let attached = true;
   const onAbort = () => {
     attached = false;
-    end();
+    call.stopped();
   };
   target.addEventListener("abort", onAbort, { once: true });
   return () => {
     if (!attached) return;
     attached = false;
-    target.removeEventListener?.("abort", onAbort);
+    const detach = () => target.removeEventListener?.("abort", onAbort);
+    safe(detach, "langchain.stream.let_go", defaultInternalLogger);
   };
 }
 
@@ -833,7 +847,7 @@ function wrapStreamSource(cls: Record<string, unknown>): boolean {
   const original = cls.fromAsyncGenerator as WrappedSuppressFn | undefined;
   if (typeof original !== "function" || original[STRUCT_WRAPPED]) return false;
   const wrapped: WrappedSuppressFn = function (this: unknown, generator: unknown) {
-    const stream = (original as Function).call(this, generator) as unknown;
+    const stream = (original as Function).apply(this, arguments) as unknown;
     try {
       if (typeof stream === "object" && stream !== null && typeof generator === "object" && generator !== null) {
         sharedGenerators().set(stream, generator as { return?: (...a: unknown[]) => unknown });
@@ -868,8 +882,9 @@ function wrapRunnableStream(proto: Record<string, unknown>): boolean {
     const streamRuns = new Set<string>();
     const streamRunOwners: StreamRunOwners = new Map();
     return runWithContext({ streamRuns, streamRunOwners, langchainHandler: ownerHandler }, async () => {
-      const result = await streamOrEndRuns(original, this, args, streamRuns, streamRunOwners, ownerHandler);
-      endRunsOnReturn(result, streamRuns, streamRunOwners, ownerHandler);
+      const call = streamCall(streamRuns, streamRunOwners, ownerHandler);
+      const result = await streamOrEndRuns(original, this, args, call);
+      endRunsOnReturn(result, call);
       return result;
     });
   };
@@ -881,37 +896,28 @@ function wrapRunnableStream(proto: Record<string, unknown>): boolean {
 
 function wrapIteratorWithSuppression(
   streamLike: unknown,
-  suppressedSnapshot: ReturnType<typeof getStore>
+  suppressedSnapshot: StructContext | undefined,
+  call: StreamCall
 ): void {
-  const it = streamLike as {
+  const it = streamLike as Partial<AsyncIterator<unknown>> & {
     [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
   };
   try {
-    // Read + bind are INSIDE the guard: a hostile/proxy Symbol.asyncIterator
+    // The read is INSIDE the guard: a hostile/proxy Symbol.asyncIterator
     // getter throws on the property READ (not just the assignment), and this
     // runs synchronously right after `await original.stream()` resolves — an
     // escaped throw would reject the customer's successful call.
     if (!it || typeof it[Symbol.asyncIterator] !== "function") return;
-    const originalIter = it[Symbol.asyncIterator]!.bind(it);
-    it[Symbol.asyncIterator] = () => {
-      const inner = originalIter();
-      const wrappedIterator: AsyncIterator<unknown> = {
-        next() {
-          return runWithStore(suppressedSnapshot, () => inner.next());
-        },
-        return(value?: unknown) {
-          return runWithStore(suppressedSnapshot, () =>
-            inner.return ? inner.return(value) : Promise.resolve({ value, done: true })
-          );
-        },
-        throw(err?: unknown) {
-          return runWithStore(suppressedSnapshot, () =>
-            inner.throw ? inner.throw(err) : Promise.reject(err)
-          );
-        },
-      };
-      return wrappedIterator;
-    };
+    let onStream = true;
+    const follow = (reader: AsyncIterator<unknown>) =>
+      onStream && reader === it ? reader : readIn(suppressedSnapshot, reader, call.ended);
+    // First what opens the stream. Without that, Struct may not see the app read it.
+    call.letGo.push(followStream(it as AsyncIterable<unknown>, { follow, end: call.ended }));
+    // LangChain's stream is its own reader, and native methods such as getReader() refuse a
+    // stand-in. So these go on the stream itself. If one of them can't, the app does get a stand-in.
+    for (const name of ["next", "return", "throw"] as const) {
+      onStream = follows(call, it, name, { store: suppressedSnapshot, over: call.ended }) && onStream;
+    }
   } catch {
     // Same hazard class as anthropic.ts's instrumentRawStream /
     // instrumentSyncIterable (Task-10 review fix): the LangChain-created
@@ -1135,5 +1141,5 @@ export function _wrapIteratorWithSuppressionForTest(
   streamLike: unknown,
   suppressedSnapshot: ReturnType<typeof getStore>
 ): void {
-  wrapIteratorWithSuppression(streamLike, suppressedSnapshot);
+  wrapIteratorWithSuppression(streamLike, suppressedSnapshot, streamCall(new Set(), new Map(), undefined));
 }
