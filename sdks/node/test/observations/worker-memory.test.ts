@@ -33,6 +33,14 @@ const buffers = (configBytes = 1 << 20) => ({
 });
 const memory = () => new WorkerMemory(buffers());
 const publication = (payload: number) => ({ descriptor: new Uint8Array(1), payload: new Uint8Array(payload), extras: new Uint8Array(1) });
+/** The same memory. Does `meanwhile` just before the `nth` time that its control area is read or written. */
+const interrupted = (memory: WorkerMemory, nth: number, meanwhile: () => void) => new Proxy(memory, {
+  get(target, name) {
+    const value = Reflect.get(target, name);
+    if (ArrayBuffer.isView(value) && nth-- === 0) meanwhile();
+    return value;
+  },
+});
 
 it('passes every message on once, in order, wherever writes and reads fall', () => {
   const block = memory().claim(1)!;
@@ -216,20 +224,15 @@ it('hands a worker whole publications only, however often the main thread replac
 });
 
 it('gives no answer from a publication that is replaced while a worker looks', () => {
-  const both = buffers(), shared = new WorkerMemory(both), worker = new WorkerMemory(both), many = Array(1000).fill(8);
-  for (const targets of [many, [7]]) shared.publish(publication(1), targets);
-  const control = Reflect.get(worker, 'control') as Int32Array;
-  // Pauses it once it knows where the targets start: how many there are is then another publication's.
-  Reflect.set(worker, 'control', new Proxy(control, {
-    get(words, index) {
-      const word = Reflect.get(words, index);
-      Reflect.set(worker, 'control', control);
-      for (const targets of [[], many]) shared.publish(publication(1), targets);
-      return word;
-    },
-  }));
-  expect(worker.targets(2, 7)).toBeUndefined();
-  expect([worker.targets(4, 8), worker.targets(4, 7)]).toEqual([true, false]);
+  const many = Array(1000).fill(8);
+  // Before it reads where the targets start, how many there are, or whether the publication was replaced.
+  for (let nth = 0; nth < 3; nth++) {
+    const both = buffers(), shared = new WorkerMemory(both), worker = new WorkerMemory(both);
+    const publish = (...all: number[][]) => all.forEach((targets) => shared.publish(publication(1), targets));
+    publish(many, [7]);
+    expect(interrupted(worker, nth, () => publish([], many)).targets(2, 7)).toBeUndefined();
+    expect([worker.targets(4, 8), worker.targets(4, 7)]).toEqual([true, false]);
+  }
 });
 
 it('stops capture when a publication doesn\'t fit, until one does', () => {
@@ -295,7 +298,7 @@ it('lets a worker hold less at once, and never takes back what another one got m
   expect([a, b].map((block) => block.held(CALLS))).toEqual([0, 50]);
 });
 
-/** Two clocks that the test sets, one of which can fail. A poll is at 0 of both. */
+/** Two clocks that the test sets, one of which can fail. */
 function testClocks() {
   const time = { wall: 0, monotonic: 0, failing: '' };
   const read = (name: 'wall' | 'monotonic') => () => {
@@ -305,15 +308,16 @@ function testClocks() {
   const at = (wall: number, monotonic: number, failing = '') => Object.assign(time, { wall: 1.76e12 + wall, monotonic: 1e10 + monotonic, failing });
   const clocks = { wall: read('wall'), monotonic: read('monotonic') };
   const both = buffers(), shared = new WorkerMemory(both), main = new Freshness(clocks), memory = new WorkerMemory(both), worker = new Freshness(clocks);
-  const poll = () => {
+  const poll = (ms: number, failing = '', through = shared) => {
+    at(ms, ms, failing);
     main.renew();
-    shared.polled(main);
+    through.polled(main);
   };
   /** Whether the main thread captures, and whether the worker takes over a poll. */
   const take = () => [main.fresh(), memory.renew(worker)];
   /** The same, and then whether the worker captures. */
   const look = () => [...take(), worker.fresh()];
-  return { at, poll, take, look };
+  return { at, poll, take, look, shared, memory, worker };
 }
 
 it('lets configuration go stale in a worker when it does on the main thread, by either clock', () => {
@@ -334,8 +338,7 @@ it('lets configuration go stale in a worker when it does on the main thread, by 
     [[weeks + 5000, 5000], false, [weeks + 5001, 5001], false],
     [[5000, weeks + 5000], false, [5001, weeks + 5001], false],
   ] as const) {
-    at(0, 0);
-    poll();
+    poll(0);
     at(...first);
     expect(look()).toEqual([captures, true, captures]);
     at(...second);
@@ -345,8 +348,7 @@ it('lets configuration go stale in a worker when it does on the main thread, by 
     expect(look()).toEqual([false, false, false]);
   }
   // It goes back after the worker took the poll over, before its first call.
-  at(0, 0);
-  poll();
+  poll(0);
   at(4000, 4000);
   expect(take()).toEqual([true, true]);
   at(3999, 4001);
@@ -357,24 +359,50 @@ it('leaves configuration stale in a worker when a clock fails, until the next po
   const { at, poll, look } = testClocks();
   for (const failing of ['wall', 'monotonic']) {
     // As the main thread polls: the worker keeps to the poll before.
-    at(0, 0);
-    poll();
+    poll(0);
     expect(look()).toEqual([true, true, true]);
-    at(9000, 9000, failing);
-    poll();
+    poll(9000, failing);
     at(9000, 9000);
     expect(look()).toEqual([false, false, true]);
     at(10_001, 10_001);
     expect(look()).toEqual([false, false, false]);
     // As the worker takes a poll over.
-    at(20_000, 20_000);
-    poll();
+    poll(20_000);
     at(20_000, 20_000, failing);
     expect(look()).toEqual([false, true, false]);
     at(20_000, 20_000);
     expect(look()).toEqual([false, false, false]);
-    poll();
+    poll(20_000);
     expect(look()).toEqual([true, true, true]);
+  }
+});
+
+it('takes each poll over once and whole, wherever the next comes in between, so none starts expired configuration again', () => {
+  const polls = [0, 1000, 2000].map((ms) => [1.76e12 + ms, 1e10 + ms]);
+  // The worker is interrupted as it takes the second poll over, or the main thread as it shares the third one.
+  for (const who of ['worker', 'main thread']) {
+    let nth = 0;
+    for (; ; nth++) {
+      const { at, poll, look, shared, memory, worker } = testClocks(), taken = vi.spyOn(worker, 'renewAt');
+      let between = false;
+      poll(0);
+      memory.renew(worker);
+      poll(1000);
+      if (who === 'worker') interrupted(memory, nth, () => { between = true; poll(2000); }).renew(worker);
+      else poll(2000, '', interrupted(shared, nth, () => { between = true; memory.renew(worker); }));
+      if (!between) break;
+      // It captures by the poll that it has. Its next call takes the third one over if this one didn't.
+      at(2001, 2001);
+      expect(worker.fresh()).toBe(true);
+      if (worker.wallAt !== polls[2][0]) memory.renew(worker);
+      // The wall clock goes back.
+      at(2000, 2002);
+      for (let call = 0; call < 3; call++) expect([worker.fresh(), memory.renew(worker)]).toEqual([false, false]);
+      expect([polls, [polls[0], polls[2]]]).toContainEqual(taken.mock.calls);
+      poll(3000);
+      expect(look()).toEqual([true, true, true]);
+    }
+    expect(nth).toBeGreaterThan(3);
   }
 });
 

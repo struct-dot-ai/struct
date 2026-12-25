@@ -166,7 +166,10 @@ asks to be woken by a worker's call and then looks for messages. Every call noti
 one may come from a worker that is terminated before it does.
 
 After a successful poll, share its time by both clocks in full. A worker may look only weeks later. It
-checks that time as it takes it over, and goes by its own readings from then on (SDK-TS-53).
+checks that time as it takes it over, and goes by its own readings from then on (SDK-TS-53). Raise the
+poll number before writing the two times and again afterwards. A worker takes them over only when the
+number is even, and still the same once it has read both. Otherwise it leaves them to its next call. So
+no poll is taken over twice, which could start configuration again that had expired since.
 
 At a limit, refuse at once and count what is lost:
 
@@ -190,7 +193,9 @@ no room`, `gives every worker empty blocks of its own when many claim at once, a
 had`, `hands a worker whole publications only, however often the main thread replaces them`,
 `never lets workers together hold more than half of a limit, wherever another one comes in between`,
 `lets a worker hold less at once, and never takes back what another one got meanwhile`,
-`lets configuration go stale in a worker when it does on the main thread, by either clock` and
+`lets configuration go stale in a worker when it does on the main thread, by either clock`,
+`takes each poll over once and whole, wherever the next comes in between, so none starts expired
+configuration again` and
 `misses no call of a worker, when the main thread first asks for one and then looks`.
 
 Verified by: [worker-memory.test.ts](../../sdks/node/test/observations/worker-memory.test.ts)

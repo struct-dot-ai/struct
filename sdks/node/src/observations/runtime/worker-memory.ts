@@ -50,7 +50,10 @@ const CALL = 2;
 const FAULTS = 3;
 /** Workers that can't capture: every block was held, or the capture code didn't load. */
 const UNSERVED = 4;
-/** Successful polls so far, and when the last one was by the wall clock and the monotonic one: doubles, so two words each. */
+/**
+ * When the last successful poll was, by the wall clock and the monotonic one: doubles, so two words
+ * each. `POLLS` goes up before they are written and again afterwards. So it is odd meanwhile.
+ */
 const POLLS = 5;
 const POLL_TIMES = 6;
 /** Where the last two publications are: offset, then the sizes of their targets and three parts. */
@@ -71,15 +74,13 @@ const { add, compareExchange, exchange, load, notify, store } = Atomics;
 const { waitAsync } = Atomics as { waitAsync?: (words: Int32Array, index: number, value: number) => { value: Promise<unknown> | string } };
 const { apply } = Reflect;
 const { min } = Math;
-const Bytes = Uint8Array, Words = Int32Array, Longs = BigInt64Array;
+const Bytes = Uint8Array, Words = Int32Array, Doubles = Float64Array;
 const { set, subarray } = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
 const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get as (this: Uint8Array) => number;
 const sharedLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')!.get as (this: SharedArrayBuffer) => number;
 const { grow } = SharedArrayBuffer.prototype as { grow?: (this: SharedArrayBuffer, length: number) => void };
 const { charCodeAt } = String.prototype;
 const NOTHING = new Uint8Array(0);
-/** A double and its bits: `Atomics` reads and writes all 64 in one step, but only as an integer. */
-const double = new Float64Array(1), bits = new BigInt64Array(double.buffer);
 
 export class Block {
   private readonly words: Int32Array;
@@ -189,15 +190,15 @@ export class WorkerMemory {
   private readonly shared: SharedArrayBuffer;
   private readonly config: SharedArrayBuffer;
   private readonly control: Int32Array;
-  private readonly pollTimes: BigInt64Array;
-  /** The poll `renew` last took over. */
+  private readonly pollTimes: Float64Array;
+  /** What `POLLS` was for the poll `renew` last took over. */
   private polls = 0;
 
   constructor(memory: SharedMemory) {
     this.shared = memory.shared;
     this.config = memory.config;
     this.control = new Words(this.shared, 0, CONTROL_BYTES / 4);
-    this.pollTimes = new Longs(this.shared, POLL_TIMES * 4, 2);
+    this.pollTimes = new Doubles(this.shared, POLL_TIMES * 4, 2);
   }
 
   /** A block for `thread`: one an ended worker gave back, or a new one. Undefined, and counted, when all are held. */
@@ -285,7 +286,7 @@ export class WorkerMemory {
       this.stop();
       return false;
     }
-    // Read-modify-writes, here and in `replaced`: on ARM too, no part of the copying passes them.
+    // Read-modify-writes, here, in `replaced` and for polls: on ARM too, no part of the copying passes them.
     exchange(control, WRITING, version);
     control[slot] = at;
     control[slot + 1] = hashBytes;
@@ -351,26 +352,25 @@ export class WorkerMemory {
   /** A poll succeeded when `freshness` was renewed. Tells no worker when a clock failed then. */
   polled(freshness: Freshness): void {
     if (freshness.wallAt === undefined) return;
-    double[0] = freshness.wallAt;
-    store(this.pollTimes, 0, bits[0]);
-    double[0] = freshness.monotonicAt;
-    store(this.pollTimes, 1, bits[0]);
+    add(this.control, POLLS, 1);
+    this.pollTimes[0] = freshness.wallAt;
+    this.pollTimes[1] = freshness.monotonicAt;
     add(this.control, POLLS, 1);
   }
 
   /**
    * Renews a worker's `freshness` when a poll succeeded since the last call. True when one did, which
-   * may be too long ago by now. When the next poll arrives meanwhile, one of the two times can still be
-   * this one's: configuration then expires sooner, never later.
+   * may be too long ago by now. If the main thread writes the next one's times meanwhile, this changes
+   * nothing, and the next call takes them over. So no poll counts twice: it could otherwise start
+   * configuration again that had expired after it.
    */
   renew(freshness: Freshness): boolean {
     const polls = load(this.control, POLLS);
-    if (polls === this.polls) return false;
+    if (polls === this.polls || (polls & 1) === 1) return false;
+    const wallAt = this.pollTimes[0], monotonicAt = this.pollTimes[1];
+    if (add(this.control, POLLS, 0) !== polls) return false;
     this.polls = polls;
-    bits[0] = load(this.pollTimes, 0);
-    const wallAt = double[0];
-    bits[0] = load(this.pollTimes, 1);
-    freshness.renewAt(wallAt, double[0]);
+    freshness.renewAt(wallAt, monotonicAt);
     return true;
   }
 
