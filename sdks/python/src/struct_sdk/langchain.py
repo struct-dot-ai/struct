@@ -25,7 +25,6 @@ from uuid import UUID
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
-from struct_sdk import _anthropic_spans
 from struct_sdk._genai_content import (
     record_span_error,
     stamp_provider_once,
@@ -737,7 +736,7 @@ class _ModelCall:
         run = self.runs.get(str(getattr(manager, "run_id", None)))
         if run is not None:
             if hasattr(manager, "get_sync"):  # an async call's own, while a tracer can keep its run ID
-                _end_with(manager, self.runs, str(manager.run_id))
+                _forget_with(manager, self.runs, str(manager.run_id))
             return [] if run.span is None else [run.span]
         # The stack doesn't show who started this task or thread, so its request counts as
         # the model's while a LangChain call that began on another one is open. LangChain's
@@ -753,18 +752,11 @@ class _ModelCall:
         return [] if None in spans else spans
 
 
-def _end_with(part: Any, runs: dict[str, _RunState], key: str) -> None:
-    """End a model's run once this ``part`` of its call is gone: LangChain doesn't tell its callbacks
+def _forget_with(part: Any, runs: dict[str, _RunState], key: str) -> None:
+    """Forget a model's run once this ``part`` of its call is gone: LangChain doesn't tell its callbacks
     that one of them refused the call or, before 1.9.2, that the call was cancelled."""
-    from struct_sdk.core import _safe
-
-    def gone(_: Any) -> None:
-        span: Any = getattr(runs.pop(key, None), "span", None)
-        if call := getattr(span, _anthropic_spans.CALL, None):  # the package's span left the count to it
-            _safe(lambda: span.end(call.last_end), site="langchain.end_with")
-
     with contextlib.suppress(TypeError):  # not every ID can be watched
-        runs[key].call = weakref.ref(part, gone)
+        runs[key].call = weakref.ref(part, lambda _: runs.pop(key, None))
 
 
 def _langchain_code(frame: Any) -> tuple[Optional[str], Any]:
@@ -1115,7 +1107,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
                 nearest_agent_span=self._inherited_agent_span(parent_key),
                 kind="llm",
             )
-            _end_with(run_id, self._runs, key)
+            _forget_with(run_id, self._runs, key)
             return
 
         def set_attrs() -> None:
@@ -1159,7 +1151,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
             kind="llm",
             forced_tool_name=_forced_tool_name(invocation),
         )
-        _end_with(run_id, self._runs, key)
+        _forget_with(run_id, self._runs, key)
 
     def on_llm_start(
         self,
@@ -1717,7 +1709,7 @@ class _RunState:
         # task that runs the tool; a node's start and end callbacks are not
         # on one task, so node runs get no current span.
         "context_token",
-        # On chat runs: a weak reference to a part of the call. See _end_with.
+        # On chat runs: a weak reference to a part of the call. See _forget_with.
         "call",
     )
 

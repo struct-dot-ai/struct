@@ -487,13 +487,9 @@ example when your app reads a streamed raw response later. So find model calls b
 both spans as they were made. A call Struct doesn't trace, such as `messages.parse()`, arrives as
 the package's `anthropic.messages.create` span with all of its fields.
 
-A call isn't counted if the process is killed when only one of its two spans has ended, for
-example inside a `with client.messages.stream(...)` block whose answer is complete. The same can
-happen if the app shuts down just as the second one ends.
-
-Google ADK and Strands Agents make a span of their own for each call as well, so calls through
-them still count twice. So do calls through a custom LangChain model that doesn't name the model
-it calls, as `model` or `model_name` in its `_identifying_params`.
+Calls through Google ADK, Strands Agents and some custom LangChain models still count twice, and
+a call that is open when the process is killed may not count. See
+[Anthropic calls that count twice](https://docs.struct.ai/observability/instrumentation/python#anthropic-calls-that-count-twice).
 
 #### MCP
 

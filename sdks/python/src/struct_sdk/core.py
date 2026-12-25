@@ -331,11 +331,10 @@ def suppress_genai_token(
     on DIFFERENT asyncio tasks, so the enter-task travels with the token for a
     task-affinity-safe detach.
 
-    The framework owns every provider call in the window, and its current span is
-    the ``chat`` span that covers them. Otherwise pass ``owner``: that span, or a
-    function that is asked at each call for a list of the spans that can cover it,
-    empty if the app is making the call. The function's key can stay in the context
-    after the window, where it gives no span.
+    The framework owns every provider call in the window, and its current span is the ``chat``
+    span that covers them. Otherwise pass ``owner``: that span, or a function that is asked at
+    each call for a list of the spans that can cover it, empty if the app is making the call.
+    The function's key can stay in the context after the window, where it gives no span.
     """
     if _otel_context.get_value(_GENAI_SUPPRESS_KEY) is True:
         owner = None  # an enclosing framework already owns every call
@@ -1176,6 +1175,7 @@ class _StructSpanExporter(_InStructExportScope, _NativeEncodedExport, OTLPSpanEx
     _SUCCESS = SpanExportResult.SUCCESS
 
     def export(self, spans: Any, *args: Any, **kwargs: Any) -> Any:
+        spans = _anthropic_spans.due(spans)
         encoders = _native_otlp_encoders()
         if encoders and not args and not kwargs and self._sends_encoded():
             return self._export_encoded(
@@ -1245,15 +1245,14 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
     runs for every span the host ends, so it sets the scope's context variable
     directly instead of through ``_struct_export_scope``'s context manager."""
 
-    _closed = False
+    closed = False
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
         _anthropic_spans.started(span)
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
-        record = _anthropic_spans.sent(span)
-        if record is None:
+        if (record := _anthropic_spans.sent(span)) is None:
             return
         token = _in_struct_export.set(True)
         try:
@@ -1262,14 +1261,8 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
             _in_struct_export.reset(token)
 
     def shutdown(self) -> None:
-        def send_unfinished() -> None:
-            with _struct_export_scope():
-                for span in _anthropic_spans.unfinished(self):
-                    super(_StructBatchSpanProcessor, self).on_end(span)
-
-        if not self._closed:  # a provider shuts it down again after Struct did
-            self._closed = True
-            _contain_logged(send_unfinished, site="anthropic_spans.unfinished")
+        _contain_logged(lambda: _anthropic_spans.closing(self), site="anthropic_spans.closing")
+        self.closed = True  # a provider shuts it down again after Struct did
         super().shutdown()
 
 

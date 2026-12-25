@@ -15,10 +15,10 @@ import inspect
 import itertools
 import json
 import os
+import pickle
 import sys
 import threading
-import weakref
-from typing import Any, Callable, ClassVar, Iterator, Sequence, cast
+from typing import Any, Callable, ClassVar, Iterator, Optional, Sequence, cast
 from unittest import mock
 
 import anthropic
@@ -52,7 +52,6 @@ STRUCT, MODEL = "struct-sdk-anthropic", "claude-sonnet-5"
 CALL: dict[str, Any] = {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
 CHAT = {"gen_ai.operation.name": "chat", "gen_ai.request.model": MODEL}
 FALLBACK = {"gen_ai.request.model": f"fallback:refused,refused-too,{MODEL},other-model"}  # as pydantic-ai has it until one answers
-VERTEX: dict[str, Any] = {"region": "us-east5", "project_id": "test", "access_token": "test-not-real"}
 LABELS = {"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"}
 USAGE = {"input_tokens": 20, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40, "output_tokens": 7}
 INPUT, OUTPUT = "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"
@@ -87,9 +86,9 @@ def _answer(request: Any) -> Any:
         return _stream(usage, model) if body.get("stream") else http.Response(200, json={**MESSAGE, "usage": usage})
 
 
-def _client(answer: _Do = _answer, kind: Any = anthropic.Anthropic, **options: Any) -> Any:
+def _client(answer: _Do = _answer, kind: Any = anthropic.Anthropic) -> Any:
     client = http.AsyncClient if kind.__name__.startswith("Async") else http.Client
-    options = options or {"api_key": "test-not-real"}
+    options = {"region": "us-east5", "project_id": "test", "access_token": "x"} if "Vertex" in kind.__name__ else {"api_key": "x"}
     return kind(max_retries=0, http_client=client(transport=http.MockTransport(answer)), **options)
 
 
@@ -124,12 +123,12 @@ class _Backends:
         records = [(_scope(span), _tokens(span), span.status.status_code is StatusCode.ERROR) for span in _calls(self.struct())]
         return [(scope, tokens.get(INPUT), tokens.get(OUTPUT), *["failed"] * failed) for scope, tokens, failed in records]
 
-    def one_counted(self, by: str, tokens: dict[str, Any] = TOKENS) -> ReadableSpan:
-        """The span of scope ``by``, the only one that Struct counts. Struct has each span that the host's
-        backend has, and one that doesn't count has everything except the labels."""
+    def one_counted(self, by: Optional[str], tokens: dict[str, Any] = TOKENS) -> ReadableSpan:
+        """The span of scope ``by``, if that is known, and the only one that Struct counts. Struct has each span
+        that the host's backend has, once, and one that doesn't count has everything except the labels."""
         received = {span.context.span_id: span for span in self.struct()}
-        [record] = _calls(list(received.values()))
-        assert (_scope(record), _tokens(record)) == (by, tokens)
+        [record] = _calls(self.struct())
+        assert (_scope(record), _tokens(record), len(received)) == (by or _scope(record), tokens, len(self.struct()))
         for made in _calls(self.host()):
             sent = received[made.context.span_id]
             assert {**vars(sent), "_attributes": {}} == {**vars(made), "_attributes": {}}
@@ -180,6 +179,12 @@ def _open_after_its_answer(client: Any) -> Any:
     return manager
 
 
+def _drop_in_a_cycle(client: Any) -> None:
+    """Python's garbage collector ends its two spans in any order, after it has cleared the weak references to them."""
+    stream = client.messages.create(stream=True, **CALL)
+    stream.itself = stream
+
+
 async def _async_helper(client: Any) -> None:
     async with client.messages.stream(**CALL) as stream:
         await stream.until_done()
@@ -191,15 +196,18 @@ async def _async_raw_streamed(client: Any) -> None:
         pass
 
 
-FORMS: dict[str, tuple[_Do, str]] = {
+FORMS: dict[str, tuple[_Do, Optional[str]]] = {
     "ordinary": (lambda client: client.messages.create(**CALL), STRUCT),
     "streamed": (lambda client: list(client.messages.create(stream=True, **CALL)), STRUCT),
     "stream helper": (lambda client: _open_after_its_answer(client).__exit__(None, None, None), STRUCT),
     "raw response": (lambda client: client.messages.with_raw_response.create(**CALL).parse(), STRUCT),
     "raw response streamed": (lambda client: list(client.messages.with_raw_response.create(stream=True, **CALL).parse()), PACKAGE),
     "raw stream that the app drops": (lambda client: client.messages.with_raw_response.create(stream=True, **CALL), PACKAGE),
+    "stream that the app drops": (lambda client: client.messages.create(stream=True, **CALL), PACKAGE),
+    "stream that the app drops in a reference cycle": (_drop_in_a_cycle, None),
+    "stream block that the app never leaves": (_open_after_its_answer, STRUCT),
     "beta": (lambda client: client.beta.messages.create(**CALL), STRUCT),
-    "platform client": (lambda _: _client(kind=anthropic.AnthropicVertex, **VERTEX).messages.create(**CALL), STRUCT),
+    "platform client": (lambda _: _client(kind=anthropic.AnthropicVertex).messages.create(**CALL), STRUCT),
     "async": (lambda client: client.messages.create(**CALL), STRUCT),
     "async stream helper": (_async_helper, STRUCT),
     "async raw response streamed": (_async_raw_streamed, PACKAGE),
@@ -218,8 +226,9 @@ def test_every_form_of_call_counts_once(backends: _Backends, form: str) -> None:
     record = backends.one_counted(by, {} if "drops" in form else TOKENS).attributes or {}
     assert record["gen_ai.conversation.id"] == "s-1"
     assert record["gen_ai.provider.name"] == ("gcp.vertex_ai" if form == "platform client" else "anthropic")
-    assert len(_calls(backends.host())) == 2  # both, as they were made
-    assert not _anthropic_spans._spans  # nothing is kept
+    assert len(_calls(backends.host())) == 2 - ("never" in form)  # both, as they were made
+    assert not _anthropic_spans._open  # nothing is kept
+    assert b"struct_sdk" not in pickle.dumps([span.context for span in backends.host()])  # for a process without Struct
 
 
 def test_what_no_chat_span_covers_keeps_its_fields(backends: _Backends) -> None:
@@ -266,7 +275,7 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
     assert backends.counted() == [(PACKAGE, 360, 7), ("framework", 360, 7)]
 
 
-@pytest.mark.parametrize("current", [True, False])
+@pytest.mark.parametrize("chat_span", ["current", "not current", "never ended"])
 @pytest.mark.parametrize(
     ("asks", "own", "late", "counted"),
     [
@@ -291,7 +300,7 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
     ],
 )
 def test_requests_under_one_chat_span_are_one_call(
-    backends: _Backends, asks: list[str], own: dict[str, Any], late: list[str], counted: list[Any], current: bool
+    backends: _Backends, asks: list[str], own: dict[str, Any], late: list[str], counted: list[Any], chat_span: str
 ) -> None:
     """With all their tokens, or the framework's own count if that is larger: before 2.22.0 the package's leave
     out an attempt that a first model declined. For an answer that ends after the chat span (``late``), what that
@@ -303,12 +312,17 @@ def test_requests_under_one_chat_span_are_one_call(
     tracer = trace.get_tracer(STRUCT if counted[0][0] == STRUCT else "framework")
     chat = tracer.start_span("chat", attributes={"gen_ai.operation.name": "chat", **own})
     chat.set_status(StatusCode.ERROR if "error.type" in own else StatusCode.UNSET)
-    with _made_for(chat, current):
+    with _made_for(chat, chat_span == "current"):
         still_open = [ask(how) for how in late]
         for how in asks:
             with contextlib.suppress(anthropic.APIStatusError):
                 list(ask(how))
-    chat.end()
+    chat.itself = chat
+    if chat_span != "never ended":
+        chat.end()
+    del chat
+    gc.collect()
+    backends.struct()
     for stream in still_open:
         with contextlib.suppress(anthropic.APIStatusError):
             list(stream)
@@ -405,7 +419,7 @@ def _open_call(ending: str = "package", own: dict[str, Any] = {}, provider: Any 
 
 def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> bool:
     """Do ``act``. At that line of the pairing another thread does ``meanwhile``: False if there were fewer."""
-    other, lines, files = threading.Thread(target=meanwhile), itertools.count(), (_anthropic_spans.__file__, weakref.__file__)
+    other, lines = threading.Thread(target=meanwhile), itertools.count()
 
     def at_line(frame: Any, event: str, arg: Any) -> Any:
         if event == "line" and next(lines) == step:
@@ -413,7 +427,7 @@ def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> 
             other.join()
         return at_line
 
-    sys.settrace(lambda frame, event, arg: at_line if frame.f_code.co_filename in files else None)
+    sys.settrace(lambda frame, event, arg: at_line if frame.f_code.co_filename == _anthropic_spans.__file__ else None)
     try:
         act()
     finally:
@@ -424,10 +438,12 @@ def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> 
 # For a call's two spans: if the other one has ended, what then happens to this one, and what another thread does meanwhile.
 RACES: dict[str, _Do] = {
     "the other ends": lambda provider, span, other: (False, span.end, other.end),
+    "the other is dropped": lambda provider, span, other: (False, span.end, lambda: (_anthropic_spans._dropped(other.context.span_id), provider.force_flush())),
+    "it is dropped, then a finalizer ends it": lambda provider, span, other: (True, lambda: (_anthropic_spans._dropped(span.context.span_id), provider.force_flush()), span.end),
     "a shutdown before the other ends": lambda provider, span, other: (False, span.end, provider.shutdown),
     "a shutdown after the other ended": lambda provider, span, other: (True, span.end, provider.shutdown),
     "it ends during a shutdown": lambda provider, span, other: (True, provider.shutdown, span.end),
-    "a call starts during a shutdown": lambda provider, span, other: (True, provider.shutdown, lambda: _open_call(provider=provider)),
+    "a call starts during a shutdown": lambda provider, span, other: (True, provider.shutdown, lambda: vars(other).update(kept=_open_call(provider=provider))),
 }
 
 
@@ -489,13 +505,13 @@ def test_a_shutdown_counts_a_call_that_struct_has_one_span_of(connect: _Do, star
         _client().messages.create(**CALL)
         unanswered.append(_client().messages.create(stream=True, **CALL))
     backends.sdk.shutdown()
+    core.StructSDK().init(ingest_key="pk-test", service_name="t", endpoint="http://localhost:4318", observations=False)  # on the same provider
     trace.get_tracer_provider().shutdown()  # ty: ignore[missing-attribute]
     assert all(span.end_time for span in backends.struct())
-    left.close() if hasattr(left, "close") else left.__exit__(None, None, None)
-    for stream in unanswered:
-        stream.close()
+    for still_open in (left, *unanswered):
+        still_open.__exit__(None, None, None)
     chat.end()
-    assert sum(_scope(span) in (STRUCT, PACKAGE) for span in backends.struct()) == 5
+    assert len({span.context.span_id for span in backends.struct()}) == len(backends.struct())
     assert sorted(backends.counted(), key=str) == sorted([(STRUCT, 360, 7), counted, ("framework", 360, 7)], key=str)
 
 
@@ -533,11 +549,3 @@ def test_a_fault_in_the_pairing_costs_only_that_calls_tokens(backends: _Backends
     provider.shutdown()
     assert backends.counted() == [("framework", None, None), ("framework", 360, 7)]
     assert len(backends.struct()) == 4
-
-
-def test_a_call_that_never_ends_is_forgotten(backends: _Backends) -> None:
-    _, package, chat = _open_call()
-    assert {chat.get_span_context().span_id, package.get_span_context().span_id} <= set(_anthropic_spans._spans)
-    del chat, package
-    gc.collect()
-    assert not _anthropic_spans._spans

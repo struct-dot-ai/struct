@@ -82,9 +82,8 @@ counts as the model's until that call ends. Without that context, it is the appl
 runs an async call's callbacks in tasks of their own, unless they set `run_inline`. Requests from
 those tasks, and from what they start, are the application's too.
 
-LangChain doesn't report the end of a call that a callback refused or, before 1.9.2, one that was
-cancelled. Such a call is over once the application has let go of its error, unless a tracer keeps the
-ID of a refused one, as LangSmith's does.
+LangChain doesn't report the end of a call that a callback refused or, before 1.9.2, was cancelled. It
+is over once the application lets go of its error, unless a tracer keeps a refused one's ID, as LangSmith's does.
 
 An async call to a text-only model can also have a provider span, the only one with its tokens.
 
@@ -618,16 +617,15 @@ application's other exporters receive every span unchanged.
 
 A framework's `chat` span covers only the requests that the framework makes, not the application's own
 between the pieces of a stream. A call that no `chat` span covers keeps the package's span as it is.
-Known exceptions, which still count twice: Google ADK and Strands Agents make a model-call span of
-their own without telling Struct, and a custom LangChain model may not name the model it calls.
-
+Two kinds of call still count twice: through Google ADK or Strands Agents, which make a span of their own
+without telling Struct, and through a custom LangChain model that doesn't name the model it calls.
 Each prompt of a LangChain batch gets the token counts of its own request. If nothing shows which
 prompt a request is for, the `chat` spans keep the counts that LangChain reports.
 
-Neither span waits for the other. At shutdown, an open span whose other span was already sent goes out
-as it is, because it may be the one that keeps the labels. A call can still be missing from the counts:
-if the process is killed between the two ends, or if the second span ends during the shutdown. A span
-whose pairing fails goes out unchanged.
+Neither span waits for the other. One that nothing ends goes out as it is once the application drops it,
+or at shutdown if its other span was sent. A call is missing from the counts only if the process is
+killed between the two ends, or if the second span ends during the shutdown. A span whose pairing
+fails goes out unchanged.
 
 See the test `test_every_form_of_call_counts_once`.
 

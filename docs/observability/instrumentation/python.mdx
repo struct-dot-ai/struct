@@ -184,7 +184,7 @@ struct.init(
 
 **Up to `struct-sdk` 0.5.35, Anthropic calls count twice with `anthropic` 1.14.0 or later.** The package now records each call itself, next to Struct's record, so calls and their input, output and cache-read tokens show double. Apps that pass `auto_instrument=False` to `struct.init()` aren't affected.
 
-**From the release after 0.5.35, these calls count once, with two exceptions.** Google ADK and Strands Agents record each call themselves too, so calls through them still count twice. So do calls through a custom LangChain model that doesn't tell LangChain which model it calls. If your app is killed before both records of a call are finished, or shuts down just as the second one finishes, that call may not count at all.
+**From the release after 0.5.35, these calls count once, with two exceptions.** Google ADK and Strands Agents record each call themselves too, so calls through them still count twice. So do calls through a custom LangChain model that doesn't tell LangChain which model it calls, as `model` or `model_name` in its `_identifying_params`. If your app is killed when only one record of a call is finished, such as in a `with client.messages.stream(...)` block after the answer, or shuts down just as the second one finishes, that call may not count at all.
 
 Until you upgrade, add `span.name != 'anthropic.messages.create'` to correct a query. That also leaves out calls that Struct doesn't trace, such as `messages.parse()`. **Remove the filter after you upgrade.** Both records still arrive then, but only one of them has the model and token fields, and for some calls that is the package's. To find model calls, filter on `gen_ai.operation.name = 'chat'`.
 
