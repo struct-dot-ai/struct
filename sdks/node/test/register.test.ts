@@ -523,6 +523,25 @@ describe.skipIf(!supported)('plain Node startup', () => {
     expect(server?.traceId).toBe(client?.traceId);
   });
 
+  it('traces http from the first send on if a CommonJS module loaded it before the preload', async () => {
+    const before = sink.to('/v1/traces').length;
+    await run([
+      '--input-type=module',
+      '-e',
+      `
+      const http = process.getBuiltinModule("node:http");
+      await import(${JSON.stringify(register)});
+      const { trace } = await import("@opentelemetry/api");
+      trace.getTracer("test").startSpan("first").end();
+      await trace.getTracerProvider().getDelegate().forceFlush();
+      const server = http.createServer((_req, res) => res.end()).listen(0, "127.0.0.1", () => {
+        http.get(server.address(), (res) => res.resume().on("end", () => server.close()));
+      });
+    `,
+    ]);
+    expect(spansSince(before).map((s) => s.name).sort()).toEqual(['GET', 'GET', 'first']);
+  });
+
   it.each(['trickle', '503:8'])(
     'bounds the drain when an OTLP receiver answers with %s',
     async (response) => {
