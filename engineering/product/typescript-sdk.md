@@ -150,6 +150,13 @@ See the test `create({stream:true}) ends the chat span when the raw Stream is co
 
 Verified by: [anthropic-stream.test.ts](../../sdks/node/test/integrations/anthropic-stream.test.ts)
 
+`stream()` makes its request through `create()`, which gets no second span. A call the application makes
+in a listener on that stream is its own, so give it a span.
+
+See the test `gives a call the app makes on %s its own span`.
+
+Verified by: [anthropic-stream-listeners.test.ts](../../sdks/node/test/integrations/anthropic-stream-listeners.test.ts)
+
 Leaving the loop early is not an error, although Anthropic's package then aborts its own request.
 When reading fails, record that error instead of the abort that follows it.
 

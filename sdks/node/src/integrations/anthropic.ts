@@ -12,12 +12,13 @@ import {
   ensurePendingToolCallsSlot,
   getAgentSpan,
   getSessionId,
+  getStore,
   propagateProviderToParent,
   isGenAiSuppressed,
   pushPendingToolCalls,
-  runWithContext,
   runWithStore,
   snapshotStore,
+  type StructContext,
 } from "../context.js";
 
 function childParentContext() {
@@ -561,27 +562,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     // returns an APIPromise-like thenable resolving to a raw event Stream —
     // both shapes are handled below.
     //
-    // Suppress nested instrumentation: the real `Messages.prototype.stream()`
-    // (`original` here) internally calls `MessageStream.createMessage`, whose
-    // executor synchronously invokes `messages.create({ ...params, stream:
-    // true }, ...)` — on the SAME patched `Messages` prototype — before its
-    // first `await` yields control. That resolves to our `wrapCreate`
-    // wrapper, which would otherwise see `params.stream === true` and
-    // re-delegate to a brand-new `wrapStream(original)`, instrumenting the
-    // same underlying raw stream a second time (2 chat spans, same
-    // gen_ai.response.id). `runWithContext({ suppressGenAi: true }, ...)`
-    // scopes an ALS store patch around exactly this synchronous call (plus
-    // any promise chain it kicks off internally, since AsyncLocalStorage
-    // propagates into `.then` continuations created within the `run()`
-    // callback) — `wrapCreate` checks `isGenAiSuppressed()` before its
-    // `stream === true` branch and, when suppressed, falls through to
-    // calling the TRUE raw `create` directly (no span, no re-wrap). This
-    // must NOT leak into user code: the store patch is popped the instant
-    // `original.call(...)` returns (it returns the MessageStream
-    // synchronously), so by the time control returns to the caller of
-    // `.stream()`, suppression is already off again — user code that later
-    // iterates the stream, or that itself calls `messages.create`/`.stream`,
-    // runs with a clean (unsuppressed) ALS store.
+    // Suppress nested instrumentation: `stream()` makes its request by calling `create()` on the
+    // same patched prototype, before it returns, and `wrapCreate` would record that a second time.
+    // The suppression ends there. The stream goes on reading in this scope and runs the app's
+    // listeners in it, and the calls they make are the app's own.
+    const scope: StructContext = { ...getStore(), suppressGenAi: true };
     let stream: unknown;
     try {
       safe(
@@ -595,14 +580,14 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       // could throw there and block the stream (host-fault). Log-record→span
       // linkage is carried by the explicit span passed inside
       // setChatRequestAttrs, not by ambient context.
-      stream = runWithContext({ suppressGenAi: true }, () =>
-        (original as Function).apply(this, arguments)
-      );
+      stream = runWithStore(scope, () => (original as Function).apply(this, arguments));
     } catch (err) {
       // Sync throw from the original call would otherwise leak the span —
       // no stream/promise is ever produced to drive finalize() below.
       finalize(undefined, err);
       throw err;
+    } finally {
+      scope.suppressGenAi = false;
     }
 
     // The entire branch-dispatch region below — reading `ee.on`/`.then`/
