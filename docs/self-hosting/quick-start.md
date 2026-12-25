@@ -204,7 +204,7 @@ The duration is in milliseconds. A query that Struct cannot run answers `"ok": f
 
 ## Open the web app
 
-Open http://localhost:8080 in a browser. The first time, Struct asks for the administrator key
+Open http://127.0.0.1:8080 in a browser. The first time, Struct asks for the administrator key
 from step 3 to make the first admin account: enter it with your name, email address and a
 password. After that, sign in with your email address and password, and invite others from
 **Members** in the account menu (see [Accounts](accounts.md)). **Services** lists `checkout`;

@@ -34,6 +34,7 @@ import { type Credential, resolveCredential } from '../auth/credentials.js';
 import { readTextInput } from '../cli/input.js';
 import { CliError, confirm, info, plainText, result, usageError } from '../cli/runtime.js';
 import { integerOption } from '../cli/validation.js';
+import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 
 type Scope = NonNullable<CreateScheduledAgentRequest['scopes']>[number];
@@ -44,9 +45,9 @@ type StoredTarget = NonNullable<ScheduledAgent['deliveryTargets']>[number];
 /** Extra guidance for the server's typed refusals, in CLI terms. */
 const REFUSAL_HINTS: Record<string, string> = {
   plan_required: "Automations are not on your workspace's plan.",
-  slack_not_connected: 'Run `struct connect slack`.',
-  invalid_agent_type: 'Run `struct agent automations presets` to see them.',
-  automation_not_found: 'Run `struct agent automations list` to see the ids.',
+  slack_not_connected: `Run \`${selectedCommand()} connect slack\`.`,
+  invalid_agent_type: `Run \`${selectedCommand()} agent automations presets\` to see them.`,
+  automation_not_found: `Run \`${selectedCommand()} agent automations list\` to see the ids.`,
   run_in_progress: 'Wait for it to finish, then try again.',
 };
 
@@ -68,7 +69,10 @@ async function call<T>(
 function automationId(id: string): string {
   const value = id.trim();
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(value)) {
-    throw usageError('Give an automation id (from `struct agent automations list`).', 'invalid_id');
+    throw usageError(
+      `Give an automation id (from \`${selectedCommand()} agent automations list\`).`,
+      'invalid_id'
+    );
   }
   return value;
 }
@@ -308,7 +312,7 @@ export async function automationsListCommand(): Promise<void> {
     { automations },
     automations.length
       ? automations.map(listLine).join('\n')
-      : 'No automations yet. Create one with `struct agent automations create`.'
+      : `No automations yet. Create one with \`${selectedCommand()} agent automations create\`.`
   );
 }
 
@@ -463,7 +467,7 @@ export async function automationsEditCommand(id: string, options: AutomationFlag
   }
   if (Object.keys(body).length === 0) {
     throw usageError(
-      'Nothing to change. Pass at least one flag (see `struct agent automations edit --help`).'
+      `Nothing to change. Pass at least one flag (see \`${selectedCommand()} agent automations edit --help\`).`
     );
   }
   const updated = await call(
@@ -505,7 +509,7 @@ export async function automationsRunCommand(id: string): Promise<void> {
   );
   result(
     { id: agentId, ...started },
-    `Started a run. Check it with \`struct agent automations runs ${agentId}\`.`
+    `Started a run. Check it with \`${selectedCommand()} agent automations runs ${agentId}\`.`
   );
 }
 

@@ -45,6 +45,7 @@ import {
 } from '../cli/runtime.js';
 import { table } from '../cli/table.js';
 import { integerOption } from '../cli/validation.js';
+import { selectedCommand, selectedWords } from '../config/target.js';
 import { TIMEOUTS } from '../observability/timeouts.js';
 import { checkRoot, checkTree } from '../observations/check.js';
 import { sinceSeconds } from './telemetry.js';
@@ -66,7 +67,7 @@ type ObservationPreview = Cloud.ObservationPreview | Core.ObservationPreview;
 type StoppedObservationPreview = Cloud.StoppedObservationPreview | Core.StoppedObservationPreview;
 type ObservationPreviewList = Cloud.ObservationPreviewList | Core.ObservationPreviewList;
 
-const COMMAND = 'struct observations';
+const COMMAND = `${selectedCommand()} observations`;
 type PageOptions = { cursor?: string; limit?: string };
 type DiffOptions = PageOptions & { observation?: string[] };
 type StatusOptions = PageOptions & {
@@ -355,7 +356,7 @@ function overlayChangeText(
 // Keep the read explicit. A transient read failure must never obscure a successful write.
 function verificationArgs(receipt: ObservationPublication) {
   return [
-    'struct',
+    ...selectedWords(),
     'observations',
     'verify',
     receipt.scopeId,
@@ -368,13 +369,17 @@ function verificationArgs(receipt: ObservationPublication) {
 }
 
 function publicationResult(receipt: ObservationPublication) {
+  const argv = verificationArgs(receipt);
+  // Only the default Cloud login gets arguments that name no server.
+  const access = argv[1].startsWith('--')
+    ? 'Run argv as given: it already names the server. If this run used STRUCT_TOKEN, set it and its STRUCT_TOKEN_* variables again.'
+    : 'Use the same server and login.';
   return {
     ...receipt,
     verification: {
-      argv: verificationArgs(receipt),
+      argv,
       scope: 'current',
-      guidance:
-        'Use the same server and login. Allow SDK polling, exercise the target and check each expected output after publishedAt. Narrow to a changed ID with --observation. A stopped configuration does not prove fleet withdrawal.',
+      guidance: `${access} Allow SDK polling, exercise the target and check each expected output after publishedAt. Narrow to a changed ID with --observation. A stopped configuration does not prove fleet withdrawal.`,
     },
   };
 }
@@ -860,6 +865,16 @@ function afterPublication(time: string, publishedAt: string): boolean {
   return a.padEnd(width, '0') > b.padEnd(width, '0');
 }
 
+function healthDetail(issue: { reason: string; detailCode?: string; detail?: string }): string {
+  return issue.detailCode && issue.detail
+    ? ` — ${plainText(issue.detailCode)}: ${plainText(issue.detail)}`
+    : '';
+}
+
+function expectationText(item: { observationId: string; activationExpectation?: string }): string {
+  return item.activationExpectation ? plainText(item.activationExpectation) : '-';
+}
+
 export async function verifyObservationsCommand(id: string, options: VerifyOptions): Promise<void> {
   checkId(id);
   const windowSeconds = options.since !== undefined ? sinceSeconds(options.since) : 3600;
@@ -947,7 +962,7 @@ export async function verifyObservationsCommand(id: string, options: VerifyOptio
       'Process health issues:',
       ...processIssues.map(
         (issue) =>
-          `  ${plainText(issue.conditionKey)}: ${plainText(issue.reason)}${issue.code ? ` (${plainText(issue.code)})` : ''} [stream ${plainText(issue.streamId)}]`
+          `  ${plainText(issue.conditionKey)}: ${plainText(issue.reason)}${issue.code ? ` (${plainText(issue.code)})` : ''} [stream ${plainText(issue.streamId)}]${healthDetail(issue)}`
       )
     );
   }
@@ -956,13 +971,14 @@ export async function verifyObservationsCommand(id: string, options: VerifyOptio
     lines.push(
       '',
       table([
-        ['OBSERVATION', 'STATUS', 'TRACES', 'LOGS', 'METRICS', 'LAST SEEN', 'HEALTH'],
+        ['OBSERVATION', 'STATUS', 'EXPECTATION', 'TRACES', 'LOGS', 'METRICS', 'LAST SEEN', 'HEALTH'],
         ...observations.map((item) => {
           const seen = (item.metricsSeen ?? []).map(plainText).join(', ');
           const metricsCol = `${seen || '-'}${item.metricsTruncated ? ' (+ unchecked)' : ''}`;
           return [
             plainText(item.observationId),
             item.status,
+            expectationText(item),
             String(item.traceCount ?? 0),
             String(item.logCount ?? 0),
             metricsCol,
@@ -970,13 +986,18 @@ export async function verifyObservationsCommand(id: string, options: VerifyOptio
             (item.healthIssues ?? [])
               .map(
                 (issue) =>
-                  `${plainText(issue.reason)}${issue.code ? `/${plainText(issue.code)}` : ''}`
+                  `${plainText(issue.reason)}${issue.code ? `/${plainText(issue.code)}` : ''}${healthDetail(issue)}`
               )
               .join(', ') || 'ok',
           ];
         }),
       ])
     );
+    if (observations.some((item) => expectationText(item) === 'awaiting_code')) {
+      lines.push(
+        'awaiting_code: published for code that may not be deployed yet, so target_pending is expected until it is. STATUS and HEALTH still show what SDKs report now. After rollout, verify fresh values, then clear the [awaiting-code] line.'
+      );
+    }
   } else {
     lines.push('No observations in this scope.');
   }
@@ -1078,7 +1099,7 @@ function previewStatusText(status: ObservationPreviewStatus): string {
   );
   const unavailable = status.unavailable.map(
     (item) =>
-      `Unavailable: ${item.observationId ? plainText(item.observationId) : 'an install that named other Observations (this preview may be among them)'} on ${plainText(item.streamId)}: ${plainText(item.reason)}${item.code ? ` (${plainText(item.code)})` : ''}`
+      `Unavailable: ${item.observationId ? plainText(item.observationId) : 'an install that named other Observations (this preview may be among them)'} on ${plainText(item.streamId)}: ${plainText(item.reason)}${item.code ? ` (${plainText(item.code)})` : ''}${healthDetail(item)}`
   );
   return [
     state,

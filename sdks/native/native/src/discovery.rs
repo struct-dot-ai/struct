@@ -35,6 +35,7 @@ pub struct LoadedTarget {
     /// Why, for any state but `function` and `module_not_loaded`. Prose, not a contract.
     #[pyo3(get)]
     detail: Option<String>,
+    target_detail: Option<selection::TargetDetail>,
     /// `function`, `staticmethod` or `classmethod`.
     #[pyo3(get)]
     kind: Option<&'static str>,
@@ -104,6 +105,7 @@ impl LoadedTarget {
         Ok(LoadedTarget {
             state,
             detail,
+            target_detail: None,
             kind,
             qualname,
             filename,
@@ -148,10 +150,23 @@ impl LoadedTarget {
 }
 
 impl LoadedTarget {
+    fn refused(state: &'static str, detail: String, reason: selection::TargetDetail) -> Self {
+        let mut target = Self::without_facts(
+            state,
+            Some(format!(
+                "{detail}. {} Watch the calling Python function instead.",
+                reason.1
+            )),
+        );
+        target.target_detail = Some(reason);
+        target
+    }
+
     fn without_facts(state: &'static str, detail: Option<String>) -> Self {
         LoadedTarget {
             state,
             detail,
+            target_detail: None,
             kind: None,
             qualname: None,
             filename: None,
@@ -191,6 +206,7 @@ impl LoadedTarget {
             facts.flags = self.flags.unwrap_or(0);
             facts.scope = self.scope;
         }
+        facts.target_detail = self.target_detail;
         facts.current = self.current;
         Looked::Facts(facts)
     }
@@ -207,6 +223,7 @@ impl LoadedTarget {
         LoadedTarget {
             state,
             detail: facts.detail.clone(),
+            target_detail: facts.target_detail,
             kind: facts.kind,
             qualname: facts.qualname.clone(),
             filename: facts.filename.clone(),
@@ -226,6 +243,7 @@ impl From<Lookup> for LoadedTarget {
             Lookup::Function(facts) => LoadedTarget {
                 state: "function",
                 detail: None,
+                target_detail: None,
                 kind: Some(facts.kind.as_str()),
                 qualname: Some(facts.qualname),
                 filename: facts.filename,
@@ -245,7 +263,15 @@ impl From<Lookup> for LoadedTarget {
             Lookup::NotDefined(name) => {
                 Self::without_facts("not_defined", Some(format!("`{name}` isn't defined yet")))
             }
-            Lookup::Ambiguous(detail) => Self::without_facts("ambiguous", Some(detail)),
+            Lookup::Ambiguous(detail) => Self::refused(
+                "ambiguous",
+                detail,
+                (
+                    "ambiguous_declaration",
+                    "The target does not identify one unambiguous Python declaration.",
+                ),
+            ),
+            Lookup::RefusedTarget(detail, reason) => Self::refused("unsupported", detail, reason),
             Lookup::Unsupported(detail) => Self::without_facts("unsupported", Some(detail)),
             Lookup::Deferred => Self::without_facts(
                 "deferred",

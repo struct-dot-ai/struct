@@ -122,6 +122,8 @@ const MAX_ENCODING_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 type HealthCondition = (String, String, String, String, i64, i64);
 /// A representative ID record's values: condition key, process sequence, Observation ID.
 type HealthId = (String, i64, String);
+type HealthDetail = (String, i64, String, String);
+type HealthPlans = (PlanSlot, PlanSlot, Option<PlanSlot>);
 
 /// What the compact queue is made from, kept until the first binding with a compact plan
 /// registers, or the first health records are offered.
@@ -215,11 +217,11 @@ pub(crate) struct ObservationEvents {
     /// Why compact was turned off before its ring started, so none will start: an
     /// `OffReason`'s code, 0 while it is on.
     off_early: std::sync::atomic::AtomicU8,
-    /// The codec's two built-in health plans (condition, representative ID), prepared before the
+    /// The codec's built-in health plans (condition, representative ID, optional detail), prepared before the
     /// compact ring is published, whatever starts it, and kept for the owner's life. Startup
     /// takes this mutex with the GIL released; after publication, health callers take it with
-    /// the GIL held. Kept only when both plans were prepared.
-    health: Mutex<Option<Arc<(PlanSlot, PlanSlot)>>>,
+    /// the GIL held. Kept only when both required plans were prepared.
+    health: Mutex<Option<Arc<HealthPlans>>>,
     /// Set by `close`: no compact ring stays open after it. A ring a registration raced into
     /// starting is closed at once by that registration.
     closed: AtomicBool,
@@ -764,9 +766,9 @@ impl ObservationEvents {
         Some(queue)
     }
 
-    /// The two built-in health plans, registered in the compact ring once, for the owner's life,
+    /// The built-in health plans, registered in the compact ring once, for the owner's life,
     /// as soon as the ring starts (`start_compact`). `None` only if the ring cannot carry them.
-    fn health_plans(&self, queue: &Arc<EventQueue>) -> Option<Arc<(PlanSlot, PlanSlot)>> {
+    fn health_plans(&self, queue: &Arc<EventQueue>) -> Option<Arc<HealthPlans>> {
         use struct_observation_codec::format2::health;
         let mut held = self.health.lock().ok()?;
         if let Some(plans) = held.as_ref() {
@@ -785,6 +787,7 @@ impl ObservationEvents {
         let plans = Arc::new((
             plan(health::condition())?,
             plan(health::representative_id())?,
+            plan(health::detail()),
         ));
         *held = Some(Arc::clone(&plans));
         Some(plans)
@@ -819,13 +822,17 @@ impl ObservationEvents {
         queue: &Arc<EventQueue>,
         conditions: Vec<HealthCondition>,
         ids: Vec<HealthId>,
+        details: Vec<HealthDetail>,
         offer: impl Fn(&PlanSlot, &crate::event_compact::CompactRecord) -> bool,
     ) -> (usize, usize) {
-        let total = conditions.len().saturating_add(ids.len());
+        let total = conditions
+            .len()
+            .saturating_add(ids.len())
+            .saturating_add(details.len());
         let Some(plans) = guard::contain(|| self.health_plans(queue)).ok().flatten() else {
             return (0, total);
         };
-        let (condition, representative) = &*plans;
+        let (condition, representative, detail) = &*plans;
         let admitted = std::cell::Cell::new(0usize);
         let refused = std::cell::Cell::new(0usize);
         let offered = guard::contain(|| {
@@ -859,6 +866,21 @@ impl ObservationEvents {
                         BuiltinValue::Str(observation),
                     ],
                 );
+            }
+            if let Some(slot) = detail {
+                for (key, sequence, code, message) in &details {
+                    one(
+                        slot,
+                        &[
+                            BuiltinValue::Str(key),
+                            BuiltinValue::Int(*sequence),
+                            BuiltinValue::Str(code),
+                            BuiltinValue::Str(message),
+                        ],
+                    );
+                }
+            } else {
+                refused.set(refused.get().saturating_add(details.len()));
             }
         });
         let admitted = admitted.get();
@@ -1341,7 +1363,7 @@ impl ObservationEvents {
     ) -> Option<(usize, usize)> {
         let queue = self.health_queue(py)?;
         Some(
-            self.offer_health_with(&queue, conditions, ids, |slot, record| {
+            self.offer_health_with(&queue, conditions, ids, Vec::new(), |slot, record| {
                 // Offered with the GIL held, as captures are, so the admitted count read before and
                 // after says whether this record was admitted.
                 let before = queue.admitted_count();
@@ -1835,15 +1857,17 @@ impl ObservationEvents {
     /// as any record's is, or, for a value a field can't hold, only here. `None` when this owner
     /// sends no compact batches (the ring can't start, compact is off, after `close`, or in a
     /// forked child it isn't armed in): then nothing was queued.
+    #[pyo3(signature = (conditions, ids, details=Vec::new()))]
     fn offer_health(
         &self,
         py: Python<'_>,
         conditions: Vec<HealthCondition>,
         ids: Vec<HealthId>,
+        details: Vec<HealthDetail>,
     ) -> Option<(usize, usize)> {
         let queue = self.health_queue(py)?;
         Some(
-            self.offer_health_with(&queue, conditions, ids, |slot, record| {
+            self.offer_health_with(&queue, conditions, ids, details, |slot, record| {
                 queue.offer_health(slot, record)
             }),
         )

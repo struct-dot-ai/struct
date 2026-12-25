@@ -195,7 +195,7 @@ test('the publish receipt runs an explicit read that compares head and fresh evi
   const published = await run(['publish', 'draft-1']);
   assert.equal(calls.length, 1);
   const { argv } = published.data.verification;
-  assert.deepEqual(argv, ['struct', 'observations', 'verify', 'scope-1', '--revision', '2', '--since', '5m', '--json']);
+  assert.deepEqual(argv, ['struct', '--mode', 'cloud', '--server', server.origin(), 'observations', 'verify', 'scope-1', '--revision', '2', '--since', '5m', '--json']);
   const checked = await runCli(argv.slice(1), { home, server: server.origin(), env: { STRUCT_TOKEN: 'at-test' } });
   assert.equal(checked.code, 0, checked.stderr);
   assert.deepEqual(calls.map(({method}) => method), ['POST', 'GET', 'GET']);
@@ -207,11 +207,13 @@ test('the publish receipt runs an explicit read that compares head and fresh evi
   assert.deepEqual(publicationComparison.observations.map(row => row.lastTraceOrLogAfterPublication), [true, false, false, null]);
 
   live.scope.headRevision = 3;
+  live.observations[0].activationExpectation = 'awaiting_code';
   live.since = '2026-11-19T20:58:00.123101+01:00';
-  const superseded = await run(argv.slice(2, -1));
+  const superseded = await run(argv.slice(6, -1));
   assert.equal(superseded.data.publicationComparison.matchesHead, false);
+  assert.equal(superseded.data.observations[0].activationExpectation, 'awaiting_code');
   assert.equal(superseded.data.publicationComparison.windowStartsAfterPublication, true);
-  const text = await run(argv.slice(2, -1), { json: false });
+  const text = await run(argv.slice(6, -1), { json: false });
   assert.match(text.stdout, /head changed/);
   assert.match(text.stdout, /old: no newer trace or log confirmed/);
   assert.match(text.stdout, /metric: no newer trace or log confirmed/);
@@ -287,13 +289,13 @@ test(`stop preserves its draft for recovery after a ${failure} publication respo
   assert.equal(output.code, 1);
   assert.equal(output.data.error.code, expectedCode);
   assert.equal(output.data.error.draftId, 'draft-1');
-  assert.match(output.data.error.message, /struct observations publish draft-1/);
+  assert.match(output.data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations publish draft-1/);
   assert.equal(calls.length, 3); // No automatic redraft, rebase or publication retry.
   const recovered = await run(['publish', output.data.error.draftId]);
   assert.equal(recovered.code, 0);
   const { verification, ...original } = recovered.data;
   assert.deepEqual(original, receipt);
-  assert.deepEqual(verification.argv.slice(0, 4), ['struct', 'observations', 'verify', 'scope-1']);
+  assert.deepEqual(verification.argv.slice(5, 8), ['observations', 'verify', 'scope-1']);
   assert.equal(calls.filter((call) => call.path.endsWith('/drafts')).length, 1);
 });
 }
@@ -439,7 +441,7 @@ test('diff counts the whole draft and reads named observations field by field wi
   const list = await run(['diff', 'draft-1'], { json: false });
   assert.equal(list.code, 0, list.stderr);
   assert.match(list.stdout, /Whole draft: 2 added, 1 changed, 0 removed\./);
-  assert.match(list.stdout, /Field changes \(at most 50 observations a call\): struct observations diff draft-1 --observation <observation-id>/);
+  assert.match(list.stdout, /Field changes \(at most 50 observations a call\): struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations diff draft-1 --observation <observation-id>/);
   const detail = await run(['diff', 'draft-1', '--observation', 'job', '--observation', 'not.in.draft']);
   assert.equal(detail.code, 0, detail.stderr);
   assert.deepEqual(detail.data.missing, ['not.in.draft']);
@@ -571,6 +573,7 @@ test('verify reads live delivery, artifact readiness, metricsSeen, health issues
         observationId: 'refunds.broken',
         enabled: true,
         status: 'unhealthy',
+        activationExpectation: 'awaiting_code',
         traceCount: 0,
         logCount: 0,
         metricsSeen: [],
@@ -583,6 +586,8 @@ test('verify reads live delivery, artifact readiness, metricsSeen, health issues
             observationId: 'refunds.broken',
             reason: 'incompatible',
             code: 'parameter_not_found',
+            detailCode: 'missing_argument',
+            detail: 'No order_id argument is available because this target is implemented in native code. Watch the calling Python function instead.',
             processSequence: 3,
             overflowCount: 0,
             lastSeenAt: '2026-11-19T19:58:00Z',
@@ -609,11 +614,22 @@ test('verify reads live delivery, artifact readiness, metricsSeen, health issues
   assert.equal(textRes.code, 0, textRes.stderr);
   assert.match(textRes.stdout, /Artifact: ready/);
   assert.match(textRes.stdout, /Process health issues:/);
+  assert.match(textRes.stdout, /refunds\.broken\s+unhealthy\s+awaiting_code/);
+  assert.match(textRes.stdout, /refunds\.settled\s+delivering\s+-/);
+  assert.match(textRes.stdout, /awaiting_code: published for code that may not be deployed yet, so target_pending is expected/);
   assert.match(textRes.stdout, /configuration_forbidden/);
   assert.match(textRes.stdout, /refunds\.settled\.count/);
   assert.match(textRes.stdout, /incompatible\/parameter_not_found/);
+  assert.ok(textRes.stdout.includes(`missing_argument: ${payload.observations[1].healthIssues[0].detail}`));
   assert.match(textRes.stdout, /SDK health reports exceeded/);
   assert.match(textRes.stdout, /Results truncated/);
+
+  // Without the expectation, as an older server answers.
+  delete payload.observations[1].activationExpectation;
+  const older = await run(['verify', 'scope-1', '--since', '2h', '--observation', 'refunds.settled'], { json: false });
+  assert.equal(older.code, 0, older.stderr);
+  assert.match(older.stdout, /refunds\.broken\s+unhealthy\s+-\s/);
+  assert.doesNotMatch(older.stdout, /current_code|awaiting_code|undefined/);
 
   // 429 rate-limit preserves retryAfterSeconds metadata alongside diagnostics.
   server.state.envTokens = { 'at-test': 't-acme' };
@@ -661,7 +677,7 @@ test('history lists one page across the workspace or a scope and keeps its filte
   const text = await run(['history', '--limit', '2'], { json: false });
   assert.match(text.stdout, /revision 14 checkout \/ production overlay debug by mcp_client\/mcp user_1 \(Claude Code, self-declared\); addObservation 2/);
   assert.match(text.stdout, /draft draft-1, unpublished checkout \/ production baseline by person\/web user_2; addObservation 1/);
-  assert.match(text.stdout, /More: struct observations history --cursor next-1 --limit 2/);
+  assert.match(text.stdout, /More: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations history --cursor next-1 --limit 2/);
 
   const scoped = await run(['history', 'scope-1', '--drafts', '--cursor', 'c-1']);
   assert.equal(scoped.code, 0, scoped.stderr);
@@ -680,7 +696,8 @@ test('preview starts a counting copy for --for and preview-status reads its coun
       matchesPerSecond: 20, processes: 2 }], complete: true, notes: [],
     processes: [{ serviceName: 'checkout', instanceId: 'pod-a', matches: 900, matchesPerSecond: 10, windowSeconds: 90,
       lastCollectionAt: '2026-11-24T10:01:30Z' }],
-    unavailable: [{ streamId: 'stream-1', observationId: 'slow', reason: 'refused', code: 'capacity' }] };
+    unavailable: [{ streamId: 'stream-1', observationId: 'slow', reason: 'refused', code: 'capacity',
+      detailCode: 'hook_limit', detail: 'No hook slots left' }] };
   routes({
     [`POST ${prefix}/drafts/draft-1/preview`]: () => ({ body: preview }),
     [`GET ${prefix}/previews/preview-draft-1-1`]: () => ({ body: status }),
@@ -696,6 +713,7 @@ test('preview starts a counting copy for --for and preview-status reads its coun
     assert.equal((await run(['preview', 'draft-1', '--for', bad])).data.error.code, 'invalid_duration');
   }
   const text = await run(['preview-status', 'preview-draft-1-1'], { json: false });
+  assert.match(text.stdout, /hook_limit: No hook slots left/);
   assert.equal(text.code, 0, text.stderr);
   assert.match(text.stdout, /Counting: 2 process\(es\) reporting; not final until 2026-11-24T10:10:00Z/);
   assert.match(text.stdout, /Process checkout pod-a: 10\.00\/s, 900 matches over 90s, last collection 2026-11-24T10:01:30Z/);
@@ -709,6 +727,42 @@ test('preview starts a counting copy for --for and preview-status reads its coun
   Object.assign(status, { complete: true });
   assert.match((await run(['preview-status', 'preview-draft-1-1'], { json: false })).stdout,
     /No counts received yet \(SDKs report every 60 seconds\); not final until 2026-11-24T10:10:00Z/);
+});
+
+test('preview-status keeps calls and coverage in JSON, and reads answers without them', async () => {
+  const id = 'preview-draft-1-1';
+  const common = { previewId: id, draftId: 'draft-1', scopeId: 'scope-1', final: false, complete: true,
+    publishedAt: '2026-11-24T10:00:00Z', expiresAt: '2026-11-24T10:05:00Z', endedAt: null,
+    finalizesAt: '2026-11-24T10:10:00Z', notes: [] };
+  const counting = { ...common, status: 'counting', processesReporting: 3,
+    outputs: [{ observationId: 'slow', output: '/emit/event', record: 'event', matches: 3, matchesPerSecond: 0.05,
+      processes: 2 }],
+    processes: [['pod-a', 3, 9, 'counted'], ['pod-b', 0, 4, 'reported_zero'], ['pod-c', 0, 0, 'unknown']].map(
+      ([instanceId, matches, calls, coverage]) => ({ serviceName: 'checkout', instanceId, matches,
+        matchesPerSecond: matches / 60, windowSeconds: 60, lastCollectionAt: '2026-11-24T10:01:00Z', calls, coverage })),
+    coverage: { counted: 1, reportedZero: 1, unknown: 1, unavailable: 2 },
+    unavailable: ['stream-1', 'stream-2'].map((streamId) => ({ streamId, observationId: 'slow', reason: 'refused',
+      code: 'capacity' })) };
+  const empty = { ...common, status: 'no_data_yet', processesReporting: 0, outputs: [], processes: [],
+    coverage: { counted: 0, reportedZero: 0, unknown: 0, unavailable: 0 }, unavailable: [] };
+  const older = ({ coverage: _totals, ...status }) => ({ ...status,
+    processes: status.processes.map(({ calls: _calls, coverage: _coverage, ...process }) => process) });
+  let body;
+  routes({ [`GET ${prefix}/previews/${id}`]: () => ({ body }) });
+  const read = async (answer) => {
+    body = answer;
+    const json = await run(['preview-status', id]);
+    assert.equal(json.code, 0, json.stderr);
+    assert.deepEqual(json.data, answer);
+    const text = await run(['preview-status', id], { json: false });
+    assert.equal(text.code, 0, text.stderr);
+    return text.stdout;
+  };
+  const text = await read(counting);
+  assert.match(text, /slow \/emit\/event \(event\): 0\.05\/s, 3 matches from 2 process\(es\)/);
+  assert.match(text, /Process checkout pod-a: 0\.05\/s, 3 matches over 60s, last collection 2026-11-24T10:01:00Z/);
+  assert.equal(await read(older(counting)), text);
+  assert.equal(await read(older(empty)), await read(empty));
 });
 
 test('previews lists running previews and preview-stop ends one, idempotently', async () => {
@@ -736,7 +790,7 @@ test('previews lists running previews and preview-stop ends one, idempotently', 
   const ended = await run(['preview-stop', 'preview-draft-1-1'], { json: false });
   assert.equal(ended.code, 0, ended.stderr);
   assert.match(ended.stdout, /Stopped preview preview-draft-1-1; SDKs remove it on a poll after the configuration is ready\./);
-  assert.match(ended.stdout, /Check whether its counts are final after 2026-11-24T10:07:00Z: struct observations preview-status preview-draft-1-1/);
+  assert.match(ended.stdout, /Check whether its counts are final after 2026-11-24T10:07:00Z: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations preview-status preview-draft-1-1/);
   answer = { ...stopped, publication: null };
   assert.match((await run(['preview-stop', 'preview-draft-1-1'], { json: false })).stdout,
     /Preview preview-draft-1-1 had already ended; nothing was published\./);

@@ -25,6 +25,7 @@ use super::preview::{
     OBSERVATION_ATTRIBUTE, OUTPUT_ATTRIBUTE, PREVIEW_ID_ATTRIBUTE, PREVIEW_METRIC, STOP_PICKUP,
 };
 use super::service::Observations;
+use super::verify::{HealthDetail, DETAIL_EVENT};
 use crate::error::ApiError;
 use crate::store::telemetry::Telemetry;
 use crate::time::{serialize_datetime, serialize_optional_datetime, Clock};
@@ -109,6 +110,8 @@ pub struct ObservationPreviewUnavailable {
     pub observation_id: Option<String>,
     pub reason: String,
     pub code: Option<String>,
+    #[serde(flatten)]
+    pub detail: Option<HealthDetail>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,7 +178,7 @@ pub fn health_sql(scope: &ReadScope) -> String {
     let table = scope.table("logs");
     format!(
         "\nSELECT toString(Timestamp) AS timestamp, EventName AS event, LogAttributes AS attributes\n\
-         FROM {table}\nWHERE EventName IN ('{CONDITION_EVENT}', '{REPRESENTATIVE_EVENT}')\n  \
+         FROM {table}\nWHERE EventName IN ('{CONDITION_EVENT}', '{REPRESENTATIVE_EVENT}', '{DETAIL_EVENT}')\n  \
          AND ServiceName = {{service:String}}\n  AND (\n      \
          ResourceAttributes['deployment.environment.name'] = {{environment:String}}\n      OR (\n          \
          ScopeName = 'struct-sdk.observations'\n          \
@@ -186,6 +189,7 @@ pub fn health_sql(scope: &ReadScope) -> String {
          AND Timestamp >= fromUnixTimestamp64Milli({{start_ms:Int64}})\n  \
          AND Timestamp <= fromUnixTimestamp64Milli({{cutoff_ms:Int64}})\n  AND (\n    \
          startsWith(LogAttributes['struct.observations.observation_id'], {{prefix:String}})\n    \
+         OR (EventName = '{DETAIL_EVENT}' AND startsWith(LogAttributes['struct.observations.condition_key'], concat('binding:', {{prefix:String}})))\n    \
          OR (EventName = '{CONDITION_EVENT}' AND LogAttributes['struct.observations.observation_id'] = '')\n  )\n\
          ORDER BY Timestamp DESC\nLIMIT {}\n",
         MAX_ROWS + 1
@@ -429,19 +433,30 @@ fn fold_active_health_issues(
 /// counter is listed as its source Observation, whose hook it shares.
 fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavailable> {
     let mut representatives: HashMap<(String, String, i128), Vec<String>> = HashMap::new();
-    for row in rows.iter().filter(|row| row.event == REPRESENTATIVE_EVENT) {
+    let mut details = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| matches!(row.event.as_str(), REPRESENTATIVE_EVENT | DETAIL_EVENT))
+    {
         let get = |key: &str| row.attributes.get(key).cloned().unwrap_or_default();
-        let observation_id = get("struct.observations.observation_id");
         let Some(sequence) = python_int(&get("struct.observations.process_sequence")) else {
             continue;
         };
+        let key = (
+            get("struct.observations.stream_id"),
+            get("struct.observations.condition_key"),
+            sequence,
+        );
+        if row.event == DETAIL_EVENT {
+            if let Some(detail) = HealthDetail::read(get) {
+                details.insert(key, detail);
+            }
+            continue;
+        }
+        let observation_id = get("struct.observations.observation_id");
         if observation_id.starts_with(prefix) {
             representatives
-                .entry((
-                    get("struct.observations.stream_id"),
-                    get("struct.observations.condition_key"),
-                    sequence,
-                ))
+                .entry(key)
                 .or_default()
                 .push(preview_member(&observation_id, prefix));
         }
@@ -451,16 +466,29 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
         .filter(|row| row.event == CONDITION_EVENT)
         .collect();
     let (process_issues, by_observation) = fold_active_health_issues(&conditions);
-    let mut found: BTreeSet<(String, String, String, Option<String>)> = BTreeSet::new();
+    let mut found = BTreeMap::new();
+    let mut add = |id: String, issue: &HealthIssue| {
+        let detail = details.get(&(
+            issue.stream_id.clone(),
+            issue.condition_key.clone(),
+            issue.process_sequence,
+        ));
+        let entry = found
+            .entry((
+                id,
+                issue.stream_id.clone(),
+                issue.reason.clone(),
+                issue.code.clone(),
+            ))
+            .or_insert(None);
+        if entry.is_none() {
+            *entry = detail.cloned();
+        }
+    };
     for (observation_id, issues) in &by_observation {
         if observation_id.starts_with(prefix) {
             for issue in issues {
-                found.insert((
-                    preview_member(observation_id, prefix),
-                    issue.stream_id.clone(),
-                    issue.reason.clone(),
-                    issue.code.clone(),
-                ));
+                add(preview_member(observation_id, prefix), issue);
             }
         }
     }
@@ -475,12 +503,7 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
             _ => vec![String::new()],
         };
         for observation_id in named {
-            found.insert((
-                observation_id,
-                issue.stream_id.clone(),
-                issue.reason.clone(),
-                issue.code.clone(),
-            ));
+            add(observation_id, issue);
         }
     }
     // Ordered by Observation, stream and reason, as the hosted service orders them; then by code,
@@ -488,7 +511,7 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
     found
         .into_iter()
         .map(
-            |(observation_id, stream_id, reason, code)| ObservationPreviewUnavailable {
+            |((observation_id, stream_id, reason, code), detail)| ObservationPreviewUnavailable {
                 stream_id,
                 observation_id: Some(
                     observation_id
@@ -499,6 +522,7 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
                 .filter(|id| !id.is_empty()),
                 reason,
                 code,
+                detail,
             },
         )
         .collect()
@@ -832,6 +856,7 @@ mod tests {
         let plain = ReadScope::single("previews");
         assert!(counts_sql(&plain).contains("\nFROM previews.metrics_sum\n"));
         assert!(health_sql(&plain).contains("\nFROM previews.logs\n"));
+        assert!(health_sql(&plain).contains("EventName = 'struct.observations.health.detail' AND startsWith(LogAttributes['struct.observations.condition_key'], concat('binding:', {prefix:String}))"));
         let quoted = ReadScope::single("struct-telemetry");
         assert!(counts_sql(&quoted).contains("\nFROM `struct-telemetry`.metrics_sum\n"));
         assert!(health_sql(&quoted).contains("\nFROM `struct-telemetry`.logs\n"));
@@ -848,7 +873,22 @@ mod tests {
     #[test]
     fn a_condition_names_a_preview_observation_directly_or_through_representatives() {
         let prefix = "observation_preview.d.1.";
+        let detail = |stream, key, sequence| {
+            health(
+                DETAIL_EVENT,
+                "",
+                &[
+                    ("struct.observations.stream_id", stream),
+                    ("struct.observations.condition_key", key),
+                    ("struct.observations.process_sequence", sequence),
+                    ("struct.observations.detail_code", "missing_argument"),
+                    ("struct.observations.detail", "No order_id argument"),
+                ],
+            )
+        };
         let rows = vec![
+            detail("s2", "k2", "7"),
+            detail("s1", "k1", "1"),
             // Directly, at sequence 2; the older sequence 1 is folded away.
             health(
                 CONDITION_EVENT,
@@ -947,6 +987,12 @@ mod tests {
             ]
         );
         assert_eq!(found[1].code.as_deref(), Some("c1"));
+        assert!(found[0].detail.is_none());
+        assert!(found[1].detail.is_none());
+        assert_eq!(
+            found[2].detail.as_ref().unwrap().detail,
+            "No order_id argument"
+        );
     }
 
     #[test]

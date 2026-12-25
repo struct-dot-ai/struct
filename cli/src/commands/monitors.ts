@@ -113,6 +113,7 @@ export async function readBody<T>(
 }
 
 import { table } from '../cli/table.js';
+import { selectedCommand } from '../config/target.js';
 export { table };
 
 function monitorState(monitor: Monitor, now = Date.now()): string {
@@ -209,7 +210,9 @@ function threshold(monitor: Monitor): string {
 function checkId(id: string, kind: 'monitor' | 'firing'): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(id)) {
     const from =
-      kind === 'monitor' ? 'struct monitors list' : 'struct monitors firings <monitor-id>';
+      kind === 'monitor'
+        ? `${selectedCommand()} monitors list`
+        : `${selectedCommand()} monitors firings <monitor-id>`;
     throw usageError(`Give a ${kind} id (from \`${from}\`).`, 'invalid_id');
   }
 }
@@ -225,7 +228,7 @@ export async function monitorsListCommand(): Promise<void> {
     return;
   }
   if (monitors.length === 0) {
-    info('No monitors yet. Start from `struct monitors templates`.');
+    info(`No monitors yet. Start from \`${selectedCommand()} monitors templates\`.`);
     return;
   }
   result(
@@ -260,7 +263,7 @@ export async function monitorsGetCommand(id: string): Promise<void> {
         (monitor.forSeconds ? `, for ${monitor.forSeconds}s` : ''),
       `Channels:  ${(monitor.deliveryConfigs ?? []).map((entry) => entry.type).join(', ') || 'none'}`,
       `Groups:    ${(monitor.notificationGroupIds ?? []).join(', ') || 'none'}`,
-      'Full configuration: struct monitors get <id> --json',
+      `Full configuration: ${selectedCommand()} monitors get <id> --json`,
     ].join('\n')
   );
 }
@@ -438,7 +441,10 @@ export interface MonitorsBodyOptions {
 }
 
 export async function monitorsPreviewCommand(options: MonitorsBodyOptions): Promise<void> {
-  const body = await readBody<MonitorPreviewRequest>(options.file, 'struct monitors preview');
+  const body = await readBody<MonitorPreviewRequest>(
+    options.file,
+    `${selectedCommand()} monitors preview`
+  );
   const credential = await resolveCredential();
   const preview = await call<import('../generated/cloud.js').MonitorPreviewResult>(
     (request) => previewMonitorMonitorsPreviewPost(body, request),
@@ -490,12 +496,12 @@ export async function monitorsPreviewCommand(options: MonitorsBodyOptions): Prom
 }
 
 export async function monitorsCreateCommand(options: MonitorsBodyOptions): Promise<void> {
-  const body = await readBody<MonitorCreate>(options.file, 'struct monitors create');
+  const body = await readBody<MonitorCreate>(options.file, `${selectedCommand()} monitors create`);
   const credential = await resolveCredential();
   const monitor = await change(
     (request) => createMonitorMonitorsPost(body, request),
     credential,
-    'check with `struct monitors list`'
+    `check with \`${selectedCommand()} monitors list\``
   );
   result(monitor, `Created monitor "${plainText(monitor.name)}" (${monitor.id}).`);
 }
@@ -505,12 +511,12 @@ export async function monitorsUpdateCommand(
   options: MonitorsBodyOptions
 ): Promise<void> {
   checkId(id, 'monitor');
-  const body = await readBody<MonitorUpdate>(options.file, 'struct monitors update');
+  const body = await readBody<MonitorUpdate>(options.file, `${selectedCommand()} monitors update`);
   const credential = await resolveCredential();
   const monitor = await change(
     (request) => updateMonitorMonitorsMonitorIdPut(id, body, request),
     credential,
-    `check with \`struct monitors get ${shellArg(id)} --json\``
+    `check with \`${selectedCommand()} monitors get ${shellArg(id)} --json\``
   );
   result(monitor, `Updated monitor "${plainText(monitor.name)}" (${monitor.id}).`);
 }
@@ -538,7 +544,7 @@ export async function monitorsDeleteCommand(
   await change(
     (request) => deleteMonitorMonitorsMonitorIdDelete(id, request),
     credential,
-    `check with \`struct monitors get ${shellArg(id)}\` (not_found means it was deleted)`
+    `check with \`${selectedCommand()} monitors get ${shellArg(id)}\` (not_found means it was deleted)`
   );
   result({ deleted: true, id }, `Deleted monitor ${id}.`);
 }
@@ -629,7 +635,7 @@ export async function monitorsResolveCommand(
         request
       ),
     credential,
-    `find firing ${shellArg(firingId)} in \`struct monitors firings ${shellArg(monitorId)} --json\` (add --page 2, 3, … while hasMore is true until you find it; resolved means it was closed)`
+    `find firing ${shellArg(firingId)} in \`${selectedCommand()} monitors firings ${shellArg(monitorId)} --json\` (add --page 2, 3, … while hasMore is true until you find it; resolved means it was closed)`
   );
   result(firing, `Resolved firing ${firing.id}.`);
 }

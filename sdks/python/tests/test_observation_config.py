@@ -1062,21 +1062,22 @@ def server() -> Iterator[FakeServer]:
     thread.join(5)
 
 
-def serve(*revisions: Package) -> Callable[[Seen], Answer]:
+def serve(*revisions: Package, health_detail: bool = False) -> Callable[[Seen], Answer]:
     """Answer like the planned route: each poll moves to the next package a client can apply."""
     by_artifact = {pkg.fields["result"]["artifactId"]: pkg for pkg in revisions}
     latest = revisions[-1].fields["result"]["artifactId"]
+    headers = {"X-Struct-Health-Detail": "1"} if health_detail else {}
 
     def respond(seen: Seen) -> Answer:
         if seen.path.endswith("/runtime/config"):
             if seen.headers.get("If-None-Match") == f'"{latest}"':
-                return 304, {"ETag": f'"{latest}"'}, b""
+                return 304, {"ETag": f'"{latest}"', **headers}, b""
             base = seen.headers.get(BASE_ARTIFACT_HEADER)
             for pkg in revisions:
                 pkg_base = pkg.fields["base"]
                 if (pkg_base is None and base is None) or (pkg_base is not None and pkg_base["artifactId"] == base):
                     result = pkg.fields["result"]["artifactId"]
-                    return 200, {"ETag": f'"{result}"', "Content-Type": "application/json"}, pkg.descriptor
+                    return 200, {"ETag": f'"{result}"', "Content-Type": "application/json", **headers}, pkg.descriptor
             return 500, {}, b""
         artifact = seen.path.rsplit("/", 1)[1]
         return 200, {"Content-Type": "application/gzip"}, by_artifact[artifact].compressed
@@ -1135,6 +1136,26 @@ def test_delivery_status_goes_on_config_requests_and_is_answered(server: FakeSer
     client.poll_once()
     assert server.config_requests()[2].headers["X-Struct-Delivery"] == "v=1; refused=queue_full:2"
     assert answered == [1]
+
+
+@pytest.mark.parametrize("supports_detail", [False, True])
+def test_health_detail_requires_explicit_support_on_each_config_poll(server: FakeServer, supports_detail: bool) -> None:
+    full = fixture("full")
+    server.respond = serve(full, health_detail=supports_detail)
+    at_install: list[bool] = []
+    client = client_for(server, on_change=lambda: at_install.append(client.status.supports_health_detail))
+    assert not client.status.supports_health_detail
+    client.poll_once()
+    assert at_install == [supports_detail]
+    for reply, expected in [
+        (serve(full), False), (serve(full, health_detail=True), True),
+        (lambda _: (503, {"X-Struct-Health-Detail": "1"}, b""), False),
+        (lambda _: (304, {"X-Struct-Health-Detail": "2"}, b""), False),
+    ]:
+        server.respond = reply
+        client.poll_once()
+        assert client.status.supports_health_detail is expected
+    assert len(server.artifact_requests()) == 1
 
 
 def test_a_client_applies_full_then_gets_304_then_applies_changes(server: FakeServer) -> None:

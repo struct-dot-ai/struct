@@ -1761,6 +1761,7 @@ pub struct TypedRead<'c> {
     shared_event_slots: Option<EventSlots>,
     span_aggregate: bool,
     trace_result: bool,
+    listing: bool,
     span_candidates: Vec<SpanCandidate>,
     trace_ids: Vec<String>,
     span_ids: Vec<String>,
@@ -1805,6 +1806,7 @@ impl<'c> TypedRead<'c> {
             shared_event_slots: None,
             span_aggregate: false,
             trace_result: false,
+            listing: false,
             span_candidates: Vec::new(),
             trace_ids,
             span_ids,
@@ -1958,6 +1960,11 @@ impl<'c> TypedRead<'c> {
     /// arrays across contributions without changing the span assembly rules.
     pub(crate) fn for_trace_result(mut self) -> Self {
         self.trace_result = true;
+        self
+    }
+
+    pub(crate) fn for_field_listing(mut self) -> Self {
+        self.listing = true;
         self
     }
 
@@ -2925,8 +2932,19 @@ impl<'c> TypedRead<'c> {
             self.catalogs_joined.borrow_mut().insert("obs_bindings");
         }
         if RESOURCE_COLUMNS.iter().any(|c| needed.contains(*c)) {
+            let resources = if self.listing {
+                let table = if self.signal == Signal::Logs {
+                    "obs_events"
+                } else {
+                    "obs_spans"
+                };
+                let bounds = self.where_(params).join(" AND ");
+                format!(" AND ResourceId IN (SELECT ResourceId FROM {table} WHERE {bounds})")
+            } else {
+                String::new()
+            };
             joins.push_str(&format!(
-                " INNER JOIN (SELECT ResourceId, argMax(ResourceAttributes, LastSeen) AS ResourceAttributes, argMax(ResourceSchemaUrl, LastSeen) AS ResourceSchemaUrl, argMax(ScopeName, LastSeen) AS ScopeName, argMax(ScopeVersion, LastSeen) AS ScopeVersion, argMax(ScopeSchemaUrl, LastSeen) AS ScopeSchemaUrl, argMax(ScopeAttributes, LastSeen) AS ScopeAttributes FROM obs_resources WHERE {seen} GROUP BY ResourceId) AS rr ON rr.ResourceId = r.o_ResourceId"
+                " INNER JOIN (SELECT ResourceId, argMax(ResourceAttributes, LastSeen) AS ResourceAttributes, argMax(ResourceSchemaUrl, LastSeen) AS ResourceSchemaUrl, argMax(ScopeName, LastSeen) AS ScopeName, argMax(ScopeVersion, LastSeen) AS ScopeVersion, argMax(ScopeSchemaUrl, LastSeen) AS ScopeSchemaUrl, argMax(ScopeAttributes, LastSeen) AS ScopeAttributes FROM obs_resources WHERE {seen}{resources} GROUP BY ResourceId) AS rr ON rr.ResourceId = r.o_ResourceId"
             ));
             self.catalogs_joined.borrow_mut().insert("obs_resources");
         }

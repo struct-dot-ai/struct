@@ -52,6 +52,8 @@ export type ObservationHealthIssue = {
   conditionKey: string;
   reason: string;
   code?: string | null;
+  detailCode?: string;
+  detail?: string;
   lastSeenAt?: string | null;
 };
 

@@ -79,6 +79,19 @@ describe("anthropic provider detection", () => {
     ["https://api.moonshot.cn.evil.test/anthropic", "anthropic"],
     ["https://api.minimax.io/anthropic", "minimax"],
     ["https://api.minimax.cn/anthropic", "minimax"],
+    // Hosts that openai.ts already maps and whose vendors also document an
+    // Anthropic base URL.
+    ["https://api.together.ai", "together"],
+    ["https://api.novita.ai/anthropic", "novita"],
+    ["https://api.aimlapi.com", "aimlapi"],
+    ["https://ollama.com", "ollama"],
+    ["https://api.together.ai.evil.test", "anthropic"],
+    ["https://api.novita.ai.evil.test/anthropic", "anthropic"],
+    ["https://api.aimlapi.com.evil.test", "anthropic"],
+    ["https://ollama.com.evil.test", "anthropic"],
+    ["https://registry.ollama.com", "anthropic"],
+    // Local Ollama is a loopback host and names no platform.
+    ["http://localhost:11434", "anthropic"],
     // Snowflake Cortex's Messages API, on the customer's own account host
     ["https://acct.snowflakecomputing.com/api/v2/cortex/v1", "snowflake"],
     ["https://snowflakecomputing.com/", "anthropic"],

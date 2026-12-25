@@ -557,6 +557,72 @@ def _conditions(session, key):
     ]
 
 
+@pytest.mark.parametrize("supported", [False, True])
+def test_refused_python_targets_send_only_fixed_details_to_capable_servers(start, app, supported):
+    from dataclasses import replace
+    from functools import lru_cache, wraps
+
+    psycopg2 = pytest.importorskip("psycopg2")
+    tracing = pytest.importorskip("opentelemetry.instrumentation.psycopg2").Psycopg2Instrumentor()
+
+    def decorate(function):
+        @wraps(function)
+        def private_wrapper(*args):
+            return function(*args)
+        return private_wrapper
+
+    app.private_cached = lru_cache()(app.run)
+    app.private_decorated = decorate(app.run)
+    app.private_alias = app.run
+    cases = [
+        ("psycopg2", "_connect", "builtin", "built-in C function"),
+        ("psycopg2", "connect", "function_wrapper", "FunctionWrapper"),
+        (app.__name__, "private_cached", "lru_cache", "functools.lru_cache"),
+        (app.__name__, "private_decorated", "nested_function", "inner function"),
+        (app.__name__, "private_alias", "ambiguous_declaration", "declaration"),
+    ]
+    assert _native.resolve_targets([("psycopg2", "connect")], 1_000_000)[0].state == "function"
+    original = psycopg2.connect
+    session = start()
+    client = session.owner.client
+    client._status = replace(client.status, supports_health_detail=supported)
+    tracing.instrument()
+    try:
+        assert psycopg2.connect is not original
+        for revision, (module, symbol, code, reason) in enumerate(cases, 1):
+            found, = _native.resolve_targets([(module, symbol)], 1_000_000)
+            assert reason in found.detail and found.detail.endswith("Watch the calling Python function instead.")
+            definition = {
+                "target": {"module": module, "symbol": symbol},
+                "at": {"event": "return"},
+                "emit": {"event": {"name": "example.finished"}},
+            }
+            artifact = json.loads(sil.compile_definition(json.dumps(definition).encode()).new_artifact().artifact_json)
+            session.install([artifact], revision=revision, observation_id=f"test-{revision}")
+            session.flush()
+            assert not session.owner._bindings
+            key = f"binding:test-{revision}:baseline"
+            reports = {
+                r["name"]: {k.removeprefix("struct.observations."): v[1] for k, v in r["attributes"].items()}
+                for _, r in session.records()
+                if r["attributes"].get("struct.observations.condition_key", (None, None))[1] == key
+            }
+            condition = reports["struct.observations.health"]
+            assert condition["reason"] == "incompatible"
+            assert condition["code"] == ("operation_ambiguous" if found.state == "ambiguous" else "unsupported_capability")
+            detail = reports.get("struct.observations.health.detail")
+            if not supported:
+                assert detail is None
+                continue
+            assert detail["stream_id"] == condition["stream_id"]
+            assert detail["process_sequence"] == condition["process_sequence"]
+            assert detail["detail_code"] == code
+            assert reason in detail["detail"] and "private_" not in detail["detail"]
+            assert detail["detail"].endswith("Watch the calling Python function instead.")
+    finally:
+        tracing.uninstrument()
+
+
 def test_an_encoding_may_arrive_or_leave_over_a_held_snapshot(start, app):
     """The block sits beside the immutable artifact: adding or dropping it never rejects the
     snapshot. Without it a standalone event is not installed, and its binding condition says why;

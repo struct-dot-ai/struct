@@ -27,9 +27,9 @@ Use these commands after [claiming or signing in to a workspace](/reference/cli-
 
 ## Choose the command path
 
-Run `struct --help`. If it lists `agent`, use the examples below. They use the upcoming Agent paths. With CLI 6.1.0, replace only the prefix in the first column. CLI 7.0.0 requires the new paths.
+Run `struct --help`. If it lists `agent`, use the examples below. With CLI 6.1.0, replace only the prefix in the first column. CLI 7.0.0 requires the new paths.
 
-| Upcoming prefix | CLI 6.1.0 prefix |
+| CLI 7.0.0 prefix | CLI 6.1.0 prefix |
 | --- | --- |
 | `struct agent jobs build` | `struct build-agent` |
 | `struct agent memory` | `struct memory` |
@@ -115,7 +115,7 @@ Reports are saved artifacts, not a replacement API for Issues or investigation c
 | `struct members remove <user> --yes`                        | Remove another member; confirm before running.                                                                                                                       |
 | `struct settings connections-access get`                    | Read whether setup changes are restricted to admins and whether the current person can manage them.                                                                  |
 | `struct settings connections-access set --admins-only=true` | Restrict connection/setup changes to admins; `false` restores the default policy. Requires an admin.                                                                 |
-| `struct settings observability [on\|off]`                   | CLI 6.0.0 and 6.1.0 only. Removed in 7.0.0. Any member can show whether Struct observability is enabled for the workspace. Workspace admins can turn it on or off; `off` requires confirmation at a terminal. |
+| `struct settings observability [on\|off]`                   | CLI 6.0.0 and 6.1.0 only. No longer works, because Struct observability is always on. Removed in 7.0.0.                                                              |
 
 You cannot remove or change your own membership with these commands or remove the last admin. Billing changes remain in the web app. See [Workspace and billing](/account/settings).
 

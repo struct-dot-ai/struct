@@ -1,6 +1,7 @@
 /** The hosted Struct CLI's wording for the shared observability commands (see `EditionText`). */
 
 import type { EditionText } from '../observability/edition.js';
+import { selectedCommand } from '../config/target.js';
 
 export const CLOUD_TEXT: EditionText = {
   docsDescription:
@@ -12,7 +13,7 @@ Examples:
   struct docs observations
   struct docs sil
   struct docs search heartbeat`,
-  docsListExamples: 'struct docs quickstart, struct docs sil',
+  docsListExamples: `${selectedCommand()} docs quickstart, ${selectedCommand()} docs sil`,
   monitorsHelpBefore: '',
   monitorsHelpAfter: `
 Creating, changing and deleting need the configure level (\`struct whoami --json\` shows yours).`,
@@ -60,12 +61,12 @@ Creating, changing, testing and deleting need the configure level; a group a mon
   groupCreateFileOrFlags:
     'Give the group as --file or as flags (--name, --channel, --pagerduty-service, --imessage, --sms), not both.',
   groupCreateNeeds:
-    'struct notification-groups create needs --name and at least one --channel <channel-id>, ' +
+    `${selectedCommand()} notification-groups create needs --name and at least one --channel <channel-id>, ` +
     '--pagerduty-service <service-id>, --imessage <email>, --imessage-chat <chat-id> or --sms <number> (or --file). Find channel ids ' +
-    'with `struct slack channels list`, PagerDuty services with ' +
-    '`struct notification-groups pagerduty-services`, iMessage recipients with ' +
-    '`struct notification-groups imessage-recipients` and verified numbers with ' +
-    '`struct phone-numbers list --workspace`.',
+    `with \`${selectedCommand()} slack channels list\`, PagerDuty services with ` +
+    `\`${selectedCommand()} notification-groups pagerduty-services\`, iMessage recipients with ` +
+    `\`${selectedCommand()} notification-groups imessage-recipients\` and verified numbers with ` +
+    `\`${selectedCommand()} phone-numbers list --workspace\`.`,
   groupUpdateRepeatNeeds:
     '--repeat sets the interval of the --add-channel, --add-pagerduty-service, --add-imessage and --sms destinations; give one with it.',
   keysDescription: 'Manage API keys for SDKs, deployments and automation (workspace admins)',
@@ -85,6 +86,6 @@ with --json). Keep every key out of frontend code and source control.`,
     'Read scope revisions, delivery status, an Observation page or a baseline snapshot',
   observationsHistory:
     'List who changed Observations and when, newest first: publications; --drafts adds unpublished drafts',
-  observationsShowRecipe: 'struct docs observations',
+  observationsShowRecipe: `${selectedCommand()} docs observations`,
   observationsGuideDocs: 'Full offline docs: `struct docs observations` and `struct docs sil`.',
 };

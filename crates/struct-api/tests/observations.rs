@@ -257,11 +257,12 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         .unwrap()
         .to_owned();
     let etag = headers.get("etag").unwrap().to_str().unwrap().to_owned();
+    assert_eq!(headers["x-struct-health-detail"], "1");
     // A repeat poll holding the package is answered 304.
     let mut conditional = CLIENT.to_vec();
     conditional.push(("if-none-match", &etag));
     conditional.push(("x-struct-base-artifact", &artifact_id));
-    let (status, _, _) = server
+    let (status, _, headers) = server
         .call(
             "GET",
             &format!("/api/observations/runtime/config?{pair}"),
@@ -271,6 +272,7 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         )
         .await;
     assert_eq!(status, 304);
+    assert_eq!(headers["x-struct-health-detail"], "1");
 
     // It downloads the package: the definition with its encodings, and the Observation.
     let (status, payload, headers) = server
@@ -284,6 +286,7 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(headers.get("content-type").unwrap(), "application/gzip");
+    assert!(!headers.contains_key("x-struct-health-detail"));
     assert_eq!(
         payload.len() as u64,
         descriptor["compressedBytes"].as_u64().unwrap()
@@ -533,6 +536,57 @@ async fn without_the_observation_services_their_routes_answer_500_after_their_ow
         "observation_configuration_not_permitted"
     );
     assert!(server.app.observations().is_none());
+}
+
+#[tokio::test]
+async fn an_invalid_rust_rule_withholds_configuration_and_downloads() {
+    use struct_api::observations::runtime::ClientRule;
+
+    let clock = Arc::new(SystemClock);
+    let mut server = Server::without_observations(clock.clone()).await;
+    let mut config = ObservationsConfig::default();
+    config.client_policy.clients.insert(
+        "struct-sdk-rust".into(),
+        ClientRule {
+            min_version: Some("2.0".into()),
+            ..ClientRule::default()
+        },
+    );
+    server.app = server.app.with_observations(Observations::new(
+        Arc::new(MemoryObservations::new(clock)),
+        config,
+    ));
+    let (status, key) = server
+        .json(
+            "POST",
+            "/api/ingest-keys/",
+            &server.admin,
+            Some(json!({"name": "sdk"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let ingest = key["token"].as_str().unwrap();
+    let pair = "service=checkout&environment=production";
+    let uri = format!("/api/observations/runtime/config?{pair}");
+    let (status, body, _) = server.call("GET", &uri, ingest, None, &CLIENT).await;
+    assert_eq!(status, 200);
+    let full: Value = serde_json::from_slice(&body).unwrap();
+    let id = full["result"]["artifactId"].as_str().unwrap();
+    let path = format!("/api/observations/runtime/artifacts/{id}?{pair}");
+    assert_eq!(
+        server.call("GET", &path, ingest, None, &CLIENT).await.0,
+        200
+    );
+    let rust = [("X-Struct-Client", "struct-sdk-rust/1.0.0")];
+    let (status, body, _) = server.call("GET", &uri, ingest, None, &rust).await;
+    assert_eq!(status, 200);
+    let disabled: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(disabled["kind"], "disabled");
+    assert_eq!(disabled["reason"]["code"], "client_not_approved");
+    let (status, body, _) = server.call("GET", &path, ingest, None, &rust).await;
+    assert_eq!(status, 403);
+    let denied: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(denied["detail"]["code"], "client_not_approved");
 }
 
 #[tokio::test]

@@ -237,6 +237,7 @@ impl Discovery {
             None => true,
             Some(earlier) => {
                 facts.state != earlier.state
+                    || facts.target_detail != earlier.target_detail
                     || facts.code_generation != earlier.code_generation
                     // A context manager rebound to its bare generator keeps the code object.
                     || facts.scope != earlier.scope
