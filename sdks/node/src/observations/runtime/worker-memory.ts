@@ -60,6 +60,11 @@ const POLL_TIMES = 6;
 const PUBLISHED = 16;
 const PUBLISHED_WORDS = 5;
 
+/** A message starts with its kind and its whole length. The kinds of a record's messages are in `worker-records.ts`. */
+export const MESSAGE_HEAD_BYTES = 5;
+/** Kept free of records, so what a count means can still be written once they no longer fit. */
+export const SPARE_BYTES = 16 * 1024;
+
 /** What `publish` wrote, copied out. */
 export interface Publication {
   descriptor: Uint8Array;

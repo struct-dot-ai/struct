@@ -3258,7 +3258,7 @@ function own(object: object, key: string): unknown {
  * One batch's random bytes from one OS draw: its seed, then each span's ID and root trace ID, none
  * all zero. Null without a random source.
  */
-function drawRandom(spans: number): Uint8Array | null {
+export function drawRandom(spans: number): Uint8Array | null {
   const bytes = new saved.Uint8Array(SEED_BYTES + spans * SPAN_RANDOM_BYTES);
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
