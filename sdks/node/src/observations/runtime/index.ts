@@ -128,12 +128,15 @@ export function resolveApiUrl(
   }
 }
 
+// A worker connects as it loads the SDK: only modules that register later capture there. With guards
+// added at build time there is no `--import` flag that would have connected it before.
+if (!isMainThread) connectThreads();
+
 /**
  * `init()` in a worker thread. The first one that wants Observations decides for the thread, as on
  * the main thread, where it gets the runtime.
  */
 function joinMainThread(options: StartObservationsOptions): NotStarted {
-  connectThreads();
   const threads = peekThreads();
   if (threads === undefined) return 'worker_not_connected';
   if (threads.own === undefined || threads.own.off) {

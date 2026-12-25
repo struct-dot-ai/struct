@@ -710,20 +710,26 @@ The combined `@struct-ai/sdk/start` preload already installs the load-time hook.
 
 #### Worker threads
 
-Starting in `0.5.7`, a function captures in every thread that runs it: the main thread, and each worker thread that loads your own code through the load-time hook. Node passes `--import` and `--require` flags on to worker threads, so an app started with `node --import @struct-ai/sdk/observations` needs no change. In a job pool that freezes its workers between jobs, as [Piscina](https://github.com/piscinajs/piscina) does by default, every job captures too.
+Starting in `0.5.7`, a function captures in every thread that runs it: the main thread, and each worker thread that runs your own code. In a job pool that freezes its workers between jobs, as [Piscina](https://github.com/piscinajs/piscina) does by default, every job captures too. What a worker needs depends on how the app gets its guards:
+
+- **At load time,** with `node --import @struct-ai/sdk/start` or `@struct-ai/sdk/observations`: nothing. Node passes `--import` and `--require` flags on to worker threads. Only a worker with its own `execArgv` needs the flag there too: `new Worker(file, { execArgv: ['--import', '@struct-ai/sdk/observations'] })`.
+- **At build time,** with a bundler plugin or `struct-sdk transform`: one line in each worker's own file, before its other imports. Functions that load before that line don't capture in the worker. A file that already imports `@struct-ai/sdk` first doesn't need it.
+
+```ts
+// resize-worker.ts
+import '@struct-ai/sdk/observations';
+import { resize } from './resize';
+```
 
 Workers only record. The main thread fetches the Observations, sends what the workers recorded and reports health once for the process. So:
 
 - **Start the SDK on the main thread before it starts a worker.** A worker started earlier captures nothing.
-- **A worker with its own `execArgv` needs the flag too:** `new Worker(file, { execArgv: ['--import', '@struct-ai/sdk/observations'] })`.
 - **Records carry the main thread's service and environment,** whatever a `struct.init()` in the worker names. That `init()` can add `observationRedactAttributes` for its own thread, or capture nothing there with `observations: false`. The main thread's `observationRedactAttributes` apply in every worker.
 - **Records join a trace only if the worker has one.** The trace of the request that queued a job doesn't reach the worker on its own.
 - **Metrics count every thread.** Each worker adds up what it measures, and the main thread adds that to the same metrics about once a second. In that second, one worker has room for about 2,900 different label values of a counter, or 350 of a histogram. It drops measurements that need more and counts them as `queue_full`.
 - **The limit on open calls is one for all threads.** Workers together can use up to half of it. At most 256 workers capture at the same time.
 
 The first captured call in a worker takes longer, because it loads the capture code. A worker whose functions have no Observation doesn't load it, and a worker that a library starts for itself, such as the one pino writes logs from, loads nothing extra.
-
-Guards that a bundler plugin or `struct-sdk transform` added capture on the main thread only.
 
 Before `0.5.7`, only the main thread captures. In `0.5.5` and earlier, a worker that runs `struct.init()` can also send a `struct.observations.health` record with `code`: `worker_thread_unsupported` (`reason`: `incompatible`). You can ignore it when Observations from the main thread arrive.
 

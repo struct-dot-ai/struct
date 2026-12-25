@@ -5,16 +5,20 @@
  * processes against the local fake API.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import * as esbuild from 'esbuild';
+import { rollup } from 'rollup';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import { structObservations as esbuildPlugin } from '../../src/observations/esbuild.js';
 import { supportsLoadTimeTransform } from '../../src/observations/load-hook.js';
 import { observationsNodeSupported } from '../../src/observations/runtime/index.js';
+import { structObservations as rollupPlugin } from '../../src/observations/vite.js';
 import {
   cleanupHarness,
   compile,
@@ -227,7 +231,10 @@ console.log(JSON.stringify({ worker: report }));
 });
 
 describe.runIf(supported && supportsLoadTimeTransform(process.versions.node))('a worker thread that runs the app\'s code', () => {
-  it('captures from its first call on, as do the workers it starts, with the main thread\'s runtime only', async () => {
+  it.each([
+    ['the load hook and struct.init()', () => FLAGS],
+    ['the combined preload', () => ['--import', pathToFileURL(built('esm/start.js')).href]],
+  ])('captures from its first call on, as do the workers it starts, with the main thread\'s runtime only: %s', async (_, flags) => {
     write(
       'src/first.mjs',
       `import { parentPort, workerData } from 'node:worker_threads';
@@ -248,7 +255,12 @@ work(7);
 await finish({ main: runtime !== undefined, worker: without });
 `
     );
-    const { report, stderr } = await run([...FLAGS, 'src/main.mjs']);
+    // The combined preload reads its options from the environment.
+    const env = {
+      OTEL_SERVICE_NAME: SERVICE, OTEL_RESOURCE_ATTRIBUTES: `deployment.environment.name=${ENVIRONMENT}`,
+      STRUCT_INGEST_KEY: 'sk-runtime-test', STRUCT_INGEST_URL: api.url, STRUCT_API_URL: api.url,
+    };
+    const { report, stderr } = await run([...flags(), 'src/main.mjs'], env);
     expect(report).toEqual({ main: true, worker: true });
     expect(captured()).toEqual([7, 10, 11, 12, 20, 21, 22, 30, 31, 32]);
     expect(healthSent()).toBe(false);
@@ -603,5 +615,72 @@ void (async () => {
     await run(['--require', built('commonjs/observations/preload.js'), '--require', './init.cjs', 'src/main.cjs']);
     expect(captured()).toEqual(range(0, 6));
     expect(healthSent()).toBe(false);
+  });
+});
+
+describe.runIf(supported)('a worker thread of an app with guards added at build time', () => {
+  /** The files Node starts: the main thread's, and those of two workers. Each build leaves them in `src` of its folder. */
+  const entries = ['src/built-main', 'src/built-line', 'src/built-init'];
+  const input = () => Object.fromEntries(entries.map((entry) => [entry, path.join(app, `${entry}.mjs`)]));
+  const bundle = (format: 'esm' | 'cjs') => (outdir: string) =>
+    esbuild.build({
+      entryPoints: input(), bundle: true, platform: 'node', format, outdir, absWorkingDir: app, external: ['@struct-ai/sdk'],
+      banner: format === 'cjs' ? { js: '"use strict";' } : {}, outExtension: { '.js': format === 'cjs' ? '.cjs' : '.mjs' }, plugins: [esbuildPlugin()],
+    });
+
+  beforeAll(() => {
+    mkdirSync(path.join(app, 'node_modules/@struct-ai'), { recursive: true });
+    symlinkSync(packageDir, path.join(app, 'node_modules/@struct-ai/sdk'), 'dir');
+    write(
+      'src/built-main.mjs',
+      `import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
+import { struct } from '@struct-ai/sdk';
+import { work } from './work.mjs';
+struct.init(JSON.parse(process.env.INIT_OPTIONS));
+const runtime = globalThis[Symbol.for('struct.observations.runtime/1')].owner;
+const alive = setInterval(() => {}, 1000);
+void (async () => {
+  await runtime.ready;
+  await runtime.pollNow();
+  for (const file of JSON.parse(process.env.WORKERS)) await once(new Worker(file), 'exit');
+  work(20);
+  await struct.shutdown(5000);
+  clearInterval(alive);
+  console.log('{}');
+})();
+`
+    );
+    write('src/built-line.mjs', "import '@struct-ai/sdk/observations';\nimport { work } from './work.mjs';\nfor (let n = 0; n < 5; n++) work(n);\n");
+    write(
+      'src/built-init.mjs',
+      `import { struct } from '@struct-ai/sdk';
+import { work } from './work.mjs';
+struct.init(JSON.parse(process.env.INIT_OPTIONS));
+for (let n = 5; n < 10; n++) work(n);
+`
+    );
+  });
+
+  it.each<[string, string, (outdir: string) => unknown]>([
+    ['esbuild to ES modules', 'mjs', bundle('esm')],
+    ['esbuild to CommonJS', 'cjs', bundle('cjs')],
+    ['Rollup, in a chunk of its own', 'mjs', async (dir) => {
+      const build = await rollup({ input: input(), external: [/^@struct-ai\//, /^node:/], plugins: [rollupPlugin()] });
+      await build.write({ dir, format: 'esm', entryFileNames: '[name].mjs', chunkFileNames: '[name].mjs' });
+    }],
+    ['struct-sdk transform', 'mjs', (dir) => {
+      // It guards compiled files where they are.
+      for (const file of ['package.json', 'src']) cpSync(path.join(app, file), path.join(dir, file), { recursive: true });
+      execFileSync(process.execPath, [built('esm/bin/struct-sdk.js'), 'transform', 'src'], { cwd: dir, stdio: 'pipe' });
+    }],
+  ])('captures once its file imports the SDK first: %s', async (name, extension, build) => {
+    const outdir = path.join(app, 'built', name.replaceAll(/\W+/g, '-'));
+    await build(outdir);
+    const [main, ...workers] = entries.map((entry) => path.join(outdir, `${entry}.${extension}`));
+    const { stderr } = await run([main], { WORKERS: JSON.stringify(workers) });
+    expect(captured()).toEqual([...range(0, 10), 20]);
+    expect(healthSent()).toBe(false);
+    expect(stderr).toBe('');
   });
 });

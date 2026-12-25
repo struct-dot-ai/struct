@@ -378,6 +378,11 @@ to shared memory and reads there what workers recorded. A worker acts only when 
 runs a guarded function. It has no timer, no request and no message to wait for, so a pool that
 freezes idle workers, one long synchronous job and a terminated worker lose nothing.
 
+A worker connects as it loads the SDK: through the `--import` flag it inherits or, where guards were
+added at build time, through the first import of its own file. Files it loaded before that stay
+dormant there. Their guards read memory of the worker's own, so the main thread could not tell them
+of a change.
+
 Never make the app wait. When a worker's 256 KiB are full, drop new records and count them by reason
 and definition as the main thread does. Read what an ended worker left, then give its memory and its
 share of the limits to the next one. An Observation is healthy once any thread loaded its function,
@@ -396,7 +401,8 @@ set of points. When a worker has no room for a new series, drop the measurement 
 
 See the tests `captures though it never gets back to its event loop, as in a pool that freezes idle workers`,
 `takes a change of Observations in the middle of one synchronous job, and loses nothing when terminated`,
-`loads nothing in a library's worker, its capture code only once a function has an Observation, and never the network` and
-`adds what it measures to the main thread's metrics: from a frozen worker, a terminated one and one that ended`.
+`loads nothing in a library's worker, its capture code only once a function has an Observation, and never the network`,
+`adds what it measures to the main thread's metrics: from a frozen worker, a terminated one and one that ended` and
+`captures once its file imports the SDK first: %s`.
 
 Verified by: [worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts)
