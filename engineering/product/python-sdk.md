@@ -83,8 +83,9 @@ of these loggers, and code of the application's that replaces part of Python's l
 there by itself.
 
 See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
-`test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message` and
-`test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry`.
+`test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message`,
+`test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry` and
+`test_an_app_that_sends_its_logs_over_http_does_not_feed_itself`.
 
 Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
 
