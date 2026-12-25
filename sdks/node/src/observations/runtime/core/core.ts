@@ -37,6 +37,7 @@ import {
   PointRecord,
   SharedSpanIds,
   SpanRecord,
+  type Records,
   type RefusalCounter,
   addOwners,
   encodeBatch,
@@ -2131,12 +2132,12 @@ export class Core {
     const waiting = this.queueTail - this.queueHead;
     if (waiting === 0) return null;
     const take = waiting < limit ? waiting : limit;
-    const records: BatchRecord[] = [];
+    const records = { __proto__: null } as unknown as Record<number, EventRecord | SpanRecord>;
     let spans = 0;
     let shared: SavedSet<SharedSpanIds> | null = null;
     for (let i = 0; i < take; i++) {
       const record = this.queue[this.queueHead + i]!;
-      put(records, i, record);
+      records[i] = record;
       const ids = record instanceof SpanRecord ? record.ids : record instanceof EventRecord ? record.enclosing : null;
       if (ids !== null && ids.span === null) (shared ??= new SavedSet<SharedSpanIds>()).add(ids);
       else if (record instanceof SpanRecord && ids === null) spans++;
@@ -3495,7 +3496,7 @@ function entryOf(record: BatchRecord): Entry {
 }
 
 /** The first `taken` records, counted by definition entry. */
-function contentsOf(records: readonly BatchRecord[], taken: number, before: Drained): BatchContents {
+function contentsOf(records: Records, taken: number, before: Drained): BatchContents {
   const out: { entry: Entry; count: number }[] = [];
   const known = { __proto__: null } as unknown as Record<string, { entry: Entry; count: number } | undefined>;
   let last: { entry: Entry; count: number } | undefined;

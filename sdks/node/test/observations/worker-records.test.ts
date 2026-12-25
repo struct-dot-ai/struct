@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   type Contribution,
   encodeBatch,
+  type Encoded,
   type Entry,
   EventRecord,
   SharedSpanIds,
@@ -100,7 +101,7 @@ describe('records from a worker thread', () => {
     // Large records, then small ones, so that no space is left but what is kept for counts.
     for (let i = 0; i < total; i++) {
       writer.write(new EventRecord(first, i, null, null, 0, [i < 400 ? text : '']));
-      expect(called > 0).toBe(block.pending() > RING_BYTES / 2);
+      expect(called > 0).toBe(block.pending() > 90 * 1024);
     }
     // Seen for the first time with the block full: still named.
     writer.write(new EventRecord(late, 0, null, null, 0, [text]));
@@ -131,6 +132,27 @@ describe('records from a worker thread', () => {
     expect(reader.read(few)).toBe(false);
     expect(reader.read(rest)).toBe(true);
     expect([...few.records, ...rest.records].map((record) => (record as EventRecord).time)).toEqual([...Array(10).keys()]);
+  });
+
+  it('are read in steps, wherever one ends in the block, and copied only once', () => {
+    for (let atEnd = 0; atEnd <= 5; atEnd++) {
+      const block = memory().claim(1)!, kept = new Kept();
+      // The first message starts that many bytes before the end of the block and goes on at its start.
+      block.write(new Uint8Array(RING_BYTES), RING_BYTES - atEnd);
+      block.release(RING_BYTES - atEnd);
+      const writer = new RecordWriter(block), reader = new RecordReader(block);
+      for (let i = 0; i < 10; i++) writer.write(new EventRecord(entry('work', [STRING]), i, null, null, 0, ['x'.repeat(i)]));
+      const step = (most: number) => {
+        const before = kept.records.length;
+        return [reader.read(kept, undefined, most), kept.records.length - before];
+      };
+      // The Observation itself is the first of the 11 messages.
+      expect([step(4), step(0), step(4), step(4)]).toEqual([[false, 3], [false, 0], [false, 4], [true, 3]]);
+      expect(kept.records.map((record) => (record as EventRecord).time)).toEqual([...Array(10).keys()]);
+      // A record keeps the copy it was read from in memory while it waits to be sent.
+      const copies = new Set(kept.records.map((record) => ((record as EventRecord).values as Encoded).bytes));
+      expect([...copies].reduce((sum, { length }) => sum + length, 0)).toBe(block.written - (RING_BYTES - atEnd));
+    }
   });
 
   it('name the right Observation after a worker used up its 4,096 numbers and started over', () => {

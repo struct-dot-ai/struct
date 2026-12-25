@@ -1079,6 +1079,17 @@ describe('Observations runtime', () => {
     expect(metrics.map((m) => m.metric).sort()).toEqual(['planner.run.calls', 'planner.run.duration']);
   });
 
+  it('gives each span outside a trace one of its own', async () => {
+    serve(['obs_run_span']);
+    const { runtime } = await start();
+    const { Planner } = loadPlanner();
+    await runtime.pollNow();
+    for (let i = 0; i < 3; i++) new Planner('a').run(21, {});
+    await runtime.forceFlush();
+    const spans = api.batches.flatMap((batch) => decodeAll(batch, records).spans);
+    expect(new Set(spans.map((span) => span.trace_id)).size).toBe(3);
+  });
+
   it("gives a span its caller's trace flags and remoteness, as Python native does", async () => {
     serve(['obs_run_span']);
     const { runtime } = await start();
