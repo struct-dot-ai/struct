@@ -138,6 +138,7 @@ describe.skipIf(!supported)('console opt-in', () => {
   ])('sends one record per method without changing the terminal: %j', async (...preloads) => {
     const script = `
       const { trace } = require('@opentelemetry/api');
+      Error.stackTraceLimit = 1;
       let calls = 0;
       const value = {
         [Symbol.for('nodejs.util.inspect.custom')]() { calls++; return "printed"; },
