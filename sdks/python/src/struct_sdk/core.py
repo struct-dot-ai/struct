@@ -79,8 +79,8 @@ from opentelemetry.util.types import AttributeValue
 import requests
 from requests.adapters import HTTPAdapter
 
+from struct_sdk import _logging
 from struct_sdk._fork_safe_http import fork_safe_session
-from struct_sdk._logging import contain as _contain
 from struct_sdk._logging import in_struct_export as _in_struct_export
 from struct_sdk._logging import own_logger
 from struct_sdk._otel_logs import (
@@ -632,25 +632,40 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_exporter_loggers_lock_after_fork)
 
 
-def _filter_exporter_loggers() -> None:
+# Where OpenTelemetry's batch processors report a full queue, by release.
+_BATCH_PROCESSOR_LOGGERS = (
+    "opentelemetry.sdk._shared_internal",
+    "opentelemetry.sdk.trace.export",
+    "opentelemetry.sdk._logs._internal.export",
+    "opentelemetry.sdk.logs._internal.export",
+)
+# Where the metrics SDK reports a collection: a callback that raised, a reader
+# shut down twice or never registered.
+_METRICS_SDK_LOGGERS = "opentelemetry.sdk.metrics"
+
+
+def _filter_exporter_loggers(again: bool = False) -> None:
     # Filters on a parent logger skip records logged on its children, and the
     # module loggers differ across releases, so filter every OpenTelemetry and
-    # urllib3 logger, rescanning only when new loggers exist.
+    # urllib3 logger, rescanning only when new loggers exist or for ``again``.
     global _exporter_loggers_seen
     loggers = logging.Logger.manager.loggerDict
-    if len(loggers) == _exporter_loggers_seen:
+    if len(loggers) == _exporter_loggers_seen and not again:
         return
     with _exporter_loggers_lock:
         known = list(loggers.items())  # The app's threads may add more meanwhile.
         for name, candidate in known:
             if name.partition(".")[0] in ("opentelemetry", "urllib3") and isinstance(candidate, logging.Logger):
-                _contain(candidate)
+                moved_as = "OpenTelemetry metrics" if name.startswith(_METRICS_SDK_LOGGERS) else None
+                if name.startswith("opentelemetry.exporter") or name in _BATCH_PROCESSOR_LOGGERS:
+                    moved_as = "OTLP exporter"
+                _logging.contain(candidate, moved_as)
         _exporter_loggers_seen = len(known)
 
 
 @contextlib.contextmanager
 def _struct_export_scope(*, host_records: bool = False) -> Any:
-    _filter_exporter_loggers()
+    _filter_exporter_loggers(again=_logging.displaced())
     token = _in_struct_export.set(not host_records)
     try:
         yield
@@ -1436,20 +1451,15 @@ def _build_resource(
         if value is not None
     }
     resource = Resource.create(explicit)
-    # OpenTelemetry read the environment on a thread of its own, where an error in the app's logging
-    # isn't contained and loses the values. Its reports would be repeated here, so they go to DEBUG.
-    with _struct_export_scope():
-        given = OTELResourceDetector().detect().attributes
-    found = {**_detected_attributes(), **given}
-    detected = {key: value for key, value in found.items() if key not in resource.attributes}
+    detected = {key: value for key, value in _detected_attributes().items() if key not in resource.attributes}
     if detected:
         resource = Resource(detected).merge(resource)
     attributes = resource.attributes
     defaults: dict[str, Any] = {}
-    # Resource.create fills a missing name with OpenTelemetry's "unknown_service".
-    name = given.get("service.name")
-    if not service_name and (name is None or name and str(attributes["service.name"]).startswith("unknown_service")):
-        defaults["service.name"] = name or "default-agent"
+    # Resource.create fills a missing name with OpenTelemetry's "unknown_service";
+    # only a name nobody gave is replaced.
+    if not service_name and "service.name" not in OTELResourceDetector().detect().attributes:
+        defaults["service.name"] = "default-agent"
     if "service.version" not in attributes:
         defaults["service.version"] = "0.0.0"
     # Either key fills the other, and an empty one counts as missing, as conditions read it;

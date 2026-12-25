@@ -492,7 +492,7 @@ class ObservationConfigClient:
         scope = otel_context.set_value(_SUPPRESS_HTTP_INSTRUMENTATION_KEY, True, scope)
         token = otel_context.attach(scope)
         try:
-            with core._struct_export_scope(host_records=True):
+            with core._struct_export_scope():
                 self._fetch_and_apply(generation)
         except _RequestFailed as failure:
             return self._record_failure(generation, failure)

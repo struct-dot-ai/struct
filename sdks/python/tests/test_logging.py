@@ -15,7 +15,7 @@ import pytest
 
 import struct_sdk
 from struct_sdk import core
-from struct_sdk._logging import _part_of_logging, own_logger
+from struct_sdk._logging import _part_of_logging, _StructExportDiagnostics, own_logger
 
 SRC = Path(struct_sdk.__file__).parent
 
@@ -124,14 +124,11 @@ def test_a_function_whose_code_cannot_be_replaced_stays_as_it_is() -> None:
 
 
 @pytest.mark.parametrize("name", ["struct_sdk_app", "opentelemetry_app", "urllib3_app"])
-def test_a_logger_of_the_apps_with_a_similar_name_is_left_alone(
-    name: str, failing_log_handler: Callable[..., None]
-) -> None:
+def test_an_apps_logger_with_a_similar_name_is_left_alone(name: str, failing_log_handler: Callable[..., None]) -> None:
     source, handler = logging.getLogger(name), _Keeps()
     source.addHandler(handler)
     failing_log_handler(name)
-    with core._struct_export_scope():  # Struct looks for the loggers to filter here.
-        pass
+    core._filter_exporter_loggers()
 
     assert (type(source), source.filters) == (logging.getLoggerClass(), [])
     with pytest.raises(RuntimeError, match="the app's log handler failed"):
@@ -166,11 +163,34 @@ def test_the_app_gets_a_record_of_urllib3s_as_without_struct(
 
     assert seen == without == ["a filter before Struct's", "a filter after it"]
     assert len(handler.got) == 2 and handler.got[0] == handler.got[1]
+    assert [isinstance(each, _StructExportDiagnostics) for each in http.filters[:3]] == [True, False, False]
 
 
-def test_a_record_that_the_apps_factory_renames_stays_with_urllib3s_logger(
-    http: logging.Logger, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.parametrize("keeps", [True, False])
+@pytest.mark.parametrize("method", ["filter", "handle"])
+def test_a_loggers_own_method_has_the_last_word(method: str, keeps: bool) -> None:
+    """It can change or reject a record that the filters accepted. What's logged about Struct's own
+    requests reaches no handler there."""
+
+    def decides(self: logging.Logger, record: logging.LogRecord) -> Any:
+        accepted = logging.Logger.filter(self, record)
+        record.msg = "redacted"
+        return accepted and keeps
+
+    own = {"filter": decides, "handle": lambda self, record: decides(self, record) and self.callHandlers(record)}
+    logging.setLoggerClass(type("Redacts", (logging.Logger,), {method: own[method]}))
+    http, handler = logging.getLogger(f"urllib3.{uuid.uuid4()}"), _Keeps()
+    http.addHandler(handler)
+    with core._struct_export_scope(host_records=True):
+        http.warning("about the app, while Struct works")
+    with core._struct_export_scope():
+        http.warning("about Struct's own request")
+    http.warning("outside Struct's work")
+
+    assert [message for message, _ in handler.got] == ["redacted", "redacted"] * keeps
+
+
+def test_a_record_the_app_renames_stays_with_urllib3s_logger(http: logging.Logger, monkeypatch: pytest.MonkeyPatch) -> None:
     make, own, others = logging.getLogRecordFactory(), _Keeps(), _Keeps()
     logging.setLogRecordFactory(lambda name, *args, **kwargs: make("http", *args, **kwargs))
     http.addHandler(own)
@@ -181,14 +201,12 @@ def test_a_record_that_the_apps_factory_renames_stays_with_urllib3s_logger(
     assert (len(own.got), others.got) == (1, [])
 
 
-def test_a_filter_that_fails_is_contained_and_reported_at_debug_with_one_traceback(
-    http: logging.Logger, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_a_failing_filter_is_reported_at_debug_with_one_traceback(caplog: pytest.LogCaptureFixture) -> None:
     def fails(record: logging.LogRecord) -> bool:
         raise RuntimeError("outside a request")
 
-    http.filters[:] = [fails]  # It was there before Struct looked for the logger.
-    core._contain(http)
+    http = logging.getLogger(f"urllib3.{uuid.uuid4()}")
+    http.addFilter(fails)  # It is there before Struct looks for the logger.
     caplog.set_level(logging.DEBUG, logger="struct_sdk")
     with core._struct_export_scope():
         http.warning("a request")
