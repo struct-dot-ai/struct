@@ -194,6 +194,7 @@ it('sends a slow server fewer, larger batches, but metric points at once', async
     f.core.tick(true);
     f.runtime.tickNow();
     expect(f.delivery.queued.batches).toBe(2 + minute);
+    await until(() => compressed(f.delivery));
     f.capture(1);
   }
   expect(f.core.waiting).toBe(2_050);
