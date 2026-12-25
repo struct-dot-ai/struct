@@ -252,7 +252,14 @@ that answered. Add up every `message` and `fallback_message` entry in `usage.ite
 under the name of the model that answered. Report thinking tokens as a subcount of the output when
 there are any. The counts are the same through LangChain.
 
-See the test `adds up every attempt when a fallback model answers`.
+An answer that LangChain reuses from its own cache used no tokens, but it still carries the Anthropic
+usage of the first call. When LangChain reports 0 input and 0 output tokens, ignore that usage. Tokens
+from Anthropic's own prompt cache are different: they belong to a call that the model answers, and
+still count as input. `@langchain/core` before 0.3.33 repeats the first call's counts for a reused
+answer, and so does Struct.
+
+See `adds up every attempt when a fallback model answers` and
+`records no tokens for an answer with %s that LangChain had stored`.
 
 Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
 
