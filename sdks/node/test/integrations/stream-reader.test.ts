@@ -547,8 +547,12 @@ async function callIn(sessionId: string, open: () => Promise<Stream>, use: (stre
 async function expectFreed(contexts: Array<WeakRef<object>>): Promise<void> {
   await wait(20);
   setFlagsFromString("--expose-gc");
-  runInNewContext("gc")();
-  expect(contexts.filter((context) => context.deref()).length).toBeLessThan(5);
+  const collect = runInNewContext("gc");
+  // The first collection may only finish one that was under way, and keep what was in use when that began.
+  await vi.waitFor(() => {
+    collect();
+    expect(contexts.filter((context) => context.deref()).length).toBeLessThan(5);
+  });
 }
 
 describe.each([
