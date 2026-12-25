@@ -21,6 +21,8 @@
  */
 import { createRequire } from "node:module";
 
+import { safeConsole as console, startOwnWork } from "./own-work.js";
+
 /** What `untraced` and `insideDdTraceNoop` need of dd-trace's `storage("legacy")`, an `AsyncLocalStorage`. */
 interface NoopStore {
   run<R>(store: { noop: true }, fn: () => R): R;
@@ -105,6 +107,10 @@ function loadedStores(debug: (message: string) => void): readonly NoopStore[] {
  * has loaded. Without dd-trace, or when finding its store fails, `send` runs directly.
  */
 export function untraced<R>(send: () => R, debug: (message: string) => void = defaultDebug): R {
+  return startOwnWork(() => sendUntraced(send, debug));
+}
+
+function sendUntraced<R>(send: () => R, debug: (message: string) => void): R {
   let found: readonly NoopStore[];
   try {
     found = loadedStores(debug);

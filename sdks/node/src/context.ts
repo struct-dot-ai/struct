@@ -52,6 +52,8 @@ export interface StructContext {
    * outgoing request headers. Parity: python `_current_metadata`.
    */
   metadata?: Readonly<Record<string, unknown>>;
+  /** Set in work of Struct's own that goes on for a while, such as an export (`own-work.ts`). */
+  ownWork?: true;
 }
 
 let fallbackAls: AsyncLocalStorage<StructContext> | undefined;

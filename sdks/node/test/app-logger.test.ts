@@ -1,0 +1,316 @@
+/**
+ * An app's own logger can throw: it needs the current request and there is none, it's closed, or it
+ * can't write an object that refers to itself. Struct has to start, send and stop all the same, and
+ * the app still gets such an error everywhere else.
+ */
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { diag, DiagLogLevel } from "@opentelemetry/api";
+import { HttpInstrumentation } from "@opentelemetry/instrumentation-http";
+import { LoggerProvider } from "@opentelemetry/sdk-logs";
+import { MeterProvider } from "@opentelemetry/sdk-metrics";
+import {
+  BasicTracerProvider,
+  BatchSpanProcessor,
+  InMemorySpanExporter,
+  ParentBasedSampler,
+  SamplingDecision,
+  SimpleSpanProcessor,
+} from "@opentelemetry/sdk-trace-base";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { StructSDK } from "../src/core.js";
+import { structLogRecordProcessor, structMetricReader, structSpanProcessor } from "../src/otel-factories.js";
+import { decodeLogs, decodeMetrics, decodeTraces, itemsOf, OtlpSink } from "./helpers/otlp-sink.js";
+
+const LOGGER_FAILED = new Error("the app's logger failed");
+const throws = (): never => {
+  throw LOGGER_FAILED;
+};
+
+let sink: OtlpSink;
+let stops: Array<() => Promise<unknown>>;
+let loggerFails = false;
+const unhandled = vi.fn();
+
+beforeEach(async () => {
+  sink = await OtlpSink.start();
+  stops = [];
+  vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  process.on("unhandledRejection", unhandled);
+});
+
+afterEach(async () => {
+  await Promise.all(stops.map((stop) => stop()));
+  loggerFails = false;
+  diag.disable();
+  await sink.close();
+  process.off("unhandledRejection", unhandled);
+  unhandled.mockClear();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+/** An app's logger for OpenTelemetry's messages that fails on each. Gives what it was told. */
+function failingLogger(level: DiagLogLevel, fail: () => unknown = throws): string[] {
+  const told: string[] = [];
+  const log = (...args: unknown[]): unknown => {
+    if (!loggerFails) return;
+    told.push(args.join(" "));
+    return fail();
+  };
+  diag.setLogger({ error: log, warn: log, info: log, debug: log, verbose: log }, { logLevel: level, suppressOverrideMessage: true });
+  loggerFails = true;
+  return told;
+}
+
+const names = {
+  traces: () => sink.to("/v1/traces").flatMap((request) => itemsOf(decodeTraces(request.body))).map((span) => span.name),
+  logs: () => sink.to("/v1/logs").flatMap((request) => itemsOf(decodeLogs(request.body))).map((log) => log.body),
+  metrics: () => sink.to("/v1/metrics").flatMap((request) => itemsOf(decodeMetrics(request.body))).map((metric) => metric.name),
+};
+
+function structInit(sdk = new StructSDK()) {
+  sdk.init({ ingestKey: "pk-test", endpoint: sink.endpoint, serviceName: "app", observations: false, instrumentations: {} });
+  stops.push(() => sdk.shutdown(500));
+  return {
+    span: (name: string) => sdk.getTracer().startSpan(name).end(),
+    log: (body: string) => sdk.getLogger().emit({ body }),
+    flush: () => sdk.flush(),
+    stop: () => sdk.shutdown(),
+  };
+}
+
+function appProviders() {
+  const target = { ingestKey: "pk-test", endpoint: sink.endpoint };
+  const traces = new BasicTracerProvider({ spanProcessors: [structSpanProcessor(target)] });
+  const logs = new LoggerProvider({ processors: [structLogRecordProcessor(target)] });
+  stops.push(() => traces.shutdown(), () => logs.shutdown());
+  return {
+    span: (name: string) => traces.getTracer("app").startSpan(name).end(),
+    log: (body: string) => logs.getLogger("app").emit({ body }),
+    flush: () => Promise.all([traces.forceFlush(), logs.forceFlush()]),
+    stop: () => Promise.all([traces.shutdown(), logs.shutdown()]),
+  };
+}
+
+function appMetrics() {
+  const provider = new MeterProvider({ readers: [structMetricReader({ ingestKey: "pk-test", endpoint: sink.endpoint })] });
+  stops.push(() => provider.shutdown());
+  return { meter: provider.getMeter("app"), flush: () => provider.forceFlush() };
+}
+
+describe.each([
+  ["struct.init()", structInit],
+  ["the app's own providers", appProviders],
+])("an OpenTelemetry logger that throws, with %s", (_, setUp) => {
+  it("doesn't stop later spans once the queue was full", async () => {
+    const told = failingLogger(DiagLogLevel.WARN);
+    const { span, flush } = setUp();
+    for (let i = 0; i < 10_200; i++) span("burst");
+    await sink.waitFor("/v1/traces", 2);
+    span("later");
+    await flush();
+    expect(names.traces()).toContain("later");
+    expect(told).toEqual([expect.stringMatching(/^Dropped \d+ spans/)]);
+  });
+
+  it("doesn't stop later spans once the server answered with warnings", async () => {
+    failingLogger(DiagLogLevel.WARN);
+    sink.setThen("partial");
+    const { span, flush } = setUp();
+    for (let i = 1; i <= 12; i++) {
+      span(`answer ${i}`);
+      void flush();
+      await sink.waitFor("/v1/traces", i, 2_000);
+    }
+  });
+
+  it("doesn't stop anything when it gets debug messages", async () => {
+    failingLogger(DiagLogLevel.ALL);
+    const { span, log, flush } = setUp();
+    span("work");
+    log("done");
+    await flush();
+    expect(names.traces()).toEqual(["work"]);
+    expect(names.logs()).toEqual(["done"]);
+  });
+
+  it("doesn't stop a retry", async () => {
+    failingLogger(DiagLogLevel.ALL);
+    sink.setThen("503:0");
+    const { span, flush } = setUp();
+    span("work");
+    void flush();
+    await sink.waitFor("/v1/traces", 1);
+    sink.setThen("ok");
+    await sink.waitFor("/v1/traces", 2, 2_000);
+  });
+
+  it("doesn't leave a rejected promise when it fails later", async () => {
+    const told = failingLogger(DiagLogLevel.ERROR, () => Promise.reject(LOGGER_FAILED));
+    sink.setThen("400");
+    const { span, log, flush } = setUp();
+    span("work");
+    log("done");
+    await vi.waitFor(() => expect(told).toHaveLength(2), 3_000);
+    log("more");
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(told).toHaveLength(3);
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it("doesn't leave a rejected promise when Struct stops", async () => {
+    const told = failingLogger(DiagLogLevel.ALL, () => Promise.reject(LOGGER_FAILED));
+    const { span, stop } = setUp();
+    span("work");
+    await stop();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(names.traces()).toEqual(["work"]);
+    expect(told).toContain("OTLPExportDelegate shutdown started");
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+});
+
+describe("an OpenTelemetry logger that throws", () => {
+  it("doesn't stop Struct from starting when an OpenTelemetry setting is wrong", async () => {
+    vi.stubEnv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "many");
+    const told = failingLogger(DiagLogLevel.WARN);
+    const { span, flush } = structInit();
+    span("work");
+    await flush();
+    expect(names.traces()).toEqual(["work"]);
+    expect(told[0]).toContain("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT");
+  });
+
+  it("doesn't bring back part of a trace that the app's sampler drops", async () => {
+    const exporter = new InMemorySpanExporter();
+    const dropsAgents = {
+      shouldSample: (_context: unknown, _traceId: string, name: string) => ({
+        decision: name.startsWith("invoke_agent") ? SamplingDecision.NOT_RECORD : SamplingDecision.RECORD_AND_SAMPLED,
+      }),
+    };
+    const tracerProvider = new BasicTracerProvider({
+      sampler: new ParentBasedSampler({ root: dropsAgents }),
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
+    const sdk = new StructSDK();
+    sdk.init({ ingestKey: "pk-test", serviceName: "app", tracerProvider, observations: false, instrumentations: {} });
+    stops.push(() => sdk.shutdown());
+    const told = failingLogger(DiagLogLevel.DEBUG);
+    await sdk.agent({ name: "triage" }, () => sdk.tool({ name: "search" }, () => "found"));
+    expect(exporter.getFinishedSpans().map((span) => span.name)).toEqual([]);
+    expect(told[0]).toContain("Recording is off");
+  });
+
+  it.each(["a flush", "the timer"])("doesn't stop the app's other metrics when a gauge fails before %s", async (when) => {
+    const { setInterval } = globalThis;
+    vi.spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms: number) => setInterval(run, ms / 600)) as never);
+    const { meter, flush } = appMetrics();
+    const told = failingLogger(DiagLogLevel.ERROR);
+    meter.createCounter("orders").add(1);
+    meter.createObservableGauge("queue").addCallback(throws);
+    if (when === "a flush") await flush();
+    else await sink.waitFor("/v1/metrics", 1, 2_000);
+    expect(names.metrics()).toContain("orders");
+    expect(told[0]).toContain("metrics collection errors");
+  });
+
+  it("doesn't stop Struct's polls when the app's HTTP instrumentation uses it", async () => {
+    const instrumentation = new HttpInstrumentation({ disableIncomingRequestInstrumentation: true });
+    createRequire(import.meta.url)("node:http");
+    vi.resetModules();
+    const { nodeHttp } = await import("../src/observations/runtime/http.js");
+    const told = failingLogger(DiagLogLevel.ALL);
+    try {
+      const poll = nodeHttp({ method: "GET", url: sink.endpoint, headers: {}, timeoutMs: 1_000, maxBytes: 10 });
+      await expect(poll).resolves.toMatchObject({ status: 200 });
+      expect(told).not.toEqual([]);
+    } finally {
+      loggerFails = false;
+      instrumentation.disable();
+    }
+  });
+
+  it("doesn't leave a rejected promise when Struct stops twice", async () => {
+    const told = failingLogger(DiagLogLevel.WARN, () => Promise.reject(LOGGER_FAILED));
+    const sdk = new StructSDK();
+    structInit(sdk);
+    await sdk.shutdown();
+    await sdk.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(told).toEqual([expect.stringContaining("shutdown may only be called once")]);
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it("is reported once", async () => {
+    vi.resetModules();
+    const { StructSDK } = await import("../src/core.js");
+    failingLogger(DiagLogLevel.ALL);
+    const { span, flush } = structInit(new StructSDK());
+    span("work");
+    await flush();
+    expect(vi.mocked(console.warn).mock.calls).toEqual([[expect.stringContaining("OpenTelemetry logger failed"), LOGGER_FAILED]]);
+  });
+
+  it("still fails outside Struct's work", async () => {
+    failingLogger(DiagLogLevel.WARN);
+    const { span, flush } = structInit();
+    span("work");
+    await flush();
+    expect(() => diag.warn("from the app")).toThrow(LOGGER_FAILED);
+
+    const own = new BasicTracerProvider({
+      spanProcessors: [new BatchSpanProcessor(new InMemorySpanExporter(), { maxQueueSize: 1, maxExportBatchSize: 1 })],
+    });
+    const appSpan = () => own.getTracer("app").startSpan("own").end();
+    for (let i = 0; i < 3; i++) appSpan();
+    await own.forceFlush();
+    expect(appSpan).toThrow(LOGGER_FAILED);
+  });
+});
+
+describe("a console that fails", () => {
+  it.each([
+    ["throws", throws],
+    ["rejects", () => Promise.reject(LOGGER_FAILED)],
+  ])("doesn't stop Struct if it %s", async (_, fail) => {
+    vi.stubEnv("STRUCT_SDK_LOG", "1");
+    vi.stubEnv("STRUCT_SDK_DEBUG", "1");
+    vi.resetModules();
+    const { StructSDK } = await import("../src/core.js");
+    const { StructCallbackHandler } = await import("../src/integrations/langchain-callback.js");
+    const { untraced } = await import("../src/untraced.js");
+    const told: string[] = [];
+    const log = (message: string) => {
+      told.push(message.replace("[struct-sdk] ", "").slice(0, 22));
+      return fail();
+    };
+    vi.stubGlobal("console", { ...console, debug: log, error: log, info: log, warn: log });
+    sink.setThen("hang");
+    const sdk = new StructSDK();
+    structInit(sdk);
+    sdk.init({ ingestKey: "pk-test", serviceName: "again" });
+    new StructSDK().init({ ingestKey: "pk-test", serviceName: "app", endpoint: "no URL" });
+    const langchain = new StructCallbackHandler(sdk, sdk.getTracer(), undefined);
+    langchain.handleChainStart({ lc: 1, type: "not_implemented", id: [] }, {}, "run", undefined, [], {}, undefined, "triage");
+    langchain.handleChainEnd({}, "run");
+    const unknownDdTrace = join(tmpdir(), "node_modules", "dd-trace", "index.js");
+    const { cache } = createRequire(import.meta.url);
+    cache[unknownDdTrace] = { id: unknownDdTrace, exports: {} } as NodeModule;
+    expect(untraced(() => "sent")).toBe("sent");
+    delete cache[unknownDdTrace];
+    await sdk.shutdown(100);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(names.traces()).toEqual(["invoke_agent triage"]);
+    expect(told).toEqual([
+      "Struct SDK Observation", "Struct SDK initialized", "struct.init() called m", "Struct SDK init failed", "agent-start",
+      "dd-trace is loaded, bu", "Struct SDK shutdown ti",
+    ]);
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+});

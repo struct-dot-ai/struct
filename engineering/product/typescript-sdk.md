@@ -219,6 +219,33 @@ span without the OpenTelemetry SDK fields. A failed export must not break the ap
 
 Verified by: [dd-trace-provider.test.ts](../../sdks/node/test/otel-vendors/dd-trace-provider.test.ts)
 
+## SDK-TS-81 — An error from the application's logger stays out of Struct's work
+
+An application can replace `console`, where Struct prints, and can give OpenTelemetry a logger of its
+own through `diag`. OpenTelemetry doesn't expect that logger to throw. The error ends whatever it was
+doing, such as adding a span to a queue, and the telemetry is lost.
+
+While Struct starts, records a span, sends, collects metrics, polls for Observations or shuts down,
+contain an error from either logger, whether it is thrown or arrives as a rejected promise. The logger
+still gets every message, and Struct warns once per process. Elsewhere the error reaches the
+application, as it does without Struct.
+
+With the `start` or `register` preload, Struct is the application's whole OpenTelemetry setup, which
+also logs inside the application's own requests. Contain errors from the OpenTelemetry logger
+everywhere then, including on a message the application itself sends to `diag`.
+
+Run Struct's own work through `runOwnWork()`, `startOwnWork()` or `ownWorkIn()`, and print its messages
+through `safeConsole`.
+
+See the tests `doesn't stop later spans once the queue was full`, `doesn't stop a retry`,
+`still fails outside Struct's work` and `doesn't stop Struct if it throws`.
+
+Verified by: [app-logger.test.ts](../../sdks/node/test/app-logger.test.ts)
+
+See the test `keeps errors from the app's OpenTelemetry logger out of its requests`.
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
 ## SDK-TS-18 — shutdown() returns within its timeout
 
 Resolve shutdown without rejecting, even when an exporter hangs. Prefer the caller’s timeout, then

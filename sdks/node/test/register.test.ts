@@ -373,6 +373,27 @@ describe.skipIf(!supported)('plain Node startup', () => {
     expect(request?.headers['x-other-vendor']).toBeUndefined();
   });
 
+  it("keeps errors from the app's OpenTelemetry logger out of its requests", async () => {
+    const before = sink.to('/v1/traces').length;
+    const { stderr } = await run([
+      '--import',
+      register,
+      '-e',
+      `
+      const { createServer, get } = require("node:http");
+      const { diag, DiagLogLevel } = require("@opentelemetry/api");
+      const log = () => { throw new Error("the app's logger failed"); };
+      diag.setLogger({ error: log, warn: log, info: log, debug: log, verbose: log }, DiagLogLevel.ALL);
+      const server = createServer((_req, res) => res.end("ok"));
+      server.listen(0, "127.0.0.1", () => {
+        get({ port: server.address().port, agent: false }, (res) => res.resume().on("end", () => server.close()));
+      });
+    `,
+    ]);
+    expect(spansSince(before)).toHaveLength(2);
+    expect(stderr.match(/logger failed while Struct was using it/g)).toHaveLength(1);
+  });
+
   it.each(['trace', 'metrics', 'logs', 'context', 'propagation'])(
     'refuses a registered %s owner and leaves it installed',
     async (signal) => {

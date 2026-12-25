@@ -68,6 +68,7 @@ import { getGlobalState, peekGlobalState, peekNodeStart } from "./global-state.j
 import type { HealthLogProcessor } from "./health-logs.js";
 import { startObservations, type ObservationsRuntime } from "./observations/runtime/index.js";
 import { loadRuntime } from "./observations/runtime/load.js";
+import { ownWorkIn, runOwnWork, safeConsole as console, startOwnWork } from "./own-work.js";
 import { detectedAttributes, privateIdentity } from "./resource.js";
 import { autoInstrument, releaseAutoInstrument } from "./integrations/index.js";
 import {
@@ -623,7 +624,7 @@ export function safe(
   logger: InternalLogger
 ): void {
   try {
-    fn();
+    runOwnWork(fn);
   } catch (err) {
     reportSuppressed(err, site, logger);
   }
@@ -712,6 +713,10 @@ export class StructSDK {
   }
 
   init(options: InitOptions): void {
+    runOwnWork(() => this._init(options));
+  }
+
+  private _init(options: InitOptions): void {
     if (this._initialized) {
       this._internalLogger.warn("struct.init() called multiple times — ignoring");
       return;
@@ -804,6 +809,7 @@ export class StructSDK {
             this._spanFanout,
           ],
         });
+        ownWorkIn(spanProcessor, "onEnd");
         // Spans: flush the provider, then wait for exports already in flight.
         this._keepUnregister(
           registerFlushable(drainingAfter(this._tracerProvider, spanExporter), "provider")
@@ -1021,6 +1027,7 @@ export class StructSDK {
     );
     const logFanout = new FanoutLogRecordProcessor();
     this._logFanout = logFanout;
+    ownWorkIn(logProcessor, "onEmit", "flushWithin");
     this._loggerProvider = new LoggerProvider({
       resource,
       processors: [new RequestFlushLogRecordProcessor(), logProcessor, logFanout],
@@ -1183,7 +1190,7 @@ export class StructSDK {
         }
         void (async () => {
           try {
-            await flushAll();
+            await startOwnWork(flushAll);
           } catch {
             // Each step contains its own failure.
           }
