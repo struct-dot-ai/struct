@@ -179,10 +179,11 @@ See the test `LangChain's fromAsyncGenerator() passes on every argument`.
 Verified by: [call-arguments.test.ts](../../sdks/node/test/integrations/call-arguments.test.ts)
 
 When Struct follows a stream, the app gets a stand-in for the reader its AI package made. It inherits
-from that reader, so an app that has read part of a stream by hand can still loop over the rest. Put
-nothing on the package's reader, which may be frozen or serve several calls. LangChain's stream is
-the exception. It is its own reader, and its native methods refuse a stand-in, so Struct's methods go
-on the stream itself.
+from that reader, so an app that has read part of a stream by hand can still loop over the rest. If
+the reader gives another one for that, it gets a stand-in too. Put nothing on the package's reader,
+which may be frozen or serve several calls. LangChain's stream is the exception. It is its own
+reader, and its native methods refuse a stand-in, so Struct's methods go on the stream itself. A
+method that can't be replaced there doesn't stop Struct from following the others.
 
 An AI package may return one stream for several calls. Keep one Struct function in place of each
 method, however many calls there are. A call joins it, and leaves when its record or the stream has

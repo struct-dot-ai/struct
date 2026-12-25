@@ -666,6 +666,8 @@ function cancelStreamRuns(
 interface StreamCall {
   /** Each of these takes the call off one of the stream's methods, or off its signal. */
   letGo: Array<() => void>;
+  /** Takes those steps, or only the ones added since there were `from`. */
+  leave: (from?: number) => void;
   /** Whether Struct would see a later `return()`, and end the runs that are still open then. */
   seesReturn: boolean;
   /** Takes `step` once no run is open. */
@@ -681,11 +683,11 @@ function streamCall(
   owners: StreamRunOwners,
   ownerHandler: StructCallbackHandler | undefined
 ): StreamCall {
-  const leave = () => {
-    for (const step of call.letGo.splice(0)) safe(step, "langchain.stream.let_go", defaultInternalLogger);
-  };
   const call: StreamCall = {
     letGo: [],
+    leave: (from = 0) => {
+      for (const step of call.letGo.splice(from)) safe(step, "langchain.stream.let_go", defaultInternalLogger);
+    },
     seesReturn: false,
     afterRuns: (step) => {
       if (runs.size === 0) return step();
@@ -697,12 +699,12 @@ function streamCall(
     },
     ended: () => {
       // LangChain may still report the end of an open run, so it doesn't end here.
-      if (call.seesReturn) call.afterRuns(leave);
-      else leave();
+      if (call.seesReturn) call.afterRuns(call.leave);
+      else call.leave();
     },
     stopped: () => {
       safe(() => cancelStreamRuns(runs, owners, ownerHandler), "langchain.stream.end_runs", defaultInternalLogger);
-      leave();
+      call.leave();
     },
   };
   return call;
@@ -735,13 +737,17 @@ function wrapSuppressedStreamIterator(proto: Record<string, unknown>, method: st
   return true;
 }
 
+/** Lets `call` follow a method of `target`. Returns whether that worked. */
+function follows(call: StreamCall, ...method: Parameters<typeof followMethod>): boolean {
+  try {
+    call.letGo.push(followMethod(...method));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function endRunsOnReturn(stream: unknown, call: StreamCall): void {
-  let detach: (() => void) | undefined;
-  // The abort listener goes once the stream ends: completed, failed or aborted.
-  const ended = () => {
-    detach?.();
-    call.ended();
-  };
   try {
     const generator = (typeof stream === "object" && stream !== null ? sharedGenerators().get(stream) : undefined) as
       | { return?: unknown; signal?: unknown }
@@ -755,17 +761,21 @@ function endRunsOnReturn(stream: unknown, call: StreamCall): void {
     } catch {
       signal = undefined;
     }
-    detach = endRunsOnAbort(signal, call);
+    const detach = endRunsOnAbort(signal, call);
     if (!detach) return;
+    // The abort listener goes once the stream ends: completed, failed or aborted.
+    const ended = () => {
+      detach();
+      call.ended();
+    };
+    const from = call.letGo.length;
     call.letGo.push(detach);
-    // The last read first. If Struct can't see that, it follows nothing here.
-    call.letGo.push(followMethod(generator, "next", { over: ended }));
-    call.letGo.push(followMethod(generator, "return", { before: detach, over: call.stopped }));
-    call.seesReturn = true;
+    const seesEnd = follows(call, generator, "next", { over: ended });
+    call.seesReturn = follows(call, generator, "return", { before: detach, over: call.stopped });
+    // If Struct doesn't see all of that, the call leaves the generator with its last run.
+    if (!seesEnd || !call.seesReturn) call.afterRuns(() => call.leave(from));
   } catch {
-    // A generator we can't instrument still works; an early stop then keeps its runs. The abort
-    // listener goes with the last of them.
-    if (detach) call.afterRuns(detach);
+    // A generator we can't instrument still works; an early stop then keeps its runs.
   }
 }
 
@@ -898,14 +908,16 @@ function wrapIteratorWithSuppression(
     // runs synchronously right after `await original.stream()` resolves — an
     // escaped throw would reject the customer's successful call.
     if (!it || typeof it[Symbol.asyncIterator] !== "function") return;
+    let onStream = true;
     const follow = (reader: AsyncIterator<unknown>) =>
-      reader === it ? reader : readIn(suppressedSnapshot, reader, call.ended);
-    // LangChain's stream is its own reader, and native methods such as getReader() refuse a
-    // stand-in. So these go on the stream itself.
-    for (const name of ["next", "return", "throw"] as const) {
-      call.letGo.push(followMethod(it, name, { store: suppressedSnapshot, over: call.ended }));
-    }
+      onStream && reader === it ? reader : readIn(suppressedSnapshot, reader, call.ended);
+    // First what opens the stream. Without that, Struct may not see the app read it.
     call.letGo.push(followStream(it as AsyncIterable<unknown>, { follow, end: call.ended }));
+    // LangChain's stream is its own reader, and native methods such as getReader() refuse a
+    // stand-in. So these go on the stream itself. If one of them can't, the app does get a stand-in.
+    for (const name of ["next", "return", "throw"] as const) {
+      onStream = follows(call, it, name, { store: suppressedSnapshot, over: call.ended }) && onStream;
+    }
   } catch {
     // Same hazard class as anthropic.ts's instrumentRawStream /
     // instrumentSyncIterable (Task-10 review fix): the LangChain-created

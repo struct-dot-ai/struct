@@ -804,8 +804,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       } = {};
       if (finalized) return raw; // aborted before the app got the stream
       try {
-        const follow = (inner: AsyncIterator<unknown>) =>
-          standIn(inner, {
+        const follow = (reader: AsyncIterator<unknown>) =>
+          standIn(reader, (inner) => ({
             next: (...args) =>
               runWithStore(storeSnapshot, () => {
                 iteratorCalls++;
@@ -865,7 +865,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                 finalize(undefined, e);
                 return inner.throw ? inner.throw(e) : Promise.reject(e);
               }),
-          });
+          }));
         const end = (err?: unknown) => finalize(undefined, err);
         letGo.push(followStream(it as AsyncIterable<unknown>, { follow, end }));
       } catch {

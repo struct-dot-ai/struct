@@ -4,25 +4,29 @@ import { defaultInternalLogger, safe } from "../core.js";
 type Reader = AsyncIterator<unknown>;
 
 /**
- * What the app gets for a reader that Struct follows: `methods`, and everything else from the
- * reader its AI package made. Looping over the rest after a `next()` by hand and `await using`
- * then work as they do without Struct. The package's reader itself stays as it is, since it may be
- * frozen or serve several calls.
+ * What the app gets for a reader that Struct follows: the methods that `methodsFor` makes for it, and
+ * everything else from the reader its AI package made. Looping over the rest after a `next()` by hand
+ * and `await using` then work as they do without Struct. The package's reader itself stays as it is,
+ * since it may be frozen or serve several calls.
  */
-export function standIn(reader: Reader, methods: Required<Reader>): Reader {
-  const own: Reader & Partial<AsyncIterable<unknown>> = { ...methods };
+export function standIn(reader: Reader, methodsFor: (reader: Reader) => Required<Reader>): Reader {
+  if (Object(reader) !== reader) throw new TypeError("The stream gave no reader");
+  const own: Reader & Partial<AsyncIterable<unknown>> = methodsFor(reader);
   let loops = false;
   try {
-    loops = Symbol.asyncIterator in reader;
+    loops = typeof (reader as Partial<AsyncIterable<unknown>>)[Symbol.asyncIterator] === "function";
   } catch {
-    // Some proxies refuse to say. The stand-in inherits from them all the same.
+    // The stand-in inherits it, so the app gets that error where it does without Struct.
   }
   if (loops) {
-    // Anthropic's reader returns itself by name, not `this`, once the package's own tracing is on.
-    // A loop over the rest would go around the stand-in.
     own[Symbol.asyncIterator] = function (this: Reader) {
-      const looped = (reader as AsyncIterableIterator<unknown>)[Symbol.asyncIterator]();
-      return looped === reader ? this : looped;
+      let rest: Reader = (reader as AsyncIterableIterator<unknown>)[Symbol.asyncIterator]();
+      // Anthropic's reader returns itself by name, not `this`, once the package's own tracing is on.
+      // A loop over the rest would go around the stand-in.
+      if (rest === reader) return this;
+      // Another reader for the rest, which gets a stand-in too.
+      safe(() => (rest = standIn(rest, methodsFor)), "stream.follow", defaultInternalLogger);
+      return rest;
     };
   }
   // Ordinary properties, so that another tracer can replace them and an app can copy them.
@@ -30,20 +34,20 @@ export function standIn(reader: Reader, methods: Required<Reader>): Reader {
 }
 
 /**
- * A stand-in for `reader` that reads in `store`, so work it does later keeps its call's context, and
- * tells `over` once the reader has ended.
+ * A stand-in for the reader `opened` that reads in `store`, so work it does later keeps its call's
+ * context, and tells `over` once the reader has ended.
  */
-export function readIn(store: StructContext | undefined, reader: Reader, over?: () => void): Reader {
+export function readIn(store: StructContext | undefined, opened: Reader, over?: () => void): Reader {
   const run = (name: string, step: () => Promise<any>) => {
     const inStore = () => runWithStore(store, step);
     return over ? untilOver(name, inStore, over) : inStore();
   };
-  return standIn(reader, {
+  return standIn(opened, (reader) => ({
     next: (...args) => run("next", () => reader.next(...args)),
     return: (value) =>
       run("return", () => (reader.return ? reader.return(value) : Promise.resolve({ value, done: true }))),
     throw: (err) => run("throw", () => (reader.throw ? reader.throw(err) : Promise.reject(err))),
-  });
+  }));
 }
 
 /**
