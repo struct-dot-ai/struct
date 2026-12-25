@@ -67,6 +67,7 @@ import {
 } from "./flush.js";
 import { recordSpanError } from "./genai-content.js";
 import { getGlobalState, peekGlobalState, peekNodeStart } from "./global-state.js";
+import { limitLastSend, monotonicNow, shutdownSent } from "./last-send.js";
 import type { HealthLogProcessor } from "./health-logs.js";
 import { startObservations, type ObservationsRuntime } from "./observations/runtime/index.js";
 import { loadRuntime } from "./observations/runtime/load.js";
@@ -1139,7 +1140,9 @@ export class StructSDK {
    *
    * Returns within `timeoutMs` (default: SDK init's `shutdownTimeoutMs`,
    * fallback 5000ms). At the deadline, cancel SDK-owned span and log exports
-   * and their retries. Undelivered telemetry may be dropped.
+   * and their retries, unless Struct still answers. Then they go on for as long
+   * as it does and the process runs, at most nine seconds from this call.
+   * Undelivered telemetry may be dropped.
    *
    * The application owns shutdown: `init()` installs no `beforeExit` or
    * signal hooks. Call `await struct.flush()` (the SDK keeps running) or
@@ -1154,7 +1157,12 @@ export class StructSDK {
    * @param timeoutMs - Override the configured shutdown timeout for this call.
    */
   async shutdown(timeoutMs?: number): Promise<void> {
-    const timeout = timeoutMs ?? this._shutdownTimeoutMs;
+    await this._shutdown(timeoutMs ?? this._shutdownTimeoutMs, false);
+  }
+
+  /** `shutdown()`, which with `untilSent` also waits for what is still sent after the timeout. */
+  private async _shutdown(timeout: number, untilSent: boolean): Promise<void> {
+    const startedAt = monotonicNow();
     this._releaseConsole?.();
     this._releaseConsole = undefined;
 
@@ -1183,20 +1191,23 @@ export class StructSDK {
     // the deadline timer is cancelled, and the runtime gives up ownership.
     let timedOut = false;
     let handle: ReturnType<typeof setTimeout> | undefined;
+    let cancelLimit: (() => void) | undefined;
     let result: "done" | "timeout" = "done";
     try {
       result = await new Promise<"done" | "timeout">((resolve) => {
+        const onDeadline = () => {
+          timedOut = true;
+          resolve("timeout");
+        };
         try {
-          handle = savedApply(savedSetTimeout, globalThis, [
-            () => {
-              timedOut = true;
-              resolve("timeout");
-            },
-            timeout,
-          ]) as ReturnType<typeof setTimeout>;
-          // Don't keep the event loop alive for this timer: once the flush resolves, the process
-          // is free to exit even though the timer hasn't fired.
-          (handle as { unref?: () => unknown }).unref?.();
+          if (untilSent) {
+            cancelLimit = limitLastSend(onDeadline, timeout, false);
+          } else {
+            handle = savedApply(savedSetTimeout, globalThis, [onDeadline, timeout]) as ReturnType<typeof setTimeout>;
+            // Don't keep the event loop alive for this timer: once the flush resolves, the process
+            // is free to exit even though the timer hasn't fired.
+            (handle as { unref?: () => unknown }).unref?.();
+          }
         } catch {
           // No deadline: the flush below still ends the wait.
         }
@@ -1206,6 +1217,7 @@ export class StructSDK {
           } catch {
             // Each step contains its own failure.
           }
+          shutdownSent(startedAt);
           resolve("done");
         })();
       });
@@ -1214,6 +1226,7 @@ export class StructSDK {
       // Observations runtime and the providers, reachable until it fires.
       try {
         if (handle !== undefined) savedApply(savedClearTimeout, globalThis, [handle]);
+        cancelLimit?.();
       } catch {
         // Saved at load; nothing more to do.
       }
@@ -1225,8 +1238,11 @@ export class StructSDK {
     }
 
     if (timedOut || result === "timeout") {
-      if (this._closeLogExports) safe(this._closeLogExports, "shutdown.logs", this._internalLogger);
-      if (this._closeSpanExports) safe(this._closeSpanExports, "shutdown.spans", this._internalLogger);
+      const closeExports = () => {
+        if (this._closeLogExports) safe(this._closeLogExports, "shutdown.logs", this._internalLogger);
+        if (this._closeSpanExports) safe(this._closeSpanExports, "shutdown.spans", this._internalLogger);
+      };
+      safe(() => limitLastSend(closeExports, 0, false, startedAt), "shutdown.limit", this._internalLogger);
       // DEBUG-only: atexit context is noisy enough; a WARN here would
       // clutter user stderr for a fault we already handled.
       this._internalLogger.debug(

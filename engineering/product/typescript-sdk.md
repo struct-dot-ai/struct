@@ -199,9 +199,17 @@ in that order. At the deadline, cancel the SDK's own pending span and log export
 queued sends, retries and direct or proxied connections. Do not start another wait or stop
 the application's providers. A `flush()` timeout still stops only the wait.
 
+If Struct has answered within the last three seconds, still return at the deadline but put the
+cancellation off: until Struct has been silent for three seconds, and at most until nine seconds
+after the call. An accepted export is an answer, and so is a refusal that asks for a retry within
+three seconds. A slow upload then loses less, and an app that exits by itself still ends before
+Docker's ten seconds. A timeout of more than nine seconds takes the place of the nine.
+
 See the test `hanging span exporter — returns within default 5s timeout`.
 
 Verified by: [shutdown.test.ts](../../sdks/node/test/fault-isolation/shutdown.test.ts)
+
+Verified by: [last-send.test.ts](../../sdks/node/test/last-send.test.ts)
 
 Verified by: [network-routing.test.ts](../../sdks/node/test/network-routing.test.ts)
 
@@ -380,11 +388,17 @@ Verified by: [tunnel and cancellation tests](../../sdks/node/test/tunnel.test.ts
 ## SDK-TS-32 — Factory batching and attempt limits
 
 Batch spans and logs with a queue of 10,000, a maximum batch of 100 and a 1,000 ms interval.
-At shutdown, send what `struct.init()` and the preloads still hold ten requests at a time. Put as many
-batches in a request as fit in 100 KiB, and double that size after each answer within a second, up
-to 1 MiB. Send a larger batch alone. A backlog then takes a few round trips instead of one for
-every 100 records. Starting at 100 KiB can reduce timeouts on slower connections; very slow uploads
-may still trigger retries and outlast the app's stop deadline.
+When the app stops, send what `struct.init()` and the preloads still hold with up to ten requests
+at a time for each exporter. Put as many batches in a request as fit in 100 KiB, and double that
+size after each quick answer, up to 1 MiB. Send a larger batch alone. A backlog then takes a few
+round trips instead of one for every 100 records.
+
+These requests share the connection to Struct. At first, start another one only while all exporters
+together have less than 256 KiB on the way. Each quick answer raises that limit by the size of its
+request. An exporter with nothing on the way may always send one request. An answer is quick when
+it takes at most half a second longer than the quickest so far. This helps the requests of a slow
+upload finish before their three-second timeout, and still sends more at once to a distant Struct.
+
 For each attempt, set the connected socket's inactivity timeout to the smaller of three seconds
 and the remaining export budget. Incoming data restarts the timer, so the attempt can last longer.
 

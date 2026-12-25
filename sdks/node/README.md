@@ -79,8 +79,9 @@ also warns when a custom ingest URL lacks an API URL or an unsigned ingest key
 prevents polling. These checks cannot establish the permissions of a signed key.
 
 CommonJS and ESM imports of this version share the preloaded `struct` instance.
-At natural exit, the preload gives conventional telemetry, SDK spans and logs,
-and buffered Observations up to two seconds in total to drain. Close application
+At natural exit, the preload sends what conventional telemetry, SDK spans and logs,
+and buffered Observations still hold. It stops after two seconds if Struct doesn't
+answer, and goes on for up to nine seconds while it does. Close application
 handles and let Node exit naturally to drain both pipelines. Calling
 `await struct.shutdown()` drains only SDK-owned telemetry. Calling
 `process.exit()` skips the conventional drain.
@@ -176,11 +177,15 @@ await struct.agent({ name: "checkout" }, async () => {
 await struct.shutdown();
 ```
 
-`struct.shutdown()` gives pending telemetry a final chance to reach Struct.
-When the timeout expires (5 seconds by default), the SDK cancels its own
-unfinished span and log exports and retries, whether direct or through a proxy.
-Unsent records can be lost. Use `struct.flush()` if the app will keep running:
-its timeout only stops waiting. Your app still owns any providers you supply.
+`struct.shutdown()` gives pending telemetry a final chance to reach Struct. It
+returns once everything is sent, or when its timeout expires (5 seconds by default).
+If Struct isn't answering by then, the SDK cancels its own unfinished span and log
+exports and retries, whether direct or through a proxy. While Struct answers, they
+go on for up to nine seconds after the call. Let Node exit by itself to give them
+that time: `process.exit()` ends them at once. If your platform waits longer, pass a
+longer timeout, such as `struct.shutdown(25_000)`. Unsent records can be lost. Use
+`struct.flush()` if the app will keep running: its timeout only stops waiting.
+Your app still owns any providers you supply.
 
 Unused AI libraries are not eagerly imported at `init()` time on Node versions with
 `module.registerHooks()` (Node 22.15+, 24+, 26+); opt out of all or individual AI
@@ -632,9 +637,11 @@ W3C trace context and baggage (the default), or `OTEL_PROPAGATORS=none`.
 telemetry setup or load it after your app starts. It refuses an already-registered
 OpenTelemetry owner, but cannot know what a later preload or application code will do.
 
-When Node's event loop empties naturally, the preload gives its providers up to
-two seconds to send queued records. The same budget applies to both pipelines
-together with `start`. The clock starts at `beforeExit`, not at the last request.
+When Node's event loop empties naturally, the preload sends the records its providers
+still hold. It stops after two seconds if Struct doesn't answer, and goes on for up to
+nine seconds while it does. Time that `struct.shutdown()` took before counts towards
+the nine seconds, but the preload always has its two. With `start`, both pipelines
+share this time. The clock starts at `beforeExit`, not at the last request.
 Open export sockets alone, export timers and retry delays don't keep Node running.
 Address lookup, connection setup and unfinished writes can delay `beforeExit`.
 Unsent records can be lost when the drain ends. The SDK does not intercept signals,

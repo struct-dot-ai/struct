@@ -16,6 +16,7 @@ import {
   EXPORT_QUEUE,
   limitConcurrentExports,
   MAX_CONCURRENT_EXPORTS,
+  resetOnTheWayForTests,
   sendAllAtShutdown,
   setBatchExportTimeoutForTests,
   type ExportQueue,
@@ -25,6 +26,7 @@ import { decodeLogs, decodeTraces, itemsOf, OtlpSink } from "./helpers/otlp-sink
 afterEach(() => {
   vi.useRealTimers();
   setBatchExportTimeoutForTests();
+  resetOnTheWayForTests();
   setGlobalErrorHandler(loggingErrorHandler());
 });
 
@@ -211,6 +213,7 @@ describe("struct.shutdown() with thousands of records waiting", () => {
 describe("the final send with all ten requests unanswered", () => {
   /** The log pipeline of `struct.init()`, with 13 batches waiting. Each fills a request of its own. */
   async function thirteenBatches(sink: OtlpSink) {
+    resetOnTheWayForTests(Infinity);
     const answers = upTo(MAX_CONCURRENT_EXPORTS).map(() => sink.hold("/v1/logs"));
     const exporter = buildLogExporter({ endpoint: sink.endpoint, ingestKey: "pk-test" }, { debug: () => undefined });
     const processor = sendAllAtShutdown(new BatchLogRecordProcessor({ exporter, ...BATCH_SETTINGS }), exporter);
@@ -288,24 +291,43 @@ describe("the final send's requests", () => {
   }
   const ten = (size: number) => Array.from({ length: MAX_CONCURRENT_EXPORTS }, () => size);
 
-  it("double after each answer within a second, from 100 KiB up to 1 MiB", async () => {
+  it("double after each quick answer, from 100 KiB up to 1 MiB", async () => {
     vi.useFakeTimers();
+    resetOnTheWayForTests(Infinity);
     const { sizes, answerAfter, finished } = finalSend(1_000, 25 * KIB);
     expect(sizes()).toEqual(ten(100 * KIB));
-    expect(answerAfter(999)).toEqual(ten(200 * KIB));
-    expect(answerAfter(999)).toEqual(ten(400 * KIB));
-    expect(answerAfter(999)).toEqual(ten(800 * KIB));
-    expect(answerAfter(999)).toEqual(ten(1_000 * KIB));
-    expect(answerAfter(999)).toEqual([]);
+    // The first answers are the quickest so far, however long they take.
+    expect(answerAfter(1_500)).toEqual(ten(200 * KIB));
+    expect(answerAfter(1_999)).toEqual(ten(400 * KIB));
+    expect(answerAfter(1_500)).toEqual(ten(800 * KIB));
+    expect(answerAfter(1_500)).toEqual(ten(1_000 * KIB));
+    expect(answerAfter(1_500)).toEqual([]);
     await finished;
   });
 
-  it("keep their size after a slower answer, and send a larger batch alone", () => {
+  it("keep their size after an answer half a second slower than the quickest, and send a larger batch alone", () => {
     vi.useFakeTimers();
-    const slow = finalSend(100, 25 * KIB);
-    expect(slow.answerAfter(1_000)).toEqual(ten(100 * KIB));
+    resetOnTheWayForTests(Infinity);
+    const slow = finalSend(1_000, 25 * KIB);
+    expect(slow.answerAfter(100)).toEqual(ten(200 * KIB));
+    expect(slow.answerAfter(600)).toEqual(ten(200 * KIB));
     const large = finalSend(20, 300 * KIB);
     expect(large.sizes()).toEqual(ten(300 * KIB));
-    expect(large.answerAfter(999)).toEqual(ten(300 * KIB));
+    expect(large.answerAfter(100)).toEqual(ten(300 * KIB));
+  });
+
+  it("of all exporters share a limit, which each quick answer raises by the size of its request", () => {
+    vi.useFakeTimers();
+    const requests = (count: number) => Array.from({ length: count }, () => 100 * KIB);
+    const logs = finalSend(100, 100 * KIB);
+    const spans = finalSend(100, 100 * KIB);
+    // Requests start while less than 256 KiB is on the way. An exporter with none always starts one.
+    expect(logs.sizes()).toEqual(requests(3));
+    expect(spans.sizes()).toEqual(requests(1));
+
+    // Three quick answers raise the limit to 556 KiB: five requests besides the spans' one.
+    expect(logs.answerAfter(100)).toEqual(requests(5));
+    // Slow answers leave it there.
+    expect(logs.answerAfter(600)).toEqual(requests(5));
   });
 });

@@ -61,6 +61,10 @@ export interface StructGlobalState {
   };
   contextStorage?: unknown;
   register?: { active: boolean; esmHook: boolean };
+  /** When Struct last answered an export, on the monotonic clock (`last-send.ts`). */
+  answeredAt?: number;
+  /** How long `struct.shutdown()` took to send everything, or to give up. */
+  shutdownMs?: number;
   nodeStart?: {
     sdk: unknown;
     version: string;

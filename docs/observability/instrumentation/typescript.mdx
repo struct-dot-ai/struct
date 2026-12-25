@@ -65,9 +65,9 @@ No build step or extra `struct.init()` call is needed. For custom ingest, set bo
 
 If your platform stops the app with SIGTERM, as Docker and Kubernetes do, add the handler from [Stop your app without losing data](#stop-your-app-without-losing-data). Without it, each stop loses the last data your app recorded.
 
-At natural exit, the combined preload gives its conventional providers, SDK spans and logs, and buffered Observations one shared two-second drain budget. Let Node exit naturally after closing application handles. `struct.shutdown()` drains SDK-owned telemetry only. `process.exit()` skips the natural exit drain.
+At natural exit, the combined preload sends what its conventional providers, SDK spans and logs, and buffered Observations still hold. It stops after two seconds if Struct doesn't answer, and goes on for up to nine seconds while it does. Let Node exit naturally after closing application handles. `struct.shutdown()` drains SDK-owned telemetry only. `process.exit()` skips the natural exit drain.
 
-For `start` and `register`, the two seconds begin at Node's `beforeExit` event. An open export socket, an export timer or a scheduled retry alone doesn't keep Node running. Address lookup, connection setup and writes the operating system hasn't finished can delay that event. The process can lose records still queued or in flight at the end of the drain. This doesn't shorten retry times while your app is running.
+For `start` and `register`, this time begins at Node's `beforeExit` event. If your app called `struct.shutdown()` first, the time that took counts towards the nine seconds, but the preload always has its two. An open export socket, an export timer or a scheduled retry alone doesn't keep Node running. Address lookup, connection setup and writes the operating system hasn't finished can delay that event. The process can lose records still queued or in flight at the end of the drain. This doesn't shorten retry times while your app is running.
 
 ### Custom initialization or an SDK without the combined preload
 
@@ -174,7 +174,7 @@ What `@struct-ai/sdk/register` sets up:
   - Pino 10 — exports existing Pino log records with trace IDs while keeping your configured Pino output intact.
   - Node runtime metrics — event-loop and garbage-collection metrics (exported every 60 seconds with delta temporality for counters and histograms).
 - **Configuration & isolation:** reads `STRUCT_INGEST_KEY`, `STRUCT_INGEST_URL` (defaults to Struct's ingest endpoint), `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_PROPAGATORS`, `OTEL_SDK_DISABLED=true`, and OpenTelemetry sampler variables. Sends OTLP/HTTP protobuf and ignores `OTEL_EXPORTER_OTLP_*`.
-- **Ownership & exit:** refuses to start if another setup already owns OpenTelemetry globals. Do not combine `@struct-ai/sdk/register` with another telemetry setup. On natural event-loop exit (`beforeExit`), gives providers up to 2 seconds to flush; does not intercept signals, `process.exit()`, or crashes. For AI instrumentation, call `struct.init()` early. Live Observations also require a load-time or build-time transform.
+- **Ownership & exit:** refuses to start if another setup already owns OpenTelemetry globals. Do not combine `@struct-ai/sdk/register` with another telemetry setup. On natural event-loop exit (`beforeExit`), sends what the providers still hold: for up to 2 seconds if Struct doesn't answer, and up to 9 while it does. Does not intercept signals, `process.exit()`, or crashes. For AI instrumentation, call `struct.init()` early. Live Observations also require a load-time or build-time transform.
 
 ### Capture plain console calls
 
@@ -516,7 +516,7 @@ What `struct.init()` creates and runs:
 3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, neither `serviceName` nor `environment` is an empty string (leaving one out doesn't stop Observations), an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread.
 4. **Manual scopes & explicit shutdown:** enables `struct.agent()` and `struct.tool()`. Starting in `0.5.3`, `struct.init()` installs **no** `beforeExit` or signal listeners — your application owns shutdown. Call `await struct.flush()` (default 2-second wait, never rejects, keeps the SDK running) before a serverless handler returns, or use Next.js `withStruct` + `enableRequestFlush` on Vercel. Call `await struct.shutdown()` (default `shutdownTimeoutMs`: `5000` ms) when the process is shutting down.
 
-   A `flush()` timeout only stops waiting. At the `shutdown()` deadline, Struct cancels its own unfinished span and log exports and retries, both direct and through a proxy. You can lose records that haven't reached Struct. Your application remains responsible for shutting down providers it supplies.
+   A `flush()` timeout only stops waiting. At the `shutdown()` deadline, the call returns. If Struct isn't answering, the SDK also cancels its own unfinished span and log exports and retries, both direct and through a proxy. While Struct answers, they go on for up to 9 seconds after the call, as long as your app lets Node exit by itself. You can lose records that haven't reached Struct. Your application remains responsible for shutting down providers it supplies.
 
 ### Disable AI auto-instrumentation
 
@@ -734,7 +734,13 @@ Use it instead of `app.enableShutdownHooks()`. That closes the app and then send
 - **Fastify:** call `app.close()` instead of `server.close()`, and use `app.server` in the two lines below the comment. Pass a `host` to `app.listen()`, such as `0.0.0.0` in a container. Without one, Fastify can start a second server that those lines don't reach.
 - **Your own OpenTelemetry setup:** also call its `sdk.shutdown()`, after `struct.shutdown()` if you use both. It sends what Struct's processors and metric reader hold.
 - **Start Node directly in a container.** In a Dockerfile, use `CMD ["node", "server.js"]`, not `CMD node server.js` or `npm start`. End a start script with `exec node server.js`. Otherwise the shell or npm gets the signal, and Node is killed before it has sent its data.
-- **Leave time for it.** Your platform's stop timeout has to cover your slowest request, your own cleanup and the time Struct needs to send what's left. The default is 10 seconds in Docker and 30 in Kubernetes. When Struct answers, sending usually takes a few seconds at most: under 4 in our tests, with 3,000 spans and 3,000 logs waiting and each reply taking 100 ms. When Struct can't be reached, there is no fixed limit. The app keeps trying: for up to about 15 seconds in our tests with little data waiting, and sometimes for over a minute with thousands of records. If your platform then force-kills the app, you lose only what couldn't be sent in time.
+- **Leave time for it.** Your platform's stop timeout has to cover your slowest request, your own cleanup and the time Struct needs to send what's left. The default is 10 seconds in Docker and 30 in Kubernetes. When Struct answers, sending usually takes a few seconds at most: under 4 in our tests, with 3,000 spans and 3,000 logs waiting and each reply taking 100 ms.
+
+  Starting in `0.5.7`, the SDK stops sending after 9 seconds at most, or 11 if you use both `struct.init()` and the `register` preload. That can be too short for a large backlog on a slow connection: an upload of 2 Mbit/s carries about 2 MB in 9 seconds, and the app loses what's left. When Struct can't be reached, the SDK gives up after 2 to 7 seconds, depending on your setup.
+
+  If your platform waits longer, as Kubernetes does, you can give `struct.shutdown()` more time. `await struct.shutdown(25_000)` sends for up to 25 seconds, and also keeps trying that long when Struct can't be reached. This covers only what `struct.shutdown()` sends: AI spans, and the SDK's own logs and Observations. The `start` and `register` preloads have no such setting for the rest.
+
+  Earlier versions have no fixed limit. When Struct can't be reached, the app keeps trying: for up to about 15 seconds in our tests with little data waiting, and sometimes for over a minute with thousands of records. If your platform then force-kills the app, you lose only what couldn't be sent in time.
 
 ### Self-hosted Next.js
 

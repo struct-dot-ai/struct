@@ -1,5 +1,4 @@
 import * as nodeModule from 'node:module';
-import { clearTimeout, setTimeout } from 'node:timers';
 import { context, metrics, propagation, ProxyTracerProvider, trace } from '@opentelemetry/api';
 import { logs } from '@opentelemetry/api-logs';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
@@ -37,6 +36,7 @@ import {
   type ExportQueue,
 } from './exporters.js';
 import { getGlobalState, peekNodeStart } from './global-state.js';
+import { limitLastSend, stopBegan } from './last-send.js';
 import {
   BatchLogRecordProcessor,
   BatchSpanProcessor,
@@ -281,7 +281,7 @@ function start(): void {
     if (process.env.STRUCT_CONSOLE_CAPTURE === 'true') releaseConsole = captureConsole(loggerProvider, false);
     process.once('beforeExit', () => {
       releaseConsole?.();
-      const timer = setTimeout(close, DRAIN_TIMEOUT_MS);
+      const cancelLimit = limitLastSend(close, DRAIN_TIMEOUT_MS, true, stopBegan());
       // Only the explicit combined entry owns an SDK. Drain it alongside
       // conventional telemetry, including the last compact capture. Both
       // pipelines share this timer and the same hard transport cutoff.
@@ -289,7 +289,7 @@ function start(): void {
       const pending: Promise<unknown>[] = [shutdown()];
       if (sdk) pending.push(Promise.resolve().then(() => sdk.shutdown(DRAIN_TIMEOUT_MS)));
       void Promise.allSettled(pending).then(() => {
-        clearTimeout(timer);
+        cancelLimit();
         close();
       });
     });

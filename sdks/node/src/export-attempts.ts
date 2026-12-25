@@ -12,6 +12,7 @@
  * hears nothing for that long ends, while one whose answer trickles in can last longer.
  */
 
+import { structAnswered } from "./last-send.js";
 import { untraced } from "./untraced.js";
 
 /** How long an attempt waits without data from ingest. Ingest normally answers in milliseconds. */
@@ -96,11 +97,13 @@ class AttemptTimeoutTransport implements ExporterTransport {
       // Node reads a timeout of 0 as none, so an attempt with nothing left is not sent.
       return Promise.resolve({ status: "retryable", error: new Error("Export budget used up") });
     }
-    return untraced(() => this._transport.send(data, Math.min(EXPORT_ATTEMPT_TIMEOUT_MS, left)), this._debug).then((response) =>
-      this._closed && response.status === "retryable"
+    return untraced(() => this._transport.send(data, Math.min(EXPORT_ATTEMPT_TIMEOUT_MS, left)), this._debug).then((response) => {
+      if (response.status === "success") structAnswered();
+      else if (response.status === "retryable" && response.retryInMillis !== undefined) structAnswered(response.retryInMillis);
+      return this._closed && response.status === "retryable"
         ? { status: "failure" as const, error: response.error ?? new Error("Struct's exporter is shut down") }
-        : response
-    );
+        : response;
+    });
   }
 
   shutdown(): void {
