@@ -20,7 +20,7 @@ The same goes for `nextCommand` and `browseCommand` from `struct notion pages`, 
 
 ## 7.0.0 — December 19, 2026
 
-Published to npm under the `candidate` tag. Check `struct --version` before using CLI 7 commands.
+CLI 7 is now the default on npm, so `npm install -g @struct-ai/cli@latest` installs it. To stay on 6.1.0, run `npm install -g @struct-ai/cli@6.1.0`.
 
 **Breaking change in CLI 7.0.0.** Agent commands move under `struct agent`. Update scripts before upgrading. The [migration table](/reference/cli#agent-command-paths) lists every prefix. Use `struct connect <provider>` for integrations. For MCP setup, replace bare `struct connect` and `struct connect --agent` with [`struct mcp install` or `struct mcp url`](/reference/cli-connections#three-different-mcp-uses).
 

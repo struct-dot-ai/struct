@@ -1,11 +1,15 @@
 ---
 title: 'Overview and installation'
-description: 'Install the Struct CLI for Cloud and compare CLI 6.1.0 with the server profiles and self-hosted commands in 7.0.0.'
+description: 'Install the Struct CLI, choose Struct Cloud or your own server, and update scripts written for CLI 6.1.0.'
 ---
 
 import { SetupPrompt } from '/snippets/setup-prompt.mdx';
 
 Use the Struct CLI to inspect and configure a Struct Cloud workspace. For your own server, see [self-hosted CLI access](/self-hosting/quick-start#optional-cli-access).
+
+**Have scripts written for CLI 6.1.0?** CLI 7 is now the default on npm. It renames the Agent commands, and the old names no longer work. Look up the new names in the [table of old and new commands](/reference/cli#agent-command-paths), or stay on the old version with `npm install -g @struct-ai/cli@6.1.0`.
+
+**Does your network allow only certain addresses?** For Struct Cloud, CLI 7 connects to `https://api.struct.ai` and `https://obs-api.struct.ai`. Allow both, for example in a CI runner or an agent's sandbox. CLI 6.1.0 uses only the first.
 
 <Visibility for="humans">
 <div className="struct-human-content">
@@ -37,14 +41,15 @@ struct --help
 
 Or run without installing: `npx @struct-ai/cli@latest <command>`.
 
-These guides are written for CLI **6.1.0** unless marked otherwise. The new-workspace commands need **2.5.0 or newer**, 3.0.0 changed the `struct skills search` output, query-language telemetry commands need **5.1.0 or newer**, `struct telemetry log <id>` and `collector`/`scrape-endpoints`/`phone-numbers` need **6.0.0 or newer**, and `quickstart`, `docs`, `synthetic-monitors`, `dashboards`, `search`, `artifacts create|append` and `telemetry query --all` need **6.1.0 or newer** (see [CLI releases](/changelog/cli)). Server activation, permissions and feature availability still apply after installation.
+These guides are written for CLI **7**. Use `struct agent --help` for Agent commands. The examples below use Cloud unless marked self-hosted.
 
-CLI **7.0.0** is published on npm under `candidate`, while `latest` selects **6.1.0**. To use server profiles or self-hosted commands, install `npm install -g @struct-ai/cli@7.0.0` and check `struct --version`. Review the breaking Agent command changes before upgrading. The examples below use Cloud unless marked self-hosted.
+If you use an older version, check what it supports. The new-workspace commands need **2.5.0 or newer**, 3.0.0 changed the output of skill searches, query-language telemetry commands need **5.1.0 or newer**, `struct telemetry log <id>` and `collector`/`scrape-endpoints`/`phone-numbers` need **6.0.0 or newer**, `quickstart`, `docs`, `synthetic-monitors`, `dashboards`, `search`, `telemetry query --all` and saving your own reports need **6.1.0 or newer**, and `struct agent`, server profiles and self-hosted commands need **7.0.0 or newer** (see [CLI releases](/changelog/cli)). Server activation, permissions and feature availability still apply after installation.
+
+</div>
 
 ## Agent command paths
 
-In Cloud mode, check `struct --help` for the `agent` command. If your version does not list it, use the
-previous paths in the guides below. In CLI 7.0.0, use only the new paths. Keep the same arguments and flags when updating scripts.
+CLI 7 moved the Agent commands under `struct agent`, and the old names no longer work. Change the prefix in your scripts and keep the same arguments and flags.
 
 | CLI 6.1.0 prefix | CLI 7.0.0 prefix |
 | --- | --- |
@@ -60,6 +65,17 @@ previous paths in the guides below. In CLI 7.0.0, use only the new paths. Keep t
 
 For example, `struct automonitors channels list` becomes `struct agent jobs triage channels list`.
 `struct connect <provider>`, `struct connections` and individual integrations keep their current names. Replace the deprecated bare `struct connect` and `struct connect --agent` with the [MCP setup commands](/reference/cli-connections#three-different-mcp-uses).
+
+To keep the old names, stay on CLI 6.1.0. Name the version wherever a script installs or runs the CLI, for example in CI:
+
+```bash
+npm install -g @struct-ai/cli@6.1.0
+npx @struct-ai/cli@6.1.0 whoami
+```
+
+On 6.1.0, use the old names wherever these guides show a CLI 7 path. `struct settings observability`, `struct observations on` and `struct observations off` have no replacement, and they no longer work on 6.1.0 either. See [CLI releases](/changelog/cli) for the other changes in CLI 7.
+
+<div className="struct-agent-content">
 
 ## Commands
 

@@ -117,6 +117,8 @@ then clear the line. A dash means the server doesn't report the expectation.
 
 ## Moving to CLI 7
 
+CLI 7 is the default on npm. The Agent commands moved under `struct agent`, and the old names no longer work: `struct triage`, for example, is now `struct agent jobs triage`. Look up the others in the [table of old and new commands](https://docs.struct.ai/reference/cli#agent-command-paths), or stay on the old version with `npm install -g @struct-ai/cli@6.1.0`.
+
 For MCP setup, replace bare `struct connect` or `struct connect --agent claude_code` with `struct mcp install --client claude --print`. Replace `struct connect --agent cursor` with `struct mcp install --client cursor --print`. Omit `--print` to apply the configuration. Replace `struct connect --agent other_mcp` with `struct mcp url` and enter the URL in your client. Use `struct connect <provider>` for Cloud integrations.
 
 If you previously saved a single server key in `~/.struct/key.json`, sign in again with a named profile using the self-hosted login command above. CLI 7 leaves that file untouched and never reads it.
