@@ -24,7 +24,7 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 import atexit
 import logging
 import threading
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Optional
 
 import pytest
 from opentelemetry.sdk.metrics import MeterProvider
@@ -105,30 +105,27 @@ def real_otlp_export(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture()
-def failing_log_handler(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., None]]:
+def failing_log_handler(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest
+) -> Callable[..., None]:
     """Call it to give a logger (the root one for None) a log handler of the app's own that raises
     on every record from ``level`` up. The logger is as it was again after the test."""
     from opentelemetry.sdk._shared_internal import DuplicateFilter
-
-    # OpenTelemetry drops a message that repeats its last one within 20 s: an earlier test could
-    # keep the one a test is about from ever reaching the handler.
-    monkeypatch.setattr(DuplicateFilter, "filter", lambda self, record: True)
-    added: list[tuple[logging.Logger, int, logging.Handler]] = []
 
     def add(name: Optional[str], level: int = logging.DEBUG, error: type[BaseException] = RuntimeError) -> None:
         class Failing(logging.Handler):
             def emit(self, record: logging.LogRecord) -> None:
                 raise error("the app's log handler failed")
 
+        # OpenTelemetry drops a message that repeats its last one within 20 s: an earlier test could
+        # keep the one a test is about from ever reaching the handler.
+        monkeypatch.setattr(DuplicateFilter, "filter", lambda self, record: True)
         target, handler = logging.getLogger(name), Failing()
-        added.append((target, target.level, handler))
         target.addHandler(handler)
-        target.setLevel(level)
+        request.addfinalizer(lambda: target.removeHandler(handler))
+        caplog.set_level(level, logger=name)
 
-    yield add
-    for target, level, handler in reversed(added):
-        target.removeHandler(handler)
-        target.setLevel(level)
+    return add
 
 
 @pytest.fixture(autouse=True)

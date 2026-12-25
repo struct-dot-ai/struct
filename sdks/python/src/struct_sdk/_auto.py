@@ -55,6 +55,7 @@ from struct_sdk.core import (
     _new_metric_reader,
     _safe,
     _span_processor,
+    _struct_export_scope,
     _suppressed,
 )
 
@@ -656,7 +657,8 @@ def _after_ddtrace_patches(run: Callable[[], None], *, site: str, cancelled: Cal
 
         def deferred() -> None:
             if not cancelled():
-                run()
+                with _struct_export_scope(host_records=True):  # The start's own scope has ended.
+                    run()
 
         # Inside ddtrace's bootstrap nothing may escape: not a BaseException, nor a failing log handler.
         register(lambda: _contain_logged(deferred, site=site))

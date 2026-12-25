@@ -143,22 +143,18 @@ def _overfill(signal: str, lost: int) -> tuple[Any, Any]:
 
 
 @pytest.mark.parametrize("signal", ["span", "log"])
-def test_a_full_queue_is_reported_once_and_not_for_each_lost_record(
-    signal: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_a_full_queue_is_reported_once_and_a_log_handler_that_raises_on_that_never_fails_the_apps_own_call(
+    signal: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    failing_log_handler: Callable[..., None],
 ) -> None:
-    """OpenTelemetry drops a report that repeats its last one within 20 s."""
+    """The report is written while the app ends a span or logs a line. OpenTelemetry drops one that
+    repeats its last one within 20 s."""
     now = {"span": 1e10, "log": 2e10}[signal]  # Long after what another test had reported.
     monkeypatch.setattr(time, "time", lambda: now)
     caplog.set_level(logging.DEBUG)
     _overfill(signal, lost=50)
     assert sum("full" in r.getMessage().lower() for r in caplog.records) == 1
 
-
-@pytest.mark.parametrize("signal", ["span", "log"])
-def test_a_log_handler_that_raises_on_those_reports_never_fails_the_apps_own_call(
-    signal: str, failing_log_handler: Callable[..., None]
-) -> None:
-    """They are written while the app ends a span or logs a line."""
     failing_log_handler("struct_sdk")
     callback, exporter = _overfill(signal, lost=2)
     callback(_record(signal))

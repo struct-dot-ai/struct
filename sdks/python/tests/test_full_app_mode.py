@@ -55,6 +55,7 @@ import uuid
 import warnings
 from importlib.metadata import entry_points
 from typing import Any, AsyncIterator, Callable, Optional, Sequence
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -3371,10 +3372,12 @@ def test_copy_ddtrace_otel_sends_struct_a_copy_and_the_argument_wins(
     assert _copied(captured) == (copies, copies)
 
 
+@pytest.mark.parametrize("ddtrace_run", [False, True])
 def test_a_library_is_instrumented_although_a_log_handler_raises_on_its_instrumentors_warning(
-    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None], ddtrace_run: bool
 ) -> None:
-    """The instrumentor's module makes its logger while Struct loads it, during init()."""
+    """The instrumentor's module makes its logger while Struct loads it: during init() or, inside
+    ddtrace-run's bootstrap, after it. ddtrace's own steps there aren't Struct's to contain."""
     on: list[bool] = []
 
     class Instrumentor:
@@ -3392,10 +3395,36 @@ def test_a_library_is_instrumented_although_a_log_handler_raises_on_its_instrume
     monkeypatch.setattr(_auto, "_instrumentor_entry_points", lambda: [entry_point])
     monkeypatch.setattr("opentelemetry.instrumentation.dependencies.get_dist_dependency_conflicts", lambda dist: None)
     failing_log_handler(None, level=logging.WARNING)
+    if ddtrace_run:
+        finish_bootstrap = _ddtrace_bootstrapping(monkeypatch, set())
 
     _init(sdk, auto_instrument=True)
+    if ddtrace_run:
+        preload: Any = sys.modules["ddtrace.bootstrap.preload"]
+        preload.register_post_preload(lambda: Instrumentor.logger.warning("a later step of ddtrace's"))
+        with pytest.raises(RuntimeError, match="the app's log handler failed"):
+            finish_bootstrap()
 
     assert on == [True]
+
+
+def test_shutdown_sends_the_last_logs_and_spans_although_metrics_and_the_log_handler_fail(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
+) -> None:
+    """Metrics shut down first, and Struct reports their failure to the app's handler."""
+    _init(sdk)
+    logging.getLogger("app").warning("the last line")
+    trace.get_tracer("app").start_span("the last work").end()
+    providers = (sdk._meter_provider, sdk._logger_provider, sdk._tracer_provider)
+    shutdowns = [Mock(side_effect=RuntimeError("a reader failed")), *(Mock(wraps=each.shutdown) for each in providers[1:])]
+    for provider, shutdown in zip(providers, shutdowns):
+        monkeypatch.setattr(provider, "shutdown", shutdown)
+    failing_log_handler("struct_sdk")
+
+    sdk.shutdown()
+
+    assert [shutdown.call_count for shutdown in shutdowns] == [1, 1, 1]
+    assert ([r.body for r in captured.log_records()], captured.span_names()) == (["the last line"], ["the last work"])
 
 
 def test_copy_ddtrace_otel_is_kept_until_a_deferred_start(
