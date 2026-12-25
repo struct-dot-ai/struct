@@ -223,7 +223,7 @@ function parseObservationGuide(silDocMarkdown) {
 function forVersionSeven(markdown) {
   return markdown
     .replace(
-      /^These guides are written for CLI \*\*6\.1\.0[\s\S]*?(?=^## )/m,
+      /^These guides are written for CLI \*\*7\*\*[\s\S]*?(?=^## )/m,
       'These guides describe Struct CLI 7.0.1. Use `struct agent --help` for Agent commands.\n\n'
     )
     .replace(/^## (?:Agent command paths|Choose the command path).*\n[\s\S]*?(?=^## )/m, '')
@@ -281,7 +281,7 @@ function bundle(topics, selfHosted) {
     const source = readFileSync(resolve(root, file), 'utf8');
     const parsed = mdxToAgentMarkdown(
       file.startsWith('self-hosting/') ? resolveGuideLinks(source, file) : source,
-      pathToTopic,
+      new Map([...pathToTopic].filter(([, other]) => other !== topic)),
       selfHosted ? 'struct --mode self-hosted docs' : 'struct docs'
     );
     let markdown = forVersionSeven(parsed.markdown);

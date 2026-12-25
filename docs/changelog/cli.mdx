@@ -3,9 +3,9 @@ title: 'CLI releases'
 description: 'CLI 7.0.0 migration notes and release history for CLI 6.1.0 and earlier.'
 ---
 
-## 7.0.1
+## 7.0.1 — December 26, 2026
 
-This release fixes CLI 7. It adds no commands or flags and removes none. Install it with `npm install -g @struct-ai/cli@7.0.1`.
+This release has fixes and clearer output. No command or flag was added or removed. Install it with `npm install -g @struct-ai/cli@7.0.1`.
 
 **Check scripts that run a command from `--json` output.** `struct observations publish` and `struct observations stop` return the command that checks the result, as a list of words in `verification.argv`. If you use a saved profile, your own server or a custom address, that list now names it, as in `struct --profile work observations verify …`. Run it as given. If your script adds a `--profile`, `--mode` or `--server` that the list already has, the CLI stops with exit code 2. If it picks out words by their position, it needs a change too.
 

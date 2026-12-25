@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
@@ -216,6 +217,19 @@ test('bundled guides use current commands and public examples', async () => {
     for (const { text } of Object.values(observationGuide.examples)) {
       const json = /```json\n([\s\S]+?)\n```/.exec(text);
       assert.equal(JSON.parse(json[1]).version, '0.1.0');
+    }
+  }
+});
+
+test('the CLI guide names its own version, and no guide sends readers to itself', async () => {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  for (const kind of ['bundled', 'core']) {
+    const { default: { docs } } = await import('../dist/generated/' + kind + '-docs.js');
+    for (const { topic, markdown } of docs) {
+      assert.ok(!markdown.includes(` docs ${topic}\`)`), topic);
+      if (topic !== 'cli') continue;
+      const intro = `These guides describe Struct CLI ${version}. Use \`struct agent --help\` for Agent commands.\n\n## `;
+      assert.ok(markdown.includes(intro));
     }
   }
 });
