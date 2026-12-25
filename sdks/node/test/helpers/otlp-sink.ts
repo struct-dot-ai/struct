@@ -30,8 +30,6 @@ export class OtlpSink {
   private readonly waiters: Array<() => void> = [];
   private readonly holds: Array<{ path: string; released: Promise<void> }> = [];
   private readonly delays = new Map<string, number>();
-  /** Actions for one path alone: answered in turn, the last one for good. */
-  readonly scripts = new Map<string, string[]>();
   /** Trickling responses whose connection has closed. */
   closedTrickles = 0;
 
@@ -111,8 +109,7 @@ export class OtlpSink {
     const request: SinkRequest = { path, headers, body, at: performance.now() / 1000 };
     this.requests.push(request);
     for (const wake of this.waiters.splice(0)) wake();
-    const script = this.scripts.get(path) ?? [];
-    const action = (script.length > 1 ? script.shift() : script[0]) ?? this.actions.shift() ?? this.then;
+    const action = this.actions.shift() ?? this.then;
     if (action === "reset" || action === "trickle") {
       res.socket!.once("close", () => { request.socketClosedAt = performance.now() / 1000; });
     }
