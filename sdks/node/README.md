@@ -446,7 +446,7 @@ then ends right away, and the model stops writing an answer nobody reads.
 
 Starting in `0.5.7`, the span also ends if your code only stops reading. It ends at
 its last piece, but Struct gets it once Node has cleared the stream from memory.
-That can take minutes.
+That can take minutes, or longer in an app with little traffic.
 
 #### Vercel AI SDK
 
