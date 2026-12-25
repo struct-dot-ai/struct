@@ -478,25 +478,22 @@ result = await registry[block.name](**block.input)   # arguments + result captur
 `anthropic.Anthropic`, `anthropic.AsyncAnthropic`, and the bedrock/vertex
 clients are all auto-instrumented for chat spans.
 
-From version 1.14.0 the `anthropic` package also makes its own OpenTelemetry
-span for each API call. In [full-app mode](#full-app-mode) Struct receives it
-next to the `chat` span from Struct or a framework, and counts the call once:
-only one of the two has the operation, provider, model and token fields. That
-is the `chat` span, unless it ends before the token counts are known, for
-example when your app reads a streamed raw response later. So find model calls
-by `gen_ai.operation.name = 'chat'`, not by span name. Your other OpenTelemetry
-exporters receive both spans as they were made. A call Struct doesn't trace,
-such as `messages.parse()`, arrives as the package's `anthropic.messages.create`
-span with all of its fields.
+From version 1.14.0 the `anthropic` package also makes its own OpenTelemetry span for each API
+call. In [full-app mode](#full-app-mode) Struct receives it next to the `chat` span from Struct
+or a framework, and counts the call once: only one of the two has the operation, provider, model
+and token fields. That is the `chat` span, unless it ends before the token counts are known, for
+example when your app reads a streamed raw response later. So find model calls by
+`gen_ai.operation.name = 'chat'`, not by span name. Your other OpenTelemetry exporters receive
+both spans as they were made. A call Struct doesn't trace, such as `messages.parse()`, arrives as
+the package's `anthropic.messages.create` span with all of its fields.
 
-If the process is killed when only one of the two spans has ended, that call
-isn't counted. Inside `with client.messages.stream(...)`, for example, the
-package's span ends with the answer and the `chat` span with the block.
+A call isn't counted if the process is killed when only one of its two spans has ended, for
+example inside a `with client.messages.stream(...)` block whose answer is complete. The same can
+happen if the app shuts down just as the second one ends.
 
-Google ADK and Strands Agents make a span of their own for each call as well,
-so calls through them still count twice. So do calls through a custom LangChain
-model that doesn't name the model it calls, as `model` or `model_name` in its
-`_identifying_params`.
+Google ADK and Strands Agents make a span of their own for each call as well, so calls through
+them still count twice. So do calls through a custom LangChain model that doesn't name the model
+it calls, as `model` or `model_name` in its `_identifying_params`.
 
 #### MCP
 
@@ -587,7 +584,8 @@ unfinished LangChain call. `asyncio.gather`, `asyncio.to_thread` and, before Pyt
 to any new thread. This happens between the pieces of a streamed answer, in callbacks that
 set `run_inline` and, on threads, in callbacks of a sync method such as `invoke`. Calls from
 other callbacks, and on threads without that context, have a span. A LangChain call stays
-unfinished if a callback refuses it or, before `langchain-core` 1.9.2, if it is cancelled.
+unfinished until your app lets go of the error if a callback refuses it or, before
+`langchain-core` 1.9.2, if it is cancelled. LangSmith's tracer keeps a refused call open.
 
 Two kinds of custom LangChain model can have more than one span for a call, and
 their tokens can count twice:

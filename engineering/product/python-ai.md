@@ -82,6 +82,10 @@ counts as the model's until that call ends. Without that context, it is the appl
 runs an async call's callbacks in tasks of their own, unless they set `run_inline`. Requests from
 those tasks, and from what they start, are the application's too.
 
+LangChain doesn't report the end of a call that a callback refused or, before 1.9.2, one that was
+cancelled. Such a call is over once the application has let go of its error, unless a tracer keeps the
+ID of a refused one, as LangSmith's does.
+
 An async call to a text-only model can also have a provider span, the only one with its tokens.
 
 Two kinds of custom model are exceptions. Some of their requests have spans of their own, and tokens
@@ -606,10 +610,11 @@ From 1.14.0 the `anthropic` package makes its own span for each API call. When a
 Struct or a framework covers the call, send Struct both spans, each when it ends and under its own
 ID. Only one keeps the labels that count a model call: `gen_ai.operation.name`,
 `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`. That is
-the `chat` span, with the package's token counts if that span ended first. If the `chat` span ends
-first, with no token counts or with counts that leave this answer out, the package's span keeps the
-labels and gets the `chat` span's session. Each failed try of a pydantic-ai fallback model counts as a
-call of its own, on the package's span. The application's other exporters receive every span unchanged.
+the `chat` span, with the package's token counts if that span ended first. Several requests under one
+`chat` span are one call with their tokens added, but each failed try of a pydantic-ai fallback model
+is a call of its own, on the package's span. If the `chat` span ends first, the package's span keeps
+the labels only for the tokens that the `chat` span's counts leave out, and gets its session. The
+application's other exporters receive every span unchanged.
 
 A framework's `chat` span covers only the requests that the framework makes, not the application's own
 between the pieces of a stream. A call that no `chat` span covers keeps the package's span as it is.
@@ -620,8 +625,9 @@ Each prompt of a LangChain batch gets the token counts of its own request. If no
 prompt a request is for, the `chat` spans keep the counts that LangChain reports.
 
 Neither span waits for the other. At shutdown, an open span whose other span was already sent goes out
-as it is, because it may be the one that keeps the labels. If the process is killed instead, the call
-isn't counted. A fault in the pairing sends both unchanged.
+as it is, because it may be the one that keeps the labels. A call can still be missing from the counts:
+if the process is killed between the two ends, or if the second span ends during the shutdown. A span
+whose pairing fails goes out unchanged.
 
 See the test `test_every_form_of_call_counts_once`.
 

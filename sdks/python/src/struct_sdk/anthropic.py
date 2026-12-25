@@ -878,8 +878,7 @@ async def _finish_stream_span_async(
 
 
 def _own_request(span: trace.Span) -> Any:
-    """Name ``span`` as the owner of the request that a stream manager sends on enter, without
-    making it the current span. Undo with ``reset_genai``."""
+    """Name ``span`` as the owner of the request that a stream manager sends on enter."""
     window: list[Any] = []
     _contain(lambda: window.append(suppress_genai_token(owner=span)), "anthropic.stream.own_request")
     return window[0] if window else None

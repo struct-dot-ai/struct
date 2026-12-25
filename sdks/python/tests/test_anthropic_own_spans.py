@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import inspect
 import itertools
@@ -17,175 +18,145 @@ import os
 import sys
 import threading
 import weakref
-from typing import Any, Callable, ClassVar, Iterator, NamedTuple, Sequence
+from typing import Any, Callable, ClassVar, Iterator, Sequence, cast
+from unittest import mock
 
 import anthropic
-import httpx
 import pytest
 from anthropic import _base_client
 from anthropic.resources.beta.messages import messages as beta_messages
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import Decision, StaticSampler
 from opentelemetry.trace import StatusCode
 
 from struct_sdk import _anthropic_spans, core
 from struct_sdk import anthropic as struct_anthropic
+from struct_sdk._anthropic_spans import _scope
 from struct_sdk._genai_content import AG2_SCOPE
-from struct_sdk.core import StructSDK, _patched_integrations
 from struct_sdk.pydantic_ai import _GuardedTracer
 
 PACKAGE = pytest.importorskip("anthropic._tracing", reason="this release makes no spans").INSTRUMENTATION_SCOPE
 
-# Anthropic 2.x uses httpx2; older releases use httpx.
-native_http: Any = getattr(_base_client, "httpx2", httpx)
+http: Any = getattr(_base_client, "httpx2", None) or _base_client.httpx  # 2.x uses httpx2
 
-_Do = Callable[[Any], Any]
-_Connect = Callable[..., Any]
-STRUCT = "struct-sdk-anthropic"
-MODEL = "claude-sonnet-5"
+_Do = Callable[..., Any]
+STRUCT, MODEL = "struct-sdk-anthropic", "claude-sonnet-5"
 CALL: dict[str, Any] = {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
 CHAT = {"gen_ai.operation.name": "chat", "gen_ai.request.model": MODEL}
+FALLBACK = {"gen_ai.request.model": f"fallback:refused,refused-too,{MODEL},other-model"}  # as pydantic-ai has it until one answers
 VERTEX: dict[str, Any] = {"region": "us-east5", "project_id": "test", "access_token": "test-not-real"}
 LABELS = {"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"}
 USAGE = {"input_tokens": 20, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40, "output_tokens": 7}
 INPUT, OUTPUT = "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"
-TOKENS = {
-    INPUT: 360, OUTPUT: 7,
-    "gen_ai.usage.cache_read.input_tokens": 300, "gen_ai.usage.cache_creation.input_tokens": 40,
+TOKENS = {INPUT: 360, OUTPUT: 7, "gen_ai.usage.cache_read.input_tokens": 300, "gen_ai.usage.cache_creation.input_tokens": 40}
+MESSAGE: dict[str, Any] = {
+    "id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "usage": USAGE,
+    "content": [{"type": "text", "text": "7"}], "stop_reason": "end_turn", "stop_sequence": None,
 }
 
 
-def _message(**changes: Any) -> dict[str, Any]:
-    return {
-        "id": "msg_1", "type": "message", "role": "assistant", "model": MODEL,
-        "content": [{"type": "text", "text": "7"}], "stop_reason": "end_turn", "stop_sequence": None,
-        "usage": USAGE, **changes,
-    }
-
-
-# As the API's documentation shows a stream: its last count has output tokens only.
-EVENTS: list[dict[str, Any]] = [
-    {"type": "message_start", "message": _message(content=[], stop_reason=None, usage={**USAGE, "output_tokens": 1})},
-    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "7"}},
-    {"type": "content_block_stop", "index": 0},
-    {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 7}},
-    {"type": "message_stop"},
-]
-FAILS_PARTWAY = [*EVENTS[:3], {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}]
-
-
-def _stream(events: Sequence[dict[str, Any]] = EVENTS) -> Any:
-    """With ``stream=`` the body is still on the connection when the call returns."""
+def _stream(usage: dict[str, int], model: str) -> Any:
+    """Its last count has output tokens only. The body is still on the connection when the call returns."""
+    events: list[dict[str, Any]] = [
+        {"type": "message_start", "message": {**MESSAGE, "content": [], "stop_reason": None, "usage": {**usage, "output_tokens": 1}}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 7}},
+        {"type": "message_stop"},
+    ]
+    if model in ("cut-short", "failing"):
+        events = [events[0], {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}][: 1 + (model == "failing")]
     body = b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
-    return native_http.Response(200, headers={"content-type": "text/event-stream"}, stream=native_http.ByteStream(body))
+    return http.Response(200, headers={"content-type": "text/event-stream"}, stream=http.ByteStream(body))
 
 
 def _answer(request: Any) -> Any:
-    """What the API answers, inside the span an HTTP client's instrumentation makes."""
+    """What the API answers, inside a span of an HTTP client's own. A prompt can be the number of its tokens."""
     with trace.get_tracer("http").start_as_current_span("POST"):
         body = json.loads(request.content)
-        if "refused" in body.get("model", ""):
-            error = {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}
-            return native_http.Response(400, json=error)
-        return _stream() if body.get("stream") else native_http.Response(200, json=_message())
+        model, prompt = body.get("model", ""), body["messages"][0]["content"]
+        usage = {"input_tokens": int(prompt), "output_tokens": 7} if prompt.isdigit() else USAGE
+        if "refused" in model:
+            return http.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})
+        return _stream(usage, model) if body.get("stream") else http.Response(200, json={**MESSAGE, "usage": usage})
 
 
 def _client(answer: _Do = _answer, kind: Any = anthropic.Anthropic, **options: Any) -> Any:
-    http = native_http.AsyncClient if kind.__name__.startswith("Async") else native_http.Client
-    if "region" not in options:
-        options["api_key"] = "test-not-real"
-    return kind(max_retries=0, http_client=http(transport=native_http.MockTransport(answer)), **options)
-
-
-class _Backends(NamedTuple):
-    """What each of an app's two backends received: the host's own, and Struct."""
-
-    sdk: Any
-    host: Callable[[], Sequence[ReadableSpan]]
-    struct: Callable[[], list[ReadableSpan]]
-
-
-@pytest.fixture()
-def connect(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Connect]:
-    """Starts Struct in an app, with a backend of its own unless ``host=False``."""
-
-    def start(host: bool = True) -> _Backends:
-        received: list[ReadableSpan] = []
-        monkeypatch.setattr(
-            core.OTLPSpanExporter, "export", lambda self, spans, *a, **k: received.extend(spans) or SpanExportResult.SUCCESS
-        )
-        exporter = InMemorySpanExporter()
-        if host:
-            provider = TracerProvider()
-            provider.add_span_processor(SimpleSpanProcessor(exporter))
-            trace.set_tracer_provider(provider)
-        sdk: Any = StructSDK()
-        sdk.init(ingest_key="pk-test", service_name="t", endpoint="http://localhost:4318", observations=False)
-
-        def struct() -> list[ReadableSpan]:
-            for pipeline in (*sdk._full_app.host_processors, sdk._tracer_provider):
-                pipeline.force_flush()
-            return received
-
-        return _Backends(sdk, exporter.get_finished_spans, struct)
-
-    def unpatch() -> None:
-        struct_anthropic.unpatch()
-        _patched_integrations.clear()
-
-    # unpatch() leaves the beta classes, whose patch would keep an earlier test's tracer.
-    for cls in (beta_messages.Messages, beta_messages.AsyncMessages):
-        for name in ("create", "stream"):
-            method = getattr(cls, name)
-            monkeypatch.setattr(cls, name, getattr(method, "__struct_original__", method))
-    unpatch()
-    yield start
-    unpatch()
-
-
-@pytest.fixture()
-def backends(connect: _Connect) -> _Backends:
-    return connect()
+    client = http.AsyncClient if kind.__name__.startswith("Async") else http.Client
+    options = options or {"api_key": "test-not-real"}
+    return kind(max_retries=0, http_client=client(transport=http.MockTransport(answer)), **options)
 
 
 def _calls(spans: Sequence[ReadableSpan]) -> list[ReadableSpan]:
     return [span for span in spans if (span.attributes or {}).get("gen_ai.operation.name") == "chat"]
 
 
-def _scope(span: ReadableSpan) -> str:
-    return span.instrumentation_scope.name if span.instrumentation_scope else ""
-
-
 def _tokens(span: ReadableSpan) -> dict[str, Any]:
     return {key: value for key, value in (span.attributes or {}).items() if key in TOKENS}
 
 
-def _counted(backends: _Backends) -> list[tuple[str, Any, Any]]:
-    """The scope, input tokens and output tokens of each span that Struct counts."""
-    return [(_scope(span), _tokens(span).get(INPUT), _tokens(span).get(OUTPUT)) for span in _calls(backends.struct())]
+class _Backends:
+    """An app that starts Struct, and what its backends receive: its own, unless ``host=False``, and Struct."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, host: bool = True) -> None:
+        own, self.received = InMemorySpanExporter(), InMemorySpanExporter()
+        monkeypatch.setattr(core.OTLPSpanExporter, "export", lambda _, spans, *args, **kwargs: self.received.export(spans))
+        if host:
+            provider = TracerProvider()
+            provider.add_span_processor(SimpleSpanProcessor(own))
+            trace.set_tracer_provider(provider)
+        self.host, self.sdk = own.get_finished_spans, cast(Any, core.StructSDK())
+        self.sdk.init(ingest_key="pk-test", service_name="t", endpoint="http://localhost:4318", observations=False)
+
+    def struct(self) -> Sequence[ReadableSpan]:
+        for pipeline in (*self.sdk._full_app.host_processors, self.sdk._tracer_provider):
+            pipeline.force_flush()
+        return self.received.get_finished_spans()
+
+    def counted(self) -> list[tuple[Any, ...]]:
+        """Each span that Struct counts: its scope, input tokens, output tokens, and "failed" if the call did."""
+        records = [(_scope(span), _tokens(span), span.status.status_code is StatusCode.ERROR) for span in _calls(self.struct())]
+        return [(scope, tokens.get(INPUT), tokens.get(OUTPUT), *["failed"] * failed) for scope, tokens, failed in records]
+
+    def one_counted(self, by: str, tokens: dict[str, Any] = TOKENS) -> ReadableSpan:
+        """The span of scope ``by``, the only one that Struct counts. Struct has each span that the host's
+        backend has, and one that doesn't count has everything except the labels."""
+        received = {span.context.span_id: span for span in self.struct()}
+        [record] = _calls(list(received.values()))
+        assert (_scope(record), _tokens(record)) == (by, tokens)
+        for made in _calls(self.host()):
+            sent = received[made.context.span_id]
+            assert {**vars(sent), "_attributes": {}} == {**vars(made), "_attributes": {}}
+            if sent is not record:
+                kept = {k: v for k, v in (made.attributes or {}).items() if k not in LABELS and not k.startswith("gen_ai.usage.")}
+                assert dict(sent.attributes or {}) == kept
+        return record
 
 
-def _one_counted(backends: _Backends, by: str, tokens: dict[str, Any] = TOKENS) -> ReadableSpan:
-    """The span of scope ``by``, the only one that Struct counts. Struct has each span that the host's
-    backend has, and one that doesn't count has everything except the labels."""
-    received = {span.context.span_id: span for span in backends.struct()}
-    [record] = _calls(list(received.values()))
-    assert (_scope(record), _tokens(record)) == (by, tokens)
-    for made in _calls(backends.host()):
-        sent = received[made.context.span_id]
-        assert {**vars(sent), "_attributes": {}} == {**vars(made), "_attributes": {}}
-        if sent is not record:
-            kept = {k: v for k, v in (made.attributes or {}).items() if k not in LABELS and not k.startswith("gen_ai.usage.")}
-            assert dict(sent.attributes or {}) == kept
-    return record
+@pytest.fixture()
+def connect(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Do]:
+    def unpatch() -> None:
+        struct_anthropic.unpatch()
+        core._patched_integrations.clear()
+
+    # unpatch() leaves the beta classes, whose patch would keep an earlier test's tracer.
+    for cls, name in itertools.product((beta_messages.Messages, beta_messages.AsyncMessages), ("create", "stream")):
+        method = getattr(cls, name)
+        monkeypatch.setattr(cls, name, getattr(method, "__struct_original__", method))
+    unpatch()
+    yield functools.partial(_Backends, monkeypatch)
+    unpatch()
+
+
+@pytest.fixture()
+def backends(connect: _Do) -> _Backends:
+    return connect()
 
 
 def _chat(attributes: dict[str, Any] = CHAT) -> Any:
@@ -203,9 +174,10 @@ def _made_for(chat: Any, current: bool = True) -> Iterator[None]:
         core.reset_genai(window)
 
 
-def _helper(client: Any) -> None:
-    with client.messages.stream(**CALL) as stream:
-        stream.until_done()
+def _open_after_its_answer(client: Any) -> Any:
+    manager = client.messages.stream(**CALL)
+    manager.__enter__().until_done()
+    return manager
 
 
 async def _async_helper(client: Any) -> None:
@@ -222,11 +194,10 @@ async def _async_raw_streamed(client: Any) -> None:
 FORMS: dict[str, tuple[_Do, str]] = {
     "ordinary": (lambda client: client.messages.create(**CALL), STRUCT),
     "streamed": (lambda client: list(client.messages.create(stream=True, **CALL)), STRUCT),
-    "stream helper": (_helper, STRUCT),
+    "stream helper": (lambda client: _open_after_its_answer(client).__exit__(None, None, None), STRUCT),
     "raw response": (lambda client: client.messages.with_raw_response.create(**CALL).parse(), STRUCT),
-    "raw response streamed": (
-        lambda client: list(client.messages.with_raw_response.create(stream=True, **CALL).parse()), PACKAGE,
-    ),
+    "raw response streamed": (lambda client: list(client.messages.with_raw_response.create(stream=True, **CALL).parse()), PACKAGE),
+    "raw stream that the app drops": (lambda client: client.messages.with_raw_response.create(stream=True, **CALL), PACKAGE),
     "beta": (lambda client: client.beta.messages.create(**CALL), STRUCT),
     "platform client": (lambda _: _client(kind=anthropic.AnthropicVertex, **VERTEX).messages.create(**CALL), STRUCT),
     "async": (lambda client: client.messages.create(**CALL), STRUCT),
@@ -243,11 +214,11 @@ def test_every_form_of_call_counts_once(backends: _Backends, form: str) -> None:
             asyncio.run(call(_client(kind=anthropic.AsyncAnthropic)))
         else:
             call(_client())
-    record = _one_counted(backends, by).attributes or {}
+    gc.collect()
+    record = backends.one_counted(by, {} if "drops" in form else TOKENS).attributes or {}
     assert record["gen_ai.conversation.id"] == "s-1"
     assert record["gen_ai.provider.name"] == ("gcp.vertex_ai" if form == "platform client" else "anthropic")
     assert len(_calls(backends.host())) == 2  # both, as they were made
-    gc.collect()
     assert not _anthropic_spans._spans  # nothing is kept
 
 
@@ -259,81 +230,79 @@ def test_what_no_chat_span_covers_keeps_its_fields(backends: _Backends) -> None:
     assert len(sent) == 2 and sent == made
 
 
-@pytest.mark.parametrize("call", [FORMS["ordinary"][0], _helper], ids=["ordinary", "stream helper"])
-def test_a_refused_call_is_one_failed_call(backends: _Backends, call: _Do, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(CALL, "model", "claude-refused")
+@pytest.mark.parametrize("form", ["ordinary", "stream helper"])
+def test_a_refused_call_is_one_failed_call(backends: _Backends, form: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(CALL, "model", "refused")
     with pytest.raises(anthropic.BadRequestError):
-        call(_client())
-    assert _one_counted(backends, STRUCT, tokens={}).status.status_code is StatusCode.ERROR
+        FORMS[form][0](_client())
+    assert backends.one_counted(STRUCT, tokens={}).status.status_code is StatusCode.ERROR
 
 
 @pytest.mark.parametrize("app_sees_it", [False, True])
 def test_a_stream_that_fails_partway_is_one_failed_call(backends: _Backends, app_sees_it: bool) -> None:
     """If the server just cuts it short, the app sees no error, so only the package's span has the failure."""
-    client = _client(lambda request: _stream(FAILS_PARTWAY if app_sees_it else EVENTS[:3]))
     with pytest.raises(anthropic.APIStatusError) if app_sees_it else contextlib.nullcontext():
-        list(client.messages.create(stream=True, **CALL))
+        list(_client().messages.create(stream=True, **{**CALL, "model": "failing" if app_sees_it else "cut-short"}))
     [record], [made] = _calls(backends.struct()), [span for span in backends.host() if _scope(span) == STRUCT]
     assert (record.context, _tokens(record)) == (made.context, {**TOKENS, OUTPUT: 1})
     assert (made.status.status_code is StatusCode.ERROR, record.status.status_code) == (app_sees_it, StatusCode.ERROR)
     assert (record.attributes or {})["error.type"] == (made.attributes or {}).get("error.type", "api_error")
 
 
-def test_a_raw_stream_the_app_drops_counts_once(backends: _Backends) -> None:
-    _client().messages.with_raw_response.create(stream=True, **CALL)
-    gc.collect()
-    _one_counted(backends, PACKAGE, tokens={})
-
-
 def test_ag2s_current_chat_span_covers_the_call(backends: _Backends) -> None:
     """AG2's own tracing says nothing to Struct, and names the model once it has answered."""
     with trace.get_tracer(AG2_SCOPE).start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
         _client().messages.parse(**CALL, output_format=int)
-    _one_counted(backends, AG2_SCOPE)
+    backends.one_counted(AG2_SCOPE)
 
 
-@pytest.mark.parametrize("named", [MODEL, f"fallback:other-model,{MODEL}"])
-def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Backends, named: str) -> None:
-    """pydantic-ai's is still current for a call that the app makes between the pieces of the stream.
-    Its fallback model lists its models until one answers."""
-    tracer = _GuardedTracer(trace.get_tracer("framework"))
-    with tracer.start_as_current_span("chat", attributes={**CHAT, "gen_ai.request.model": named}) as chat:
+def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Backends) -> None:
+    """pydantic-ai's is still current for a call that the app makes between the pieces of the stream."""
+    with _GuardedTracer(trace.get_tracer("framework")).start_as_current_span("chat", attributes=CHAT) as chat:
         with _made_for(chat):
             stream = _client().messages.create(stream=True, **CALL)
         _client().messages.parse(**CALL, output_format=int)
         list(stream)
-    assert _counted(backends) == [(PACKAGE, 360, 7), ("framework", 360, 7)]
+    assert backends.counted() == [(PACKAGE, 360, 7), ("framework", 360, 7)]
 
 
 @pytest.mark.parametrize("current", [True, False])
 @pytest.mark.parametrize(
     ("asks", "own", "late", "counted"),
     [
-        (["refused", "answered", "answered"], {INPUT: 360, OUTPUT: 7}, [], [("framework", 720, 14)]),
-        (["cut short", "answered"], {INPUT: 999, OUTPUT: "?"}, [], [("framework", 999, 7)]),
-        (["answered", "refused"], {}, [], [("framework", 360, 7)]),
-        (["failing"], {}, [], [("framework", 360, None)]),
-        ([], {}, ["failing"], [(PACKAGE, 360, None)]),
-        ([], {INPUT: 20, OUTPUT: 7}, ["answered"], [("framework", 20, 7)]),
-        (["refused"], {INPUT: 20, OUTPUT: 7}, ["answered"], [("framework", 20, 7)]),
-        (["answered"], {}, ["answered"], [("framework", 360, 7), (PACKAGE, 360, 7)]),
-        (["answered"], {INPUT: 360, OUTPUT: 7}, ["answered"], [("framework", 360, 7), (PACKAGE, 360, 7)]),
-        (["answered"], {INPUT: 720, OUTPUT: 14}, ["answered"], [("framework", 720, 14)]),
+        (["refused", MODEL, MODEL], {INPUT: 360, OUTPUT: 7}, [], [("framework", 720, 14)]),
+        (["cut-short", MODEL], {INPUT: 999, OUTPUT: "?"}, [], [("framework", 999, 7)]),
+        ([MODEL, "refused"], {}, [], [("framework", 360, 7)]),
+        (["failing"], {}, [], [("framework", 360, None, "failed")]),
+        ([], {}, ["failing"], [(PACKAGE, 360, None, "failed")]),
+        ([], {INPUT: 0, OUTPUT: 0}, [MODEL], [(PACKAGE, 360, 7)]),
+        ([], {INPUT: 20, OUTPUT: 7}, [MODEL], [("framework", 20, 7), (PACKAGE, 340, 0)]),
+        ([], {INPUT: 360, OUTPUT: 1}, [MODEL], [("framework", 360, 1), (PACKAGE, 0, 6)]),
+        ([], {INPUT: 20, OUTPUT: 7}, [MODEL], [(STRUCT, 20, 7)]),  # it covers one request, so that is this answer's count
+        ([MODEL], {}, [MODEL], [("framework", 360, 7), (PACKAGE, 360, 7)]),
+        (["5"], {INPUT: 360, OUTPUT: 7}, [MODEL], [("framework", 360, 7), (PACKAGE, 5, 7)]),
+        (["5"], {INPUT: 365, OUTPUT: 14}, [MODEL], [("framework", 365, 14)]),
+        ([MODEL], {INPUT: 360, OUTPUT: 7}, ["5", "5"], [("framework", 360, 7), *[(PACKAGE, 5, 7)] * 2]),
+        # Each failed try of a fallback model counts by itself, whichever model then answers.
+        (["refused", MODEL], {**FALLBACK, INPUT: 360}, [], [(PACKAGE, None, None, "failed"), ("framework", 360, 7)]),
+        (["refused"], {**FALLBACK, INPUT: 5}, [], [(PACKAGE, None, None, "failed"), ("framework", 5, None)]),
+        (["refused"], FALLBACK, [], [(PACKAGE, None, None, "failed"), ("framework", None, None)]),
+        (["refused", "refused-too"], {**FALLBACK, "error.type": "none answered"}, [], [(PACKAGE, None, None, "failed")] * 2),
     ],
 )
 def test_requests_under_one_chat_span_are_one_call(
     backends: _Backends, asks: list[str], own: dict[str, Any], late: list[str], counted: list[Any], current: bool
 ) -> None:
-    """With all their tokens, or with the framework's own count if that is larger: before 2.22.0 the package's
-    leave out an attempt that a first model declined. An answer read after the chat span's end (``late``) is
-    a call of its own, unless the framework's count includes it. The call failed only if its last answer did."""
-    bodies = {"cut short": EVENTS[:3], "failing": FAILS_PARTWAY}
+    """With all their tokens, or the framework's own count if that is larger: before 2.22.0 the package's leave
+    out an attempt that a first model declined. For an answer that ends after the chat span (``late``), what that
+    count leaves out is a call of its own. The call failed only if its last answer did."""
 
     def ask(how: str) -> Any:
-        client = _client(lambda request: _stream(bodies[how])) if how in bodies else _client()
-        return client.messages.create(stream=True, **{**CALL, "model": "claude-refused" if how == "refused" else MODEL})
+        return _client().messages.create(stream=True, **{**CALL, "model": how, "messages": [{"role": "user", "content": how}]})
 
-    chat = _chat({"gen_ai.operation.name": "chat", **own})
+    tracer = trace.get_tracer(STRUCT if counted[0][0] == STRUCT else "framework")
+    chat = tracer.start_span("chat", attributes={"gen_ai.operation.name": "chat", **own})
+    chat.set_status(StatusCode.ERROR if "error.type" in own else StatusCode.UNSET)
     with _made_for(chat, current):
         still_open = [ask(how) for how in late]
         for how in asks:
@@ -343,80 +312,70 @@ def test_requests_under_one_chat_span_are_one_call(
     for stream in still_open:
         with contextlib.suppress(anthropic.APIStatusError):
             list(stream)
-    assert _counted(backends) == counted
-    failed = [span.status.status_code is StatusCode.ERROR for span in _calls(backends.struct())]
-    assert failed == ["failing" in [*asks, *late]] * len(counted)
+    assert backends.counted() == counted
 
 
-@pytest.mark.parametrize("prompt_is_known", [True, False])
-def test_each_prompt_of_a_langchain_call_counts_its_own_tokens(backends: _Backends, prompt_is_known: bool) -> None:
-    """On a task of its own, a request doesn't show which prompt it is for. LangChain's counts stand then."""
-
-    def answer(request: Any) -> Any:
-        size = int(json.loads(request.content)["messages"][0]["content"])
-        return native_http.Response(200, json=_message(usage={"input_tokens": size, "output_tokens": 1}))
-
+def _langchain(ask: _Do) -> Any:
     class Model(BaseChatModel):
         _llm_type: ClassVar[str] = "anthropic"
         _identifying_params: ClassVar[dict[str, Any]] = {"model": MODEL}
         _generate: ClassVar[Any] = None
 
         async def _agenerate(self, messages: Any, *args: Any, **kwargs: Any) -> ChatResult:
-            call = {**CALL, "messages": [{"role": "user", "content": messages[0].content}]}
-            request = _client(answer, anthropic.AsyncAnthropic).messages.create(**call)
-            used = (await (request if prompt_is_known else asyncio.create_task(request))).usage.input_tokens
-            usage: Any = {"input_tokens": used, "output_tokens": 1, "total_tokens": used + 1}
-            message = AIMessage("7", usage_metadata=None if prompt_is_known else usage)
-            return ChatResult(generations=[ChatGeneration(message=message)])
+            return ChatResult(generations=[ChatGeneration(message=await ask(messages[0].content))])
 
-    asyncio.run(Model().agenerate([[HumanMessage(size)] for size in ("100", "200", "300")]))
-    assert sorted(_counted(backends)) == [("struct-sdk-langchain", size, 1) for size in (100, 200, 300)]
+    return Model()
 
 
-@pytest.mark.parametrize(
-    ("tries", "outcome", "counted"),
-    [
-        (["claude-refused", MODEL], {INPUT: 360}, [(PACKAGE, None, None), ("framework", 360, 7)]),
-        (["claude-refused"], {"gen_ai.request.model": "other-model", INPUT: 5}, [(PACKAGE, None, None), ("framework", 5, None)]),
-        (["claude-refused"], {"gen_ai.request.model": "other-model"}, [(PACKAGE, None, None), ("framework", None, None)]),
-        (["claude-refused", "claude-refused-too"], {}, [(PACKAGE, None, None)] * 2),
-    ],
-    ids=["claude answers", "another model answers", "another model answers without counts", "no model answers"],
-)
-def test_a_failed_try_before_a_frameworks_next_model_counts_by_itself(
-    backends: _Backends, tries: list[str], outcome: dict[str, Any], counted: list[Any]
-) -> None:
-    """pydantic-ai has one chat span for all of its fallback model's tries."""
-    models = f"fallback:claude-refused,claude-refused-too,{MODEL},other-model"
-    chat = _chat({**CHAT, "gen_ai.request.model": models, "gen_ai.conversation.id": "s-1"})
-    with _made_for(chat):
-        for model in tries:
-            with contextlib.suppress(anthropic.BadRequestError):
-                _client().messages.parse(**{**CALL, "model": model}, output_format=int)
-    chat.set_attributes(outcome)
-    chat.set_status(StatusCode.UNSET if outcome else StatusCode.ERROR)
-    chat.end()
-    assert _counted(backends) == counted
-    records = _calls(backends.struct())
-    assert [span.status.status_code is StatusCode.ERROR for span in records] == [scope == PACKAGE for scope, *_ in counted]
-    assert {(span.attributes or {})["gen_ai.conversation.id"] for span in records} == {"s-1"}
+@pytest.mark.parametrize("prompt_is_known", [True, False])
+def test_each_prompt_of_a_langchain_call_counts_its_own_tokens(backends: _Backends, prompt_is_known: bool) -> None:
+    """On a task of its own, a request doesn't show which prompt it is for. LangChain's counts stand then."""
+
+    async def ask(prompt: str) -> AIMessage:
+        call = {**CALL, "messages": [{"role": "user", "content": prompt}]}
+        request = _client(kind=anthropic.AsyncAnthropic).messages.create(**call)
+        used = (await (request if prompt_is_known else asyncio.create_task(request))).usage.input_tokens
+        usage: Any = {"input_tokens": used, "output_tokens": 7, "total_tokens": used + 7}
+        return AIMessage("7", usage_metadata=None if prompt_is_known else usage)
+
+    asyncio.run(_langchain(ask).agenerate([[HumanMessage(size)] for size in ("100", "200", "300")]))
+    assert sorted(backends.counted()) == [("struct-sdk-langchain", size, 7) for size in (100, 200, 300)]
+
+
+def test_a_langchain_call_that_the_app_cancels_counts_once(backends: _Backends) -> None:
+    """Before langchain-core 1.9.2 no callback hears of its end. A tracer can keep the run's ID, as a mock does."""
+
+    async def hang(request: Any) -> None:
+        for task in asyncio.all_tasks():
+            task.cancel()
+        await asyncio.sleep(9)
+
+    tracer = mock.Mock(BaseCallbackHandler, ignore_chat_model=False)
+    model = _langchain(lambda _: _client(hang, anthropic.AsyncAnthropic).messages.create(**CALL))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(model.ainvoke("hi", {"callbacks": [tracer]}))
+    tracer.on_chat_model_start.assert_called_once()
+    gc.collect()
+    record = backends.one_counted("struct-sdk-langchain", tokens={})
+    assert [span.end_time for span in backends.host() if _scope(span) == PACKAGE] == [record.end_time]
 
 
 @pytest.mark.parametrize("chat_span", ["another model's", "ended", "another provider's", "not sampled"])
 def test_a_chat_span_that_does_not_cover_the_call_hides_nothing(backends: _Backends, chat_span: str) -> None:
     """A task that was started under a chat span still has it as the current one after its end."""
     provider: Any = trace.get_tracer_provider()
-    if chat_span in ("another provider's", "not sampled"):
-        provider = TracerProvider(StaticSampler(Decision.RECORD_ONLY if chat_span == "not sampled" else Decision.RECORD_AND_SAMPLE))
-        if chat_span == "not sampled":
-            provider.add_span_processor(core._span_processor("http://localhost:4318", {}))
+    if chat_span == "another provider's":
+        provider = TracerProvider()
+    if chat_span == "not sampled":
+        provider = TracerProvider(StaticSampler(Decision.RECORD_ONLY))
+        provider.add_span_processor(core._span_processor("http://localhost:4318", {}))
     attributes = {**CHAT, "gen_ai.request.model": "other-model"} if chat_span == "another model's" else CHAT
     chat = provider.get_tracer("framework").start_span("chat", attributes=attributes)
     if chat_span == "ended":
         chat.end()
     with _made_for(chat, current=chat_span != "not sampled"):
         _client().messages.create(**CALL)
-    assert _counted(backends)[-1:] == [(PACKAGE, 360, 7)]
+    assert backends.counted()[-1:] == [(PACKAGE, 360, 7)]
 
 
 def test_a_call_inside_a_stream_block_counts_by_itself(backends: _Backends) -> None:
@@ -429,7 +388,7 @@ def test_a_call_inside_a_stream_block_counts_by_itself(backends: _Backends) -> N
         _client().messages.create(**CALL)
         stream.until_done()
     asyncio.run(run(_client(kind=anthropic.AsyncAnthropic)))
-    assert _counted(backends) == [(STRUCT, 360, 7)] * 4
+    assert backends.counted() == [(STRUCT, 360, 7)] * 4
 
 
 def _open_call(ending: str = "package", own: dict[str, Any] = {}, provider: Any = None) -> tuple[Any, Any, Any]:
@@ -454,12 +413,11 @@ def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> 
             other.join()
         return at_line
 
-    previous = sys.gettrace()
     sys.settrace(lambda frame, event, arg: at_line if frame.f_code.co_filename in files else None)
     try:
         act()
     finally:
-        sys.settrace(previous)
+        sys.settrace(None)
     return other.ident is not None
 
 
@@ -484,23 +442,15 @@ def test_a_call_counts_once_whatever_happens_meanwhile(backends: _Backends, race
         if other_ended:
             other.end()
         reached = _during(act, step, meanwhile)
-        if race == "the other ends":
-            other.end()
         provider.shutdown()
-        counted = _counted(backends)
+        counted = backends.counted()
         missed = not counted and reached and meanwhile == provider.shutdown
         assert missed or [tokens for _, *tokens in counted] == [[360, 7]], f"at line {step}"
         assert len(backends.struct()) == 2 or race.startswith("a shutdown"), f"at line {step}"
-        backends.struct().clear()
+        backends.received.clear()
         if not reached:
             break
     assert step > 10
-
-
-def _open_after_its_answer(client: Any) -> Any:
-    manager = client.messages.stream(**CALL)
-    manager.__enter__().until_done()
-    return manager
 
 
 def _open_raw_stream(client: Any) -> Any:
@@ -509,15 +459,15 @@ def _open_raw_stream(client: Any) -> Any:
     return stream
 
 
-def _start_again(connect: _Connect) -> _Backends:
+def _start_again(connect: _Do) -> _Backends:
     """The second start finds the first one's provider, which still has the closed processor."""
     connect(host=False).sdk.shutdown()
-    _patched_integrations.clear()
+    core._patched_integrations.clear()
     struct_anthropic.unpatch()
     return connect(host=False)
 
 
-def _start_before_the_app(connect: _Connect) -> _Backends:
+def _start_before_the_app(connect: _Do) -> _Backends:
     """A library the app imports can set up OpenTelemetry after Struct has its own tracers. The two spans
     of a call are then on two providers."""
     patch = struct_anthropic.patch
@@ -530,7 +480,7 @@ def _start_before_the_app(connect: _Connect) -> _Backends:
                          ids=["after the app", "alone", "again", "before the app"])
 @pytest.mark.parametrize(("leave_open", "counted"), [(_open_after_its_answer, (STRUCT, 360, 7)), (_open_raw_stream, (PACKAGE, None, None))],
                          ids=["the package's span ended", "the chat span ended"])
-def test_a_shutdown_counts_a_call_that_struct_has_one_span_of(connect: _Connect, start: _Do, leave_open: _Do, counted: Any) -> None:
+def test_a_shutdown_counts_a_call_that_struct_has_one_span_of(connect: _Do, start: _Do, leave_open: _Do, counted: Any) -> None:
     backends = start(connect)
     _client().messages.with_raw_response.create(**CALL).parse()
     unanswered = [_client().messages.create(stream=True, **CALL)]
@@ -546,7 +496,7 @@ def test_a_shutdown_counts_a_call_that_struct_has_one_span_of(connect: _Connect,
         stream.close()
     chat.end()
     assert sum(_scope(span) in (STRUCT, PACKAGE) for span in backends.struct()) == 5
-    assert sorted(_counted(backends), key=str) == sorted([(STRUCT, 360, 7), counted, ("framework", 360, 7)], key=str)
+    assert sorted(backends.counted(), key=str) == sorted([(STRUCT, 360, 7), counted, ("framework", 360, 7)], key=str)
 
 
 @pytest.mark.parametrize("raw", [False, True], ids=["the chat span is open", "the package's span is open"])
@@ -555,7 +505,7 @@ def test_a_call_that_outlives_structs_shutdown_counts_once(backends: _Backends, 
     left = (_open_raw_stream if raw else _open_after_its_answer)(_client())
     backends.sdk.shutdown()
     list(left) if raw else left.__exit__(None, None, None)
-    _one_counted(backends, PACKAGE if raw else STRUCT)
+    backends.one_counted(PACKAGE if raw else STRUCT)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
@@ -567,16 +517,22 @@ def test_a_forked_childs_shutdown_leaves_the_parents_open_call(backends: _Backen
         os._exit(len(_calls(backends.struct())))
     assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
     left.__exit__(None, None, None)
-    _one_counted(backends, STRUCT)
+    backends.one_counted(STRUCT)
 
 
-def test_a_fault_in_the_pairing_loses_no_record(backends: _Backends, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(*_: Any) -> None:
-        raise TypeError("a later OpenTelemetry changed this")
-
-    monkeypatch.setattr(_anthropic_spans, "_with", fail)
-    assert _client().messages.create(**CALL).content[0].text == "7"
-    assert [_scope(span) for span in _calls(backends.struct())] == [PACKAGE, STRUCT]
+@pytest.mark.parametrize("at_shutdown", [False, True])
+def test_a_fault_in_the_pairing_costs_only_that_calls_tokens(backends: _Backends, monkeypatch: pytest.MonkeyPatch, at_shutdown: bool) -> None:
+    provider, package, chat = _open_call()
+    _, other_package, other_chat = _open_call(provider=provider)
+    package.end(), other_package.end()
+    fails_once = mock.Mock(wraps=_anthropic_spans._with, side_effect=[TypeError("once"), *[mock.DEFAULT] * 9])
+    monkeypatch.setattr(_anthropic_spans, "_with", fails_once)
+    if at_shutdown:
+        provider.shutdown()
+    chat.end(), other_chat.end()
+    provider.shutdown()
+    assert backends.counted() == [("framework", None, None), ("framework", 360, 7)]
+    assert len(backends.struct()) == 4
 
 
 def test_a_call_that_never_ends_is_forgotten(backends: _Backends) -> None:

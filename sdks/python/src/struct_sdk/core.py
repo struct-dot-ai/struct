@@ -1252,15 +1252,12 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
-        try:
-            if (record := _anthropic_spans.sent(span)) is None:
-                return
-            span = record
-        except Exception:
-            _suppressed("anthropic_spans.sent")
+        record = _anthropic_spans.sent(span)
+        if record is None:
+            return
         token = _in_struct_export.set(True)
         try:
-            super().on_end(span)
+            super().on_end(record)
         finally:
             _in_struct_export.reset(token)
 
