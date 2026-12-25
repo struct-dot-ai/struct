@@ -15,7 +15,7 @@ vi.mock("../src/observations/load-local.js", async () => {
   const transform = await import("../src/observations/load-transform.js");
   const { fileURLToPath } = await import("node:url");
   return {
-    TRANSFORM_THREAD_ENTRY: fileURLToPath(
+    transformThreadEntry: () => fileURLToPath(
       new URL("../dist/esm/observations/transform-thread-entry.js", import.meta.url)
     ),
     loadTransformModule: () => transform,

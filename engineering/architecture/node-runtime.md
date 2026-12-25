@@ -150,8 +150,7 @@ Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
 ## NODE-RUNTIME-12 — Share memory with worker threads without locks
 
 A worker thread of the app can be terminated between any two instructions. So neither it nor the main
-thread ever locks the memory they share, or waits for the other to use it. Nothing captures in a
-worker yet.
+thread ever locks the memory they share, or waits for the other to use it.
 
 Reserve the memory once, on the main thread, and pass it on through Node's environment data, under a
 key that names the SDK version: two versions in one app must not read each other's.
