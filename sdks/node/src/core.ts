@@ -978,7 +978,7 @@ export class StructSDK {
           }
           this._internalLogger.debug(
             started.notStarted === "worker_thread"
-              ? "Struct SDK Observations run on the main thread only; this worker thread captures nothing"
+              ? "Struct SDK Observations in this worker thread go through the main thread, which polls and sends"
               : `Struct SDK Observations not started: ${started.notStarted}`
           );
           return;

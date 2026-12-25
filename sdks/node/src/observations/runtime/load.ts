@@ -14,9 +14,9 @@ export function loadRuntime(): typeof import('./start.js') {
 }
 
 /**
- * Never called: it keeps `start.js` in apps deployed as a traced copy, such as Next.js's
- * standalone output. A tracer copies only the files it can follow from the app's code. The one
- * webpack builds use in Next.js 15.0 to 16.2 follows a literal `import()`, but not the
- * `createRequire()` above.
+ * Never called: it keeps `start.js`, and what worker threads load (`../load-local.ts`), in apps
+ * deployed as a traced copy, such as Next.js's standalone output. A tracer copies only the files it
+ * can follow from the app's code. The one webpack builds use in Next.js 15.0 to 16.2 follows a
+ * literal `import()`, but not `createRequire()`.
  */
-export const traceRuntime = (): Promise<typeof import('./start.js')> => import('./start.js');
+export const traceRuntime = (): Promise<unknown>[] => [import('./start.js'), import('./worker-link.js'), import('./worker-runtime.js')];
