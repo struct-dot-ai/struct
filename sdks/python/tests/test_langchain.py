@@ -936,6 +936,98 @@ class TestChatSuppression:
 
 
 # ---------------------------------------------------------------------------
+# The app's own callbacks
+# ---------------------------------------------------------------------------
+
+
+class TestAppsOwnCallbacks:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("how", ["invoke", "stream", "ainvoke", "astream", "agenerate"])
+    @pytest.mark.parametrize("kinds", [["sync"], ["async"], ["sync", "async"], ["sync", "inline"], ["inline"]])
+    async def test_a_text_model_runs_the_apps_callbacks_as_without_struct(
+        self, sdk: StructSDK, span_exporter: InMemorySpanExporter, kinds: list[str], how: str
+    ) -> None:
+        # AsyncCallbackManager.on_llm_start skips the ordinary handlers once there is an
+        # inline one, and Struct's is inline.
+        pytest.importorskip("langchain_core")
+        from langchain_core.language_models import FakeListLLM
+        from struct_sdk.langchain import get_langchain_handler, patch, unpatch
+
+        async def callbacks_that_run() -> list[tuple[str, str]]:
+            ran: list[tuple[str, str]] = []
+            model = FakeListLLM(responses=["ok"])
+            config: Any = {"callbacks": [_callbacks(kind, ran) for kind in kinds], "metadata": {"thread_id": "a-thread"}}
+            if how == "invoke":
+                model.invoke("hi", config)
+            elif how == "stream":
+                list(model.stream("hi", config))
+            elif how == "ainvoke":
+                await model.ainvoke("hi", config)
+            elif how == "astream":
+                async for _ in model.astream("hi", config):
+                    pass
+            else:
+                await model.agenerate(["a", "b"], **config)
+            return sorted(ran)
+
+        unpatch()
+        without_struct = await callbacks_that_run()
+        patch(sdk)
+        try:
+            assert await callbacks_that_run() == without_struct
+            assert get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+        finally:
+            unpatch()
+        sessions = [span.attributes["gen_ai.conversation.id"] for span in _find_spans(span_exporter, "chat ")]
+        assert sessions == ["a-thread"] * (2 if how == "agenerate" else 1)
+
+    @pytest.mark.asyncio
+    async def test_a_text_model_call_the_app_refuses_leaves_no_open_run(self, sdk: StructSDK) -> None:
+        pytest.importorskip("langchain_core")
+        from langchain_core.callbacks import BaseCallbackHandler
+        from langchain_core.language_models import FakeListLLM
+        from struct_sdk.langchain import get_langchain_handler, patch, unpatch
+
+        class Guard(BaseCallbackHandler):
+            raise_error = True
+
+            def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+                raise PermissionError("over budget")
+
+        unpatch()
+        patch(sdk)
+        try:
+            with pytest.raises(PermissionError):
+                await FakeListLLM(responses=["ok"]).ainvoke("hi", {"callbacks": [Guard()]})
+            assert get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+        finally:
+            unpatch()
+
+
+def _callbacks(kind: str, ran: list[tuple[str, str]]) -> Any:
+    """An app's handler that notes which of its callbacks LangChain ran."""
+    from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
+
+    class Sync(BaseCallbackHandler):
+        run_inline = kind == "inline"
+
+        def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+            ran.append((kind, "on_llm_start"))
+
+        def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            ran.append((kind, "on_llm_end"))
+
+    class Async(AsyncCallbackHandler):
+        async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+            ran.append((kind, "on_llm_start"))
+
+        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            ran.append((kind, "on_llm_end"))
+
+    return Async() if kind == "async" else Sync()
+
+
+# ---------------------------------------------------------------------------
 # Handler registration de-dup (inheritable vs local)
 # ---------------------------------------------------------------------------
 
