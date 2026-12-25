@@ -565,7 +565,13 @@ await struct.agent({ name: "my-agent" }, async () => {
 
 When you do use `ChatAnthropic` *and* have `@anthropic-ai/sdk` installed,
 the chat span comes from the LangChain layer (single span); the Anthropic
-patch detects the framework already owns the call and defers.
+patch detects the framework already owns the call and defers. It also defers
+for any extra call your own `BaseChatModel` class makes.
+
+Starting in `0.5.7`, a call you make in a LangChain model's callback, such as
+`handleLLMEnd`, gets its own span. LangChain runs callbacks in the background
+by default, on one queue for all requests. Set `awaitHandlers = true` on your
+handler to keep these calls in the trace of the request that made them.
 
 ## Whole-app telemetry, Next.js and flushing
 

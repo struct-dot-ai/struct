@@ -1,5 +1,5 @@
 import type { StructSDK } from "../core.js";
-import { getStore, runWithContext, runWithStore } from "../context.js";
+import { getStore, isGenAiSuppressed, runWithContext, runWithStore } from "../context.js";
 import { getIntegrationsState, peekGlobalState } from "../global-state.js";
 import { StructCallbackHandler } from "./langchain-callback.js";
 import { loadCopies } from "./load.js";
@@ -24,9 +24,11 @@ interface ConfigureStore {
   mod:
     | {
         CallbackManager: {
+          prototype?: Record<string, unknown>;
           configure: ConfigureFn & { [STRUCT_WRAPPED]?: true };
           _configureSync?: ConfigureFn & { [STRUCT_WRAPPED]?: true };
         };
+        CallbackManagerForLLMRun?: { prototype?: Record<string, unknown> };
       }
     | undefined;
   originalConfigure?: ConfigureFn;
@@ -174,8 +176,17 @@ function sharedGenerators(): WeakMap<object, { return?: (...a: unknown[]) => unk
   }
 }
 
+/** The callback manager's methods that run the app's callbacks for a chat model call. */
+const MODEL_CALLBACKS = [
+  "handleChatModelStart",
+  "handleLLMNewToken",
+  "handleChatModelStreamEvent",
+  "handleLLMEnd",
+  "handleLLMError",
+] as const;
+
 /** Shared weak restoration registries: never retain hot-reloaded modules or prototypes across dialects. */
-const SUPPRESSION_METHODS = ["generate", "stream", "_streamIterator", "fromAsyncGenerator"] as const;
+const SUPPRESSION_METHODS = ["generate", "stream", "_streamIterator", "fromAsyncGenerator", ...MODEL_CALLBACKS] as const;
 
 /**
  * Export the handler so callers can register it explicitly
@@ -455,6 +466,32 @@ function patchCallbackManager(mod: CallbackManagerModule): void {
     wrappedSync[STRUCT_WRAPPED] = true;
     wrappedSync[SUPPRESS_ORIGINAL] = rawSync;
     cm._configureSync = wrappedSync;
+  }
+  unsuppressModelCallbacks(cm.prototype);
+  unsuppressModelCallbacks(mod.CallbackManagerForLLMRun?.prototype);
+}
+
+/**
+ * LangChain runs the app's callbacks for a model call inside that call, so they inherit its
+ * suppression. An AI call the app makes in a callback is its own and has no span from LangChain,
+ * so callbacks run unsuppressed.
+ */
+function unsuppressModelCallbacks(proto: Record<string, unknown> | undefined): void {
+  for (const method of MODEL_CALLBACKS) {
+    try {
+      const original = proto?.[method] as WrappedSuppressFn | undefined;
+      if (!proto || typeof original !== "function" || original[STRUCT_WRAPPED]) continue;
+      const wrapped: WrappedSuppressFn = function (this: unknown, ...args: unknown[]) {
+        const run = () => (original as Function).apply(this, args);
+        return isGenAiSuppressed() ? runWithContext({ suppressGenAi: false }, run) : run();
+      };
+      wrapped[STRUCT_WRAPPED] = true;
+      wrapped[SUPPRESS_ORIGINAL] = original;
+      proto[method] = wrapped;
+      recordSuppressionTargets([{ proto, method, createdOwnProperty: false }]);
+    } catch {
+      /* a frozen class keeps LangChain's own method */
+    }
   }
 }
 
