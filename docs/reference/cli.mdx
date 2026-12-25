@@ -9,6 +9,8 @@ Use the Struct CLI to inspect and configure a Struct Cloud workspace. For your o
 
 **Have scripts written for CLI 6.1.0?** CLI 7 is now the default on npm. It renames the Agent commands, and the old names no longer work. Look up the new names in the [table of old and new commands](/reference/cli#agent-command-paths), or stay on the old version with `npm install -g @struct-ai/cli@6.1.0`.
 
+**Does your network allow only certain addresses?** For Struct Cloud, CLI 7 connects to `https://api.struct.ai` and `https://obs-api.struct.ai`. Allow both, for example in a CI runner or an agent's sandbox. CLI 6.1.0 uses only the first.
+
 <Visibility for="humans">
 <div className="struct-human-content">
 
