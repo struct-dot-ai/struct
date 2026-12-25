@@ -66,19 +66,58 @@ Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.
 Contain telemetry failures at the instrumentation boundary. Log diagnostics at DEBUG, with the
 traceback on first failure at a site, so a repeated export fault cannot flood application logs.
 
-See the test `test_safe_logs_debug_first_with_traceback_then_terse`.
+Contain ordinary exceptions from the application's log handlers and filters in every message Struct
+logs: they must not keep Struct from starting, lose telemetry, end a Struct thread or fail the
+application's call. Log only through `own_logger`, which does this. Let control exceptions such as
+`KeyboardInterrupt` and `SystemExit` through.
+
+What OpenTelemetry's exporters and metrics SDK log about Struct's own exports and collections goes
+through it too, to DEBUG under `struct_sdk`, and never straight to the application's handlers. Where
+Struct's reader is the application's only one, what is wrong with the application's own metrics keeps
+its level. Leave out what urllib3 logs about Struct's own exports and polls: moved as well, it would
+reach a handler that sends logs over HTTP, and each upload would cause the next one.
+
+Don't contain the rest: what OpenTelemetry and its instrumentations log while Struct is imported or
+starts, such as a warning about a wrong setting, a filter the application puts before Struct's on one
+of these loggers, and code of the application's that replaces part of Python's logging and raises
+there by itself.
+
+See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
+`test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message`,
+`test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry` and
+`test_an_app_that_sends_its_logs_over_http_does_not_feed_itself`.
 
 Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
+
+Verified by: [each message](../../sdks/python/tests/test_logging.py)
+
+Verified by: [sending](../../sdks/python/tests/test_export_retry.py)
 
 ## SDK-PY-20 — Exit flushing is bounded by shutdown_timeout_seconds
 
 Bound exit work by `shutdown_timeout_seconds` (five seconds by default), even with a hung exporter
 or a processor attached to an application provider. Repeated shutdown must finish quietly.
-Independent exit hooks would defeat the deadline.
 
-See the test `test_shutdown_with_hanging_exporter_returns_within_timeout`.
+`atexit` covers most processes. Cover two kinds that end without running it: a server on Uvicorn
+0.29 or later that a signal other than Ctrl-C stops, and a `multiprocessing` worker forked before
+Python 3.13. Once either has finished its work, send what Struct holds, within the same timeout,
+and leave Struct on, because the process may go on and record more. If shutdown starts while that
+send still waits for ingest, it gets only the time the send has left, so stopping never waits
+twice. An independent exit hook would defeat the deadline.
+
+Uvicorn offers no public hook for this. Struct wraps `Server.shutdown` and reads
+`Server._captured_signals`. A Uvicorn release without either must start, serve and stop as it does
+without Struct. Releases up to 0.40 never call `shutdown` when the signal comes before the app has
+started, so that stop still loses data.
+
+See the tests `test_shutdown_with_hanging_exporter_returns_within_timeout`,
+`test_a_signal_that_stops_uvicorn_loses_none_of_the_last_requests`,
+`test_an_ingest_that_never_answers_costs_one_timeout_and_never_blocks_the_loop` and
+`test_another_release_of_uvicorn_stops_as_it_does_without_struct`.
 
 Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
+
+Verified by: [stopping](../../sdks/python/tests/test_stop.py)
 
 ## SDK-PY-21 — A scope closed on another asyncio task skips the context detach
 

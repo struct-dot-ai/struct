@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Iterator, Optional
 
 import pytest
+import urllib3
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
@@ -196,6 +197,43 @@ def test_a_503_waits_its_retry_after_and_a_later_attempt_with_no_answer_is_retri
     gaps = _gaps(ingest.arrivals)
     assert 1.0 <= gaps[0] <= 1.5 and 2.9 <= gaps[1] <= 3.5, gaps
     assert took < 5.5
+
+
+@pytest.mark.parametrize("logger_name", ["struct_sdk", None], ids=["struct-at-debug", "everything-at-debug"])
+@pytest.mark.parametrize("signal", ["traces", "logs", "metrics"])
+def test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry(
+    signal: str, logger_name: Optional[str], scripted: Callable[..., _ScriptedIngest],
+    failing_log_handler: Callable[..., None],
+) -> None:
+    """urllib3 logs each request and OpenTelemetry each retry, in the middle of the export."""
+    ingest = scripted("503:0", "ok")
+    failing_log_handler(logger_name)
+
+    delivered, _ = _export(signal, ingest.endpoint)
+
+    assert delivered
+    assert ingest.answered == [503, 200]
+
+
+def test_an_app_that_sends_its_logs_over_http_does_not_feed_itself(
+    scripted: Callable[..., _ScriptedIngest], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Such an app keeps urllib3's lines away from the handler that sends its logs. Those about Struct's
+    uploads would get past that under ``struct_sdk``: the app sends them, Struct uploads a span for that
+    request, urllib3 logs the upload, and so on."""
+    ingest = scripted(then="ok")
+    caplog.set_level(logging.DEBUG)
+    logging.getLogger("app").warning("a line")
+
+    for _ in range(3):  # In the second, Struct may still say once that it has no compiled encoder.
+        mine = [record for record in caplog.records if record.thread == threading.get_ident()]
+        lines = [record.getMessage() for record in mine if not record.name.startswith("urllib3")]
+        caplog.clear()
+        for line in lines:
+            urllib3.PoolManager().request("POST", ingest.endpoint, body=line.encode())
+            assert _export("traces", ingest.endpoint)[0]
+
+    assert lines == []
 
 
 def test_an_answer_that_takes_2_5_s_is_waited_for_not_retried(

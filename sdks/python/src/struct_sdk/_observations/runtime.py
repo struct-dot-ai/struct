@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import logging
 import os
 import sys
 import threading
@@ -373,7 +372,7 @@ def _check_uwsgi(health: ObservationHealth) -> None:
             "uwsgi:fork", code="uwsgi_fork_unrepaired", reason="incompatible"
         )
     if missing:
-        logging.getLogger("struct_sdk").warning(
+        core.logger.warning(
             "Struct: uWSGI workers capture no Observations: they need %s", " and ".join(missing)
         )
 
@@ -1362,6 +1361,14 @@ class ObservationRuntime:
         if self.lifecycle is not None and self.lifecycle._monitor is not None:
             self.lifecycle._monitor.disarm()
         # The cleanup worker stops the client; startup can hold its lock.
+
+    def flush(self, timeout: float) -> None:
+        """Sends the events, spans and metrics captured so far, and captures on."""
+        if self.pid != os.getpid() or self._native_events is None:
+            return
+        native, deadline = self._native_events.native, time.monotonic() + timeout
+        native.wait(native.mark(), timeout / 2)
+        native.flush_metrics(max(0.0, deadline - time.monotonic()))
 
     def shutdown(self, deadline: float) -> None:
         if self.pid != os.getpid():

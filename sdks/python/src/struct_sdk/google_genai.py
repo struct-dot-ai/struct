@@ -52,7 +52,6 @@ from __future__ import annotations
 import base64
 import functools
 import inspect
-import logging
 from typing import TYPE_CHECKING, Any, Generator, Optional
 
 from opentelemetry import trace
@@ -68,12 +67,13 @@ from struct_sdk._genai_content import (
     safe_json,
     truncate_and_serialize,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import record_content
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.google_genai")
+logger = own_logger("struct_sdk.google_genai")
 
 _TRACER_NAME = "struct-sdk-google-genai"
 _OPERATION = "generate_content"
