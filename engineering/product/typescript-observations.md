@@ -182,8 +182,8 @@ Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts
 
 ## SDK-TS-55 — Open calls are bounded, and a call outlives no runtime or binding
 
-Admit at most 4,096 open guarded calls in all threads before retaining any values. Worker threads
-together hold at most half of them, so they never take the main thread's. Excess calls still execute
+Admit at most 4,096 open guarded calls on the main thread, and half as many in all worker threads
+together, before retaining any values. Neither counts the other's. Excess calls still execute
 normally. A stopped runtime or retired binding cannot resume capture from an old call.
 
 See the test `caps the calls open at once, before holding any value; refused calls run as written`.
@@ -234,6 +234,10 @@ Verified by: [runtime-health.test.ts](../../sdks/node/test/observations/runtime-
 
 Save built-ins as the runtime loads and access them through the primordials module. Looking them up
 again during capture could dispatch into application code.
+
+The memory shared with worker threads is the exception. `worker-memory.ts` and `worker-link.ts` save the
+few built-ins they use themselves, so that a worker with nothing to capture can load them alone. The
+primordials module would also load `https`, `crypto` and `zlib` there.
 
 See the test `the runtime calls built-ins only through the primordials module`.
 
@@ -376,8 +380,8 @@ Verified by: [queue-drain.test.ts](../../sdks/node/test/observations/queue-drain
 ## SDK-TS-78 — Worker threads record, and the main thread does everything else
 
 Capture in every worker thread that runs first-party code, from its first call on. The main thread
-owns Observations, limits, delivery and health for all threads: it publishes configuration and polls
-to shared memory and reads there what workers recorded. A worker acts only when it loads a file or
+owns Observations, the queue, delivery and health for all threads: it publishes configuration and
+polls to shared memory and reads there what workers recorded. A worker acts only when it loads a file or
 runs a guarded function. It has no timer, no request and no message to wait for, so a pool that
 freezes idle workers, one long synchronous job and a terminated worker lose nothing.
 
@@ -389,8 +393,8 @@ of a change.
 Never make the app wait. When a worker's 256 KiB are full, drop new records and count them by reason
 and definition as the main thread does. A flush includes what every worker recorded before it, even
 while the queue has no room for that, and nothing recorded later. Read what an ended worker left, then
-give its memory and its share of the limits to the next one. An Observation is healthy once any thread
-loaded its function, and stays so after that worker ends.
+give its memory and its part of the workers' limits to the next one. An Observation is healthy once
+any thread loaded its function, and stays so after that worker ends.
 
 A worker that a library starts loads nothing, since dependencies have no guards. Load the capture
 code only for a function that has an Observation, and never load what contacts Struct: each worker

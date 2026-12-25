@@ -50,7 +50,7 @@ import {
   viewLength,
 } from './primordials.js';
 import type { ConfigClient, PolicyWithdrawal } from './config-client.js';
-import { Core, now, type Bound, type Frame, TERMINAL_GUARD, TERMINAL_ID_MAX, TOKEN_SPAN, TERMINAL_RESULT, TERMINAL_TIMED, WITHHELD, type CoreHealth, type PreparedPackage, type TraceContextReader } from './core/core.js';
+import { Core, now, type Bound, type Frame, MAX_INVOCATIONS, TERMINAL_GUARD, TERMINAL_ID_MAX, TOKEN_SPAN, TERMINAL_RESULT, TERMINAL_TIMED, WITHHELD, type CoreHealth, type PreparedPackage, type TraceContextReader } from './core/core.js';
 import { MAX_RECORDS } from './core/codec.js';
 import { finishSteps, inTurns, SUPERSEDED } from './core/install.js';
 import type { ClockSample } from './core/temporary.js';
@@ -560,8 +560,6 @@ export class ObservationsRuntime {
   private guardedSites = 0;
   protected readonly invocations = new OpenCalls();
   private readonly maxOpenCalls: number;
-  /** Calls that may be open here whatever other threads have open. */
-  protected ownCalls: number;
   /** Calls not captured because `MAX_OPEN_CALLS` were open. */
   protected openCallsRefused = 0;
   /** The last applied package, to load again when stale configuration is renewed. */
@@ -607,7 +605,6 @@ export class ObservationsRuntime {
 
   protected constructor(private readonly options: RuntimeOptions) {
     this.maxOpenCalls = options.maxOpenCalls ?? MAX_OPEN_CALLS;
-    this.ownCalls = this.maxOpenCalls / 2;
     this.freshness = new Freshness(options.clocks);
     this.health = Health.shared(options.logger);
     if (options.network !== undefined) this.delivery = new options.network.Delivery({
@@ -1184,15 +1181,14 @@ export class ObservationsRuntime {
       return 0;
     }
     const calls = runtime.invocations;
-    const open = calls.size + core.openCalls;
-    if (open >= runtime.ownCalls && !core.allows(CALLS, open + 1, runtime.maxOpenCalls)) {
+    if (!core.allows(CALLS, calls.size + core.openCalls + 1, runtime.maxOpenCalls)) {
       // Admission before any value is held.
       runtime.openCallsRefused++;
       return 0;
     }
     try {
       if (binding !== null) {
-        if (binding.live && core.openPairs < core.ownPairs) {
+        if (binding.live && core.room === undefined && core.openPairs < MAX_INVOCATIONS) {
           core.openPairs++;
           binding.open++;
         } else if (core.admitTimed(planRef) === null) return 0;
@@ -1324,8 +1320,7 @@ export class ObservationsRuntime {
       this.expireIfStale();
       return 0;
     }
-    const open = this.invocations.size + core.openCalls;
-    if (open >= this.ownCalls && !core.allows(CALLS, open + 1, this.maxOpenCalls)) {
+    if (!core.allows(CALLS, this.invocations.size + core.openCalls + 1, this.maxOpenCalls)) {
       // Admission before any value is held or the core is entered.
       this.openCallsRefused++;
       return 0;

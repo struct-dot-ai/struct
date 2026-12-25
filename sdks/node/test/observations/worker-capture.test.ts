@@ -397,7 +397,7 @@ await finish(active);
     ]);
   });
 
-  it('shares one limit on open calls: workers get up to half, and an ended worker\'s part is free again', async () => {
+  it('lets all workers together have half as many open calls as the main thread, and gives an ended worker\'s part to the next', async () => {
     serve('obs_held');
     write(
       'src/held-worker.mjs',
@@ -420,19 +420,21 @@ const first = start('./held-worker.mjs', { workerData: 0 });
 await message(first);
 const second = start('./held-worker.mjs', { workerData: 1000 });
 await message(second);
-await hold(2000, 800);
+await hold(2000, 1200);
 second.postMessage('finish');
 await message(second);
 await first.terminate();
-await hold(3000, 1200);
-await second.terminate();
+const third = start('./held-worker.mjs', { workerData: 4000 });
+await message(third);
+third.postMessage('finish');
+await message(third);
 await finish();
 `
     );
     await run([...FLAGS, 'src/held.mjs']);
     const spans = received().flatMap((batch) => batch.spans).map(({ contributions }) => Number(contributions[0].fields['work.n']?.int)).sort((a, b) => a - b);
-    // 1,000 in all: 400 and 100 in the workers, the first of which never finished, and 500 beside them.
-    expect(spans).toEqual([...range(1000, 1100), ...range(2000, 2500), ...range(3000, 4000)]);
+    // 1,000 on the main thread, whatever the workers have open. 500 in the workers: 400 of the first, which never finished, and 100 of the second.
+    expect(spans).toEqual([...range(1000, 1100), ...range(2000, 3000), ...range(4000, 4400)]);
   });
 
   it('counts what it loses while the main thread is too busy to read', async () => {

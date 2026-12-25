@@ -96,8 +96,11 @@ export class WorkerLink {
       const { memory, threads } = this;
       if (this.runtime === undefined) {
         const version = memory.version();
-        if (version === 0 || threads.own?.off === true || memory.faults() >= MAX_FAULTS || this.failures === LOAD_ATTEMPTS ||
-            !memory.targets(version, targetHash(record.id, record.sites[index].symbol))) {
+        const off = version === 0 || threads.own?.off === true || memory.faults() >= MAX_FAULTS || this.failures === LOAD_ATTEMPTS;
+        const named = off ? false : memory.targets(version, targetHash(record.id, record.sites[index].symbol));
+        // Undefined when that publication was replaced meanwhile: the slot stays set, so the next call looks again.
+        if (named === undefined) return 0;
+        if (!named) {
           memory.rest(slots, index, version);
           return 0;
         }

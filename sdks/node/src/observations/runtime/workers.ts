@@ -45,7 +45,6 @@ export class Workers implements RecordTarget, MetricTarget {
   constructor(private readonly threads: Threads, private readonly core: Core, private readonly onCall: () => void) {
     this.memory = new WorkerMemory(threads);
     this.memory.resetFaults();
-    core.limits = this.memory;
     const ids = saved.keys(threads.modules);
     for (let i = 0; i < ids.length; i++) {
       this.changed.add(ids[i]);

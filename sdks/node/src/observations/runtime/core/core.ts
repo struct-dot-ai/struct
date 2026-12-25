@@ -138,10 +138,10 @@ export interface PassOn {
   refuse(reason: string, count: number, id?: Uint8Array, hex?: string): void;
 }
 
-/** The limits on what open calls hold, which all threads share. */
-export interface SharedLimits {
-  /** Whether this thread's open calls may hold `total` of `kind`, beside what other threads' hold. */
-  allows(kind: number, total: number, limit: number): boolean;
+/** Where a worker thread's core asks for room for what its open calls hold. */
+export interface Room {
+  /** Lets them hold `total` of `kind`. False when all workers together have no room for that. */
+  hold(kind: number, total: number, limit: number): boolean;
 }
 
 export interface CoreSelection {
@@ -656,8 +656,6 @@ export class Core {
   /** Calls between their enter and their exit (frames whose promise is pending aside). */
   openCalls = 0;
   openPairs = 0;
-  /** Pairs that may be open here whatever other threads hold. */
-  ownPairs = MAX_INVOCATIONS / 2;
   startBytes = 0;
   private openSpans = 0;
   spanBytes = 0;
@@ -669,10 +667,9 @@ export class Core {
   private queueBytes = 0;
   /** Called when a record leaves enough waiting for a batch of its own; the runtime sends it soon after. */
   onBatchReady: (() => void) | undefined;
-  /** In a worker thread, set for good before anything binds. */
+  /** In a worker thread, both are set for good before anything binds. */
   passOn: PassOn | undefined;
-  /** Set once worker threads may capture. */
-  limits: SharedLimits | undefined;
+  room: Room | undefined;
   /** What the last batch drained carries. */
   contents: BatchContents | undefined;
   /** Whose records were lost since `takeLosses` last asked, by reason. */
@@ -986,13 +983,13 @@ export class Core {
     }
   }
 
-  /** Whether this thread's open calls may hold `total` of `kind`. */
+  /** Whether open calls may hold `total` of `kind`: on the main thread up to `limit`, whatever workers hold. */
   allows(kind: number, total: number, limit: number): boolean {
-    return total <= limit && (this.limits === undefined || this.limits.allows(kind, total, limit));
+    return this.room === undefined ? total <= limit : this.room.hold(kind, total, limit);
   }
 
   private allowsPair(): boolean {
-    return this.openPairs < this.ownPairs || this.allows(PAIRS, this.openPairs + 1, MAX_INVOCATIONS);
+    return this.allows(PAIRS, this.openPairs + 1, MAX_INVOCATIONS);
   }
 
   /** A duration-metrics pair starts: a frame with its start time only. */

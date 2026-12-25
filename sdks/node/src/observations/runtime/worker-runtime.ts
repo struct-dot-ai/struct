@@ -50,8 +50,7 @@ export class WorkerRuntime extends ObservationsRuntime {
     this.records = new RecordWriter(block, () => memory.callMain());
     const core = new Core(() => this.readTrace(), newEpoch() * TOKEN_SPAN);
     core.passOn = this.records;
-    core.limits = { allows: (kind, total, limit) => memory.allows(kind, total, limit, block) };
-    core.ownPairs = this.ownCalls = 0;
+    core.room = { hold: (kind, total, limit) => memory.hold(block, kind, total, limit) };
     if (core.configure({ resource: [] }) !== null) throw NO_CORE;
     this.core = core;
     this.activate();
@@ -74,7 +73,7 @@ export class WorkerRuntime extends ObservationsRuntime {
     // Undefined until the main thread's first poll, and once configuration went stale.
     if (this.freshness.wallAt !== undefined) {
       token = saved.apply(ObservationsRuntime.enterGuard, record, [index, self, args]);
-      this.hold();
+      this.giveBack();
     }
     if (token === 0 && !this.expired && !this.planned(record, index)) this.link.memory.rest(slots, index, this.version);
     return token;
@@ -83,13 +82,13 @@ export class WorkerRuntime extends ObservationsRuntime {
   exitCall(record: ModuleRecord, token: number, kind: number, value: unknown): void {
     if (!this.inCore) this.look();
     saved.apply(ObservationsRuntime.exitGuard, record, [token, kind, value]);
-    this.hold();
+    this.giveBack();
   }
 
   override settle(epoch: number, coreToken: number, kind: 0 | 1, value: unknown): void {
     if (!this.inCore) this.look();
     super.settle(epoch, coreToken, kind, value);
-    this.hold();
+    this.giveBack();
   }
 
   /** Catches up with the main thread. */
@@ -184,16 +183,20 @@ export class WorkerRuntime extends ObservationsRuntime {
     this.capped = capped;
   }
 
-  /** Tells other threads what this worker's open calls hold, and counts those refused. */
-  private hold(): void {
-    const { block, core } = this;
-    block.hold(CALLS, this.invocations.size + (core?.openCalls ?? 0));
-    block.hold(PAIRS, core?.openPairs ?? 0);
-    block.hold(START_BYTES, core?.startBytes ?? 0);
-    block.hold(SPAN_BYTES, core?.spanBytes ?? 0);
+  /** Leaves other workers the room that this one's open calls no longer take, and counts the calls that found none. */
+  private giveBack(): void {
+    const { core } = this;
+    this.keep(CALLS, this.invocations.size + (core?.openCalls ?? 0));
+    this.keep(PAIRS, core?.openPairs ?? 0);
+    this.keep(START_BYTES, core?.startBytes ?? 0);
+    this.keep(SPAN_BYTES, core?.spanBytes ?? 0);
     if (this.openCallsRefused === 0) return;
     this.records.refuse('open_call_limit', this.openCallsRefused);
     this.openCallsRefused = 0;
+  }
+
+  private keep(kind: number, total: number): void {
+    if (this.block.held(kind) !== total) this.block.setHeld(kind, total);
   }
 
   /** The limit on errors in the SDK is one for all workers. */
