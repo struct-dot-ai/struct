@@ -5,6 +5,7 @@
  *
  * What the worker can't pass on it counts, by reason and definition, in the block itself. So the
  * main thread learns of every lost record even when the block is full or the worker is terminated.
+ * The modules a worker loads arrive in the same order.
  */
 import { append, saved, utf8, viewLength } from './primordials.js';
 import { drawRandom, type MetricAction, type PassOn } from './core/core.js';
@@ -24,7 +25,7 @@ import {
   Writer,
 } from './core/codec.js';
 import { RING_BYTES } from '../worker-threads.js';
-import { type Block, COUNT_ROWS, MESSAGE_HEAD_BYTES, SPARE_BYTES } from './worker-memory.js';
+import { type Block, COUNT_ROWS, MESSAGE_HEAD_BYTES, MODULE, SPARE_BYTES } from './worker-memory.js';
 import { MetricWriter } from './worker-metrics.js';
 
 const ENTRY = 0;
@@ -213,6 +214,14 @@ export class RecordWriter implements PassOn {
 const NO_ROOM = { noRoom: true };
 const UNREADABLE = { unreadable: true };
 
+/** A module a worker loaded: its functions, guarded and not. */
+export interface WorkerModule {
+  file: string;
+  sites: { symbol: string; line: number | null; params: (string | null)[]; async: boolean; kind: string }[];
+  unguarded: { symbol: string; reason: string }[];
+}
+type ModuleText = [file: string, sites: [string, number | null, (string | null)[], boolean, string][], skipped: [string, string][]];
+
 /** What the main thread does with what a worker passed on. */
 export interface RecordTarget {
   /** Whether the queue takes another record. What it can't take yet stays in the worker's block. */
@@ -221,18 +230,23 @@ export interface RecordTarget {
   /** Counts lost records of an entry, or of none that is known. */
   lose(entry: Entry | undefined, reason: string, count: number): void;
   refuse(reason: string, count: number, id: Uint8Array | undefined): void;
+  /** Takes one part of a module's listing, for `readModule`. */
+  module(id: string, part: number, listing: string): void;
 }
 
 /** What a worker's messages so far have defined: later ones, and its counts, refer to it by number. */
 export interface Defined {
   entries: Record<number, Entry | undefined>;
   rows: ((target: RecordTarget, count: number) => void)[];
+  /** How many messages with modules were read. */
+  modules: number;
 }
 
 export function nothingDefined(): Defined {
   return {
     entries: { __proto__: null } as unknown as Defined['entries'],
     rows: [(target, count) => target.lose(undefined, 'queue_full', count)],
+    modules: 0,
   };
 }
 
@@ -244,9 +258,9 @@ export class RecordReader {
    * nothing of that is left. A message that can't be read is counted as `decode_failed`; past one with
    * an impossible length, where the next starts is unknown, so the rest goes with it.
    */
-  read(target: RecordTarget): boolean {
+  read(target: RecordTarget, end?: number): boolean {
     const { rows } = this.defined;
-    const from = new Reader(this.block.unread());
+    const from = new Reader(this.block.unread(end));
     const length = viewLength(from.bytes);
     let at = 0;
     while (at < length && target.hasRoom()) {
@@ -288,6 +302,10 @@ export class RecordReader {
       target.offer(this.event(from), charge);
     } else if (kind === SPAN) {
       target.offer(this.span(from), charge);
+    } else if (kind === MODULE) {
+      this.defined.modules++;
+      const part = from.u32(), id = from.text(from.u32());
+      target.module(id, part, from.text(from.end - from.at));
     } else {
       throw UNREADABLE;
     }
@@ -326,6 +344,21 @@ export class RecordReader {
     }
     return new SpanRecord(traceId, parentSpanId, flags, start, duration, completion, status, message, contributions, ids, traceState);
   }
+}
+
+/** The module whose functions are listed in these parts, of which some may be missing yet. */
+export function readModule(listings: Record<number, string>): WorkerModule {
+  const module: WorkerModule = { file: '', sites: [], unguarded: [] }, parts = saved.keys(listings);
+  for (let l = 0; l < parts.length; l++) {
+    const listing = saved.parseJson(listings[+parts[l]]) as ModuleText;
+    const sites = listing[1], skipped = listing[2];
+    module.file = listing[0];
+    for (let i = 0; i < sites.length; i++) {
+      append(module.sites, { symbol: sites[i][0], line: sites[i][1], params: sites[i][2], async: sites[i][3], kind: sites[i][4] });
+    }
+    for (let i = 0; i < skipped.length; i++) append(module.unguarded, { symbol: skipped[i][0], reason: skipped[i][1] });
+  }
+  return module;
 }
 
 const float = new Float64Array(1);

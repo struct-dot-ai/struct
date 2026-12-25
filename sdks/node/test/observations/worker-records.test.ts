@@ -47,6 +47,7 @@ class Kept implements RecordTarget {
     const key = `${id?.[0] ?? '-'} ${reason}`;
     this.refused[key] = (this.refused[key] ?? 0) + count;
   };
+  module = () => undefined;
 }
 
 function batch(records: (EventRecord | SpanRecord)[]): Uint8Array {
