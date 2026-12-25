@@ -725,7 +725,7 @@ import { resize } from './resize';
 
 With Next.js and Turbopack, your own imports load before that line. Import your code after it instead: `const { resize } = await import('./resize');`.
 
-If an Observation of a function that only workers run stays `unhealthy` with the code `pending_import`, its worker is missing the flag or the line.
+If an Observation of a function that only workers run stays `unhealthy` with the code `pending_import`, its worker is missing the flag or the line. If the main thread runs the function too, nothing reports that: the main thread's calls arrive and the worker's are missing.
 
 Workers only record. The main thread fetches the Observations, sends what the workers recorded and reports health once for the process. So:
 
