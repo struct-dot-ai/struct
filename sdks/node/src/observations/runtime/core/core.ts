@@ -171,6 +171,8 @@ interface Module {
   file: string | null;
   sites: Site[];
   unguarded: { symbol: string; reason: string }[];
+  /** Only worker threads loaded it: it says what an Observation finds there, and nothing here calls it. */
+  worker: boolean;
 }
 
 interface Definition {
@@ -815,7 +817,25 @@ export class Core {
 
   /** Registers a transformed module's sites. Its reference (index + 1), or 0. */
   registerModule(id: string, registration: { file?: unknown; sites: unknown[]; unguarded?: unknown[] }): number {
-    if (this.moduleIds[id] !== undefined) return 0;
+    const reference = this.addModule(id, registration, false);
+    if (reference !== 0) this.rebind();
+    return reference;
+  }
+
+  hasMetric(id: string): boolean {
+    return this.instruments[id] !== undefined;
+  }
+
+  /** Registers modules that worker threads loaded, unless this thread did too. */
+  registerWorkerModules(modules: readonly { id: string; file: string; sites: unknown[]; unguarded: unknown[] }[]): void {
+    let added = false;
+    for (let i = 0; i < modules.length; i++) if (this.addModule(modules[i].id, modules[i], true) !== 0) added = true;
+    if (added) this.rebind();
+  }
+
+  private addModule(id: string, registration: { file?: unknown; sites: unknown[]; unguarded?: unknown[] }, worker: boolean): number {
+    const known = this.moduleIds[id];
+    if (known !== undefined && !this.modules[known].worker) return 0;
     const sites: Site[] = [];
     const symbols = { __proto__: null } as unknown as Record<string, boolean>;
     for (let i = 0; i < registration.sites.length; i++) {
@@ -840,9 +860,15 @@ export class Core {
       const item = rawUnguarded[i] as { symbol?: unknown; reason?: unknown };
       if (typeof item.symbol === 'string' && typeof item.reason === 'string') append(unguarded, { symbol: item.symbol, reason: item.reason });
     }
+    const module: Module = { id, file: typeof registration.file === 'string' ? registration.file : null, sites, unguarded, worker };
+    if (known !== undefined && worker) {
+      // Another version of a file, in a newer worker.
+      put(this.modules, known, module);
+      return known + 1;
+    }
+    // One this thread loads after a worker did takes a reference of its own: the sites may differ.
     this.moduleIds[id] = this.modules.length;
-    append(this.modules, { id, file: typeof registration.file === 'string' ? registration.file : null, sites, unguarded });
-    this.rebind();
+    append(this.modules, module);
     return this.modules.length;
   }
 
@@ -1687,6 +1713,11 @@ export class Core {
     if (this.batchReady(false)) this.onBatchReady?.();
   }
 
+  /** Whether a record of a worker thread's goes in now. It can wait in the worker's memory, so half of the queue is left for this thread's own. */
+  get hasRoom(): boolean {
+    return this.queueBytes < QUEUE_BYTES / 2;
+  }
+
   /** Counts records and measurements a worker thread lost, of `entry` when it could say whose. A metric's are of all with a share in it. */
   loseWorkers(entry: Entry | undefined, reason: string, count: number): void {
     if (entry === undefined) this.refuse(reason, count);
@@ -2111,6 +2142,22 @@ export class Core {
     const out: [string, number][] = [];
     for (let i = 0; i < names.length; i++) append(out, [names[i], this.refusedCounts[names[i]]] as [string, number]);
     return out;
+  }
+
+  /** Calls `visit` with each function an enabled Observation names. */
+  eachTarget(visit: (module: string, symbol: string) => void): void {
+    const { definitions, observations } = this.config;
+    for (let o = 0; o < observations.length; o++) {
+      const { enabled, offers, temporary } = observations[o];
+      const lists = enabled ? [offers, temporary?.offers ?? []] : [];
+      for (let l = 0; l < lists.length; l++) {
+        for (let i = 0; i < lists[l].length; i++) {
+          const body = definitions[lists[l][i]]?.artifact?.definition;
+          const target = isRecord(body) ? body.target : undefined;
+          if (isRecord(target) && typeof target.module === 'string' && typeof target.symbol === 'string') visit(target.module, target.symbol);
+        }
+      }
+    }
   }
 
   /** The core's counters and selection outcomes. */

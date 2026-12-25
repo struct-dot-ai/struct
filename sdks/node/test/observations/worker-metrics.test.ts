@@ -107,7 +107,7 @@ function worker(memory: WorkerMemory, thread: number, redaction?: string[]) {
 }
 function take(main: Core, block: Block): void {
   const target = {
-    hasRoom: () => true, knows: () => true, offer: () => undefined,
+    hasRoom: () => true, knows: () => true, offer: () => undefined, module: () => undefined,
     lose: (entry: Entry | undefined, reason: string, count: number) => main.loseWorkers(entry, reason, count),
     refuse: (reason: string, count: number, id: Uint8Array | undefined) => main.refuseWorkers(reason, count, id),
     measure: (measured: Measured) => main.measureWorkers(measured),

@@ -15,14 +15,17 @@ import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 
 import { getObservationsState } from '../../src/global-state.js';
 import { supportsLoadTimeTransform } from '../../src/observations/load-hook.js';
-import type { Core } from '../../src/observations/runtime/core/core.js';
+import { Core } from '../../src/observations/runtime/core/core.js';
 import { BATCH_PATH, Delivery } from '../../src/observations/runtime/delivery.js';
 import { Health } from '../../src/observations/runtime/health.js';
 import { nodeHttp, type HttpResponse } from '../../src/observations/runtime/http.js';
 import { startObservations } from '../../src/observations/runtime/index.js';
-import { RUNTIME_SYMBOL, type ObservationsRuntime } from '../../src/observations/runtime/runtime.js';
+import { type ModuleRecord, RUNTIME_SYMBOL, type ObservationsRuntime } from '../../src/observations/runtime/runtime.js';
+import { MESSAGE_HEAD_BYTES, MODULE, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
+import { RecordWriter } from '../../src/observations/runtime/worker-records.js';
+import { BLOCK_BYTES, connectThreads, CONTROL_BYTES, freeBlock, peekThreads } from '../../src/observations/worker-threads.js';
 import { OtlpSink, decodeLogs, itemsOf } from '../helpers/otlp-sink.js';
-import { cleanupHarness, compile, decodeAll, ENVIRONMENT, fakeApi, healthLogger, SERVICE } from './runtime-harness.js';
+import { cleanupHarness, compile, configPackage, decodeAll, ENVIRONMENT, fakeApi, healthLogger, type ObservationEntry, SERVICE } from './runtime-harness.js';
 import { evaluate, guard } from './transform-harness.js';
 
 const broken = vi.hoisted(() => ({ gzip: false, delays: [] as number[] }));
@@ -66,20 +69,31 @@ const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 const until = (done: () => boolean) => vi.waitUntil(done, { timeout: 5_000, interval: 1 });
 const compressed = (delivery: Delivery) => Reflect.get(delivery, 'compressingBytes') === 0;
 
+/** Tells the main thread that a worker thread loaded a module with these functions. */
+function moduleMessage(id: string, sites: ModuleRecord['sites']): Buffer {
+  const listing = JSON.stringify([file, sites.map(({ symbol, line, params, async, kind }) => [symbol, line, params, async, kind]), []]);
+  const message = Buffer.concat([Buffer.alloc(MESSAGE_HEAD_BYTES + 8), Buffer.from(id), Buffer.from(listing)]);
+  message[0] = MODULE;
+  message.writeUInt32LE(message.length, 1);
+  message.writeUInt32LE(Buffer.byteLength(id), MESSAGE_HEAD_BYTES + 4);
+  return message;
+}
+
 async function fixture(body: unknown = SMALL, receive: (events: () => number[]) => HttpResponse | Promise<HttpResponse> = () => answer(202), others = {}) {
   const records = compile(Object.entries({ queue: body, ...others }).map(([observation, definition]) => ({ observation, definition })));
   const outputs = Object.fromEntries(records.flatMap(({ observation, record }) =>
     (record.encodings as { id: string; definition: { kind: string } }[]).map(({ id, definition }) => [id, `${observation} ${definition.kind}`])));
   const api = await fakeApi();
-  /** Serves each Observation, one named `id@2` as revision 2 of `id` once that is asked for. */
-  const serve = (upTo: number) => api.serve(records, Object.values(Object.fromEntries(records.flatMap(({ observation, record }) => {
+  /** Each Observation, one named `id@2` as revision 2 of `id` once that is asked for. */
+  const observations = (upTo: number) => Object.values(Object.fromEntries(records.flatMap(({ observation, record }): [string, ObservationEntry][] => {
     const [id, revision = 1] = observation.split('@');
     return Number(revision) > upTo ? [] : [[id, { id, revision: Number(revision), definitions: [record.artifact.definition_id] }]];
-  }))));
-  const publish = (upTo: number) => (serve(upTo), runtime.pollNow());
+  })));
+  const publish = (upTo: number) => (api.serve(records, observations(upTo)), runtime.pollNow());
   const eventsOf = (batch: Buffer) => decodeAll(batch, records).events.map((event) => Number(event.fields.n.int));
   const accepted: Buffer[] = [];
   const health = healthLogger();
+  connectThreads();
   const { runtime } = startObservations({
     apiKey: 'sk-runtime-test', apiUrl: api.url, endpoint: api.url, service: SERVICE, environment: ENVIRONMENT,
     resource: { 'service.name': SERVICE }, sdkVersion: '0.0.0-dev.1', logger: () => health.logger, env: {}, random: () => 0.5, intervalMs: 60_000,
@@ -97,9 +111,12 @@ async function fixture(body: unknown = SMALL, receive: (events: () => number[]) 
   clearInterval(Reflect.get(runtime, 'tickTimer') as NodeJS.Timeout);
   let next = 0, elapsed = 0;
   Reflect.set(runtime.health, 'now', () => Date.now() + elapsed);
+  const threads = peekThreads()!;
   onTestFinished(async () => {
     runtime.stop();
     delete (globalThis as Record<symbol, unknown>)[RUNTIME_SYMBOL];
+    for (let at = CONTROL_BYTES; at < threads.shared.byteLength; at += BLOCK_BYTES) freeBlock(threads.shared, at);
+    Object.assign(threads, { readers: Object.create(null), modules: Object.create(null) });
     await api.close();
     Health.resetSharedForTests();
   });
@@ -112,6 +129,23 @@ async function fixture(body: unknown = SMALL, receive: (events: () => number[]) 
       for (let i = 0; i < count; i++) take({ n: next++, text });
     },
     captured: () => next,
+    /** What captures in a worker thread, here in this one: that waits in shared memory until the runtime reads it. */
+    worker: (thread: number, module = '@acme/agent/' + file, untold = 0, told = true) => {
+      const { sites } = (Reflect.get(runtime, 'modules') as ModuleRecord[])[0];
+      const block = new WorkerMemory(threads).claim(thread)!, core = new Core(() => null);
+      const message = moduleMessage(module, sites);
+      block.announce(1 + untold);
+      if (told) block.write(message, message.length);
+      core.passOn = new RecordWriter(block);
+      expect(core.configure({ resource: [] })).toBeNull();
+      const loaded = core.registerModule(module, { sites });
+      const { payload, ...size } = configPackage(records, observations(1));
+      expect(core.init(Buffer.from(JSON.stringify({ format: 'struct-config/1', kind: 'full', scope: { incarnation: 'r' }, ...size })), payload)).toBeNull();
+      const [reference] = core.bind(loaded, sites.length);
+      return (count: number, text = 'a'.repeat(4_096)) => {
+        for (let i = 0; i < count; i++) core.exit(core.enter(reference, undefined, [{ n: next++, text }], next), 0, undefined, next);
+      };
+    },
     /** Starts a call, serves a revision meanwhile, and returns what ends the call. */
     holdThrough: async (revision: number) => {
       const { promise, resolve } = Promise.withResolvers<void>();
@@ -229,6 +263,53 @@ it('ends a flush once all that waited when it started has arrived, whatever is c
   expect(new Set(covered.map((point) => JSON.stringify(point))).size).toBe(80_400);
   expect(f.batches().flat().slice(0, 2_010)).toEqual(numbers(2_010));
 }, 60_000);
+
+it('ends a flush once all that worker threads captured before it has arrived, though the queue had no room for it', async () => {
+  const workers: ((count: number) => void)[] = [];
+  const f = await fixture(LARGE, (events) => {
+    if (events()[0] >= 262) return new Promise(() => undefined);
+    for (const capture of workers) capture(2);
+    return answer(202);
+  });
+  for (const thread of [1, 2]) workers.push(f.worker(thread));
+  f.capture(254);
+  for (const capture of workers) capture(4);
+  expect(f.core.hasRoom).toBe(false);
+  await f.runtime.forceFlush();
+  expect(f.batches().flat().slice(0, 262)).toEqual(numbers(262));
+  expect(f.captured()).toBeGreaterThan(f.batches().flat().length);
+});
+
+const module = '@acme/agent/src/job.ts';
+const job = { ...SMALL, target: { ...SMALL.target, module }, emit: { metrics: counters(1) } };
+
+it('keeps what a worker thread measured until it has read of that function, not of all that thread loaded', async () => {
+  const f = await fixture(LARGE, undefined, { job });
+  f.capture(254);
+  // The queue has no room, so the message about the module waits too. The worker never gets to the one about the next.
+  f.worker(1, module, 1)(3);
+  f.runtime.tickNow();
+  await f.runtime.forceFlush();
+  expect(f.runtime.coreHealth()!.refused).toEqual({});
+  expect(f.decoded().flatMap((batch) => batch.metrics).map(({ value }) => value)).toEqual([254, 255, 256].map((n) => ({ sum: String(n) })));
+});
+
+it('counts what a worker thread measured as lost once the app stops, when it never got to tell of that function', async () => {
+  const f = await fixture(SMALL, undefined, { job });
+  f.worker(1, module, 0, false)(3);
+  await f.runtime.forceFlush();
+  expect(f.runtime.coreHealth()!.refused).toEqual({});
+  f.runtime.quiesce();
+  f.runtime.reportUnsent();
+  expect(f.runtime.coreHealth()!.refused).toEqual({ metric_unregistered: 3 });
+});
+
+it('reports the last value a worker thread measured before the app stopped, when it is lost', async () => {
+  const f = await fixture({ ...SMALL, emit: { metrics: counters(1) } }, () => answer(400));
+  f.worker(1)(1);
+  f.runtime.quiesce();
+  expect(await f.reports()).toEqual([`queue ${rejected}`]);
+});
 
 it('waits in a flush, up to its deadline, for room that an earlier runtime still takes', async () => {
   const f = await fixture();
