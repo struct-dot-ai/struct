@@ -27,6 +27,7 @@ import { callSetup } from '../api/setup.js';
 import { type Credential, resolveCredential } from '../auth/credentials.js';
 import { CliError, info, isJsonOutput, result, usageError } from '../cli/runtime.js';
 import { readTextInput } from '../cli/input.js';
+import { selectedCommand } from '../config/target.js';
 
 const STRUCT_MD_SLUG = 'struct-md';
 const DEFAULT_CHANGE_REASON = 'Updated from the Struct CLI';
@@ -88,7 +89,7 @@ export async function structMdShowCommand(): Promise<void> {
     if (!memory.body) {
       info(
         memory.canBootstrap
-          ? 'STRUCT.md is empty. Run `struct agent memory struct-md generate` to have an agent write it.'
+          ? `STRUCT.md is empty. Run \`${selectedCommand()} agent memory struct-md generate\` to have an agent write it.`
           : 'STRUCT.md is empty.'
       );
     }
@@ -155,7 +156,7 @@ export async function structMdGenerateCommand(options: StructMdGenerateOptions):
       throw new CliError(
         'struct_md_generation_not_allowed',
         'STRUCT.md changed while generation was starting, so nothing is being generated. ' +
-          'Run `struct agent memory struct-md show` to see it.'
+          `Run \`${selectedCommand()} agent memory struct-md show\` to see it.`
       );
     }
     info('STRUCT.md is already being generated.');
@@ -163,7 +164,7 @@ export async function structMdGenerateCommand(options: StructMdGenerateOptions):
   if (!options.wait) {
     result(
       memory,
-      `${summary(memory)}. Run \`struct agent memory struct-md show\` to check on it.`
+      `${summary(memory)}. Run \`${selectedCommand()} agent memory struct-md show\` to check on it.`
     );
     return;
   }
@@ -173,7 +174,7 @@ export async function structMdGenerateCommand(options: StructMdGenerateOptions):
     new CliError(
       'timeout',
       `STRUCT.md is still being generated after ${timeoutSeconds} seconds. ` +
-        'Run `struct agent memory struct-md show` to check on it later.'
+        `Run \`${selectedCommand()} agent memory struct-md show\` to check on it later.`
     );
   while (memory.bootstrapStatus === 'in_progress') {
     if (Date.now() >= deadline) throw timedOut();
@@ -194,14 +195,14 @@ export async function structMdGenerateCommand(options: StructMdGenerateOptions):
     throw new CliError(
       'struct_md_generation_failed',
       `STRUCT.md generation failed${memory.bootstrapError ? `: ${memory.bootstrapError.replace(/\.+$/, '')}` : ''}. ` +
-        'Run `struct agent memory struct-md generate` to try again.'
+        `Run \`${selectedCommand()} agent memory struct-md generate\` to try again.`
     );
   }
   if (memory.bootstrapStatus !== 'completed') {
     // For example a Struct admin reset the generation while it ran.
     throw new CliError(
       'struct_md_generation_cancelled',
-      'STRUCT.md generation was reset. Run `struct agent memory struct-md generate` to start again.'
+      `STRUCT.md generation was reset. Run \`${selectedCommand()} agent memory struct-md generate\` to start again.`
     );
   }
   result(memory, `Generated ${summary(memory)}.`);
@@ -232,7 +233,7 @@ export async function structMdEditCommand(options: StructMdEditOptions): Promise
     throw new CliError(
       'struct_md_generating',
       'STRUCT.md is being generated. Edit it after generation finishes ' +
-        '(`struct agent memory struct-md generate --wait` waits for it).'
+        `(\`${selectedCommand()} agent memory struct-md generate --wait\` waits for it).`
     );
   }
   const version = expectedVersion ?? current.version;
@@ -252,7 +253,7 @@ export async function structMdEditCommand(options: StructMdEditOptions): Promise
     if (error instanceof ApiError && error.code === 'memory_version_conflict') {
       throw new CliError(
         error.code,
-        `STRUCT.md changed after version ${version}. Run \`struct agent memory struct-md show\`, ` +
+        `STRUCT.md changed after version ${version}. Run \`${selectedCommand()} agent memory struct-md show\`, ` +
           'merge your changes, and try again.'
       );
     }

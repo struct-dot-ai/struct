@@ -96,9 +96,25 @@ unapproved client gets `disabled` with reason `client_not_approved`. Both respon
 carry the same installation `scopeId` that a later published configuration will use. Inspect the
 descriptor kind before trying to fetch a package.
 
-See `runtime_descriptors_emit_the_configured_installation_scope_id`.
+`struct-sdk-rust` identifies the `rust` runtime but is not approved by the standard policy.
+If a program embedding the API supplies a rule for that client, versions follow SemVer, as for
+Node. For example, `1.0.0` is a release and `0.0.0-dev.12` requires private-build approval.
+Python's `0.dev12` and the abbreviated `1.0` are not valid Rust client versions.
+
+Before upgrading, check any explicit Rust rule. Its minimum, maximum, blocked versions and
+native module minimum previously used Python version syntax. Write each as a complete SemVer
+version, for example `2.0.0` instead of `2.0`. If any restriction is invalid, the whole Rust
+rule denies delivery, including private builds, until corrected. Configuration returns
+`disabled` and artifact downloads return HTTP 403, both with `client_not_approved`.
+
+See `runtime_descriptors_emit_the_configured_installation_scope_id`,
+`recognizing_the_rust_runtime_does_not_approve_the_client`, `an_explicit_rust_rule_uses_semver`,
+`an_invalid_rust_rule_withholds_configuration_and_downloads` and
+`only_approved_rust_polls_record_a_runtime_and_a_failed_write_is_retried`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+Verified by: [runtime.rs](../../crates/struct-api/src/observations/runtime.rs)
+Verified by: [observation_surroundings.rs](../../crates/struct-store/tests/observation_surroundings.rs)
 
 ## OBS-9 — Say whether each process ran a preview's hooks
 
@@ -220,3 +236,21 @@ Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 See `publication_and_the_typed_writer_allow_the_same_fields`.
 
 Verified by: [observations.rs](../../crates/struct-server/src/observations.rs)
+
+## OBS-11 — Report author intent beside live delivery
+
+A verification gives each Observation an `activationExpectation`, read from the revision it
+checks. It is `awaiting_code` when the Observation is in the baseline and its description starts
+with the exact line `[awaiting-code]`, ended by LF or CRLF. Any other description gives
+`current_code`, and so does an Observation that only an overlay offers.
+
+Intent never changes the evidence. A marked baseline the SDK refuses is `awaiting_code` and
+`unhealthy` with its original reason, and counts as unhealthy in the summary. An overlay or a stop
+keeps the baseline's intent. Struct neither detects deployments nor clears the line; clearing it
+with `setDescription` changes only the expectation.
+
+See `a_baseline_awaiting_code_is_told_from_its_live_status` and
+`the_last_of_501_observations_is_found_across_pages_and_publications`.
+
+Verified by: [observation_reads_scenarios.rs](../../crates/struct-api/tests/observation_reads_scenarios.rs)
+Verified by: [observation_reads_stores.rs](../../crates/struct-store/tests/observation_reads_stores.rs)

@@ -68,14 +68,33 @@ const CONCURRENCY: usize = 4;
 /// What Struct QL's error for a metric with no samples says. An absent metric is no failure.
 const ABSENT_METRIC: &str = "has no samples of it";
 const RESOLVED_HEALTH_REASONS: [&str; 3] = ["recovered", "stopped", "expired"];
-/// The SDK's health records, and the records that name the Observations of a whole-slice one.
-pub const HEALTH_EVENT_NAMES: [&str; 2] = [
+pub const DETAIL_EVENT: &str = "struct.observations.health.detail";
+pub const HEALTH_EVENT_NAMES: [&str; 3] = [
     "struct.observations.health",
     "struct.observations.health.representative_id",
+    DETAIL_EVENT,
 ];
 const BUSY_MESSAGE: &str = "Struct's telemetry reads are busy right now. Try again in 5 seconds.";
 pub const TIMED_OUT: &str =
     "Observation verification exceeded its time budget; narrow --since or pass --observation.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthDetail {
+    pub detail_code: String,
+    pub detail: String,
+}
+
+impl HealthDetail {
+    pub(super) fn read(get: impl Fn(&str) -> String) -> Option<Self> {
+        let detail_code = get("struct.observations.detail_code");
+        let detail = get("struct.observations.detail");
+        (!detail_code.is_empty() && !detail.is_empty()).then_some(Self {
+            detail_code,
+            detail,
+        })
+    }
+}
 
 /// The latest unresolved SDK health condition of one stream and condition key.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -86,6 +105,8 @@ pub struct HealthIssue {
     pub observation_id: Option<String>,
     pub reason: String,
     pub code: Option<String>,
+    #[serde(flatten)]
+    pub detail: Option<HealthDetail>,
     pub process_sequence: i64,
     pub overflow_count: i64,
     #[serde(serialize_with = "serialize_optional_datetime")]
@@ -99,6 +120,7 @@ pub struct VerificationItem {
     pub observation_id: String,
     pub enabled: bool,
     pub status: &'static str,
+    pub activation_expectation: &'static str,
     pub trace_count: i64,
     pub log_count: i64,
     pub metrics_seen: Vec<String>,
@@ -209,6 +231,7 @@ pub fn fold_active_health_issues(
     rows: &[RowValue],
 ) -> (Vec<HealthIssue>, HashMap<String, Vec<HealthIssue>>) {
     let mut latest: HashMap<(String, String), HealthIssue> = HashMap::new();
+    let mut details = HashMap::new();
     for raw in rows {
         let row = match entry(raw, "fields") {
             Some(fields @ RowValue::Map(_)) => fields,
@@ -219,12 +242,21 @@ pub fn fold_active_health_issues(
         };
         let stream_id = str_attr(attributes, "struct.observations.stream_id");
         let condition_key = str_attr(attributes, "struct.observations.condition_key");
-        let reason = str_attr(attributes, "struct.observations.reason");
-        if stream_id.is_empty() || condition_key.is_empty() || reason.is_empty() {
+        if stream_id.is_empty() || condition_key.is_empty() {
             continue;
         }
         let sequence = int_attr(attributes, "struct.observations.process_sequence", -1);
         if sequence < 0 {
+            continue;
+        }
+        if str_attr(row, "log.event_name") == DETAIL_EVENT {
+            if let Some(detail) = HealthDetail::read(|key| str_attr(attributes, key)) {
+                details.insert((stream_id, condition_key, sequence), detail);
+            }
+            continue;
+        }
+        let reason = str_attr(attributes, "struct.observations.reason");
+        if reason.is_empty() {
             continue;
         }
         let observation_id = Some(str_attr(attributes, "struct.observations.observation_id"))
@@ -236,6 +268,7 @@ pub fn fold_active_health_issues(
             observation_id,
             reason,
             code,
+            detail: None,
             process_sequence: sequence,
             overflow_count: int_attr(attributes, "struct.observations.overflow_count", 0),
             last_seen_at: row_time(entry(row, "timestamp")),
@@ -258,10 +291,15 @@ pub fn fold_active_health_issues(
     issues.sort_by(|a, b| (&a.condition_key, &a.stream_id).cmp(&(&b.condition_key, &b.stream_id)));
     let mut process = Vec::new();
     let mut by_observation: HashMap<String, Vec<HealthIssue>> = HashMap::new();
-    for issue in issues {
+    for mut issue in issues {
         if RESOLVED_HEALTH_REASONS.contains(&issue.reason.as_str()) {
             continue;
         }
+        issue.detail = details.remove(&(
+            issue.stream_id.clone(),
+            issue.condition_key.clone(),
+            issue.process_sequence,
+        ));
         match issue.observation_id.clone() {
             Some(id) => by_observation.entry(id).or_default().push(issue),
             None => process.push(issue),
@@ -310,13 +348,19 @@ fn health_document(
     cursor: Option<&str>,
 ) -> Json {
     let filter = FilterNode::And(vec![
-        eq("log.event_name", HEALTH_EVENT_NAMES[0]),
+        FilterNode::In {
+            key: "log.event_name".into(),
+            values: [HEALTH_EVENT_NAMES[0], DETAIL_EVENT]
+                .map(|name| Literal::Str(name.into()))
+                .into(),
+            negated: false,
+        },
         eq("service.name", service),
         eq("resource.deployment.environment.name", environment),
     ]);
     let mut query = json!({
         "name": "health", "signal": "logs", "filter": print_filter(&filter),
-        "select": ["timestamp", "severity_number", "attributes"], "limit": HEALTH_PAGE_LIMIT,
+        "select": ["timestamp", "log.event_name", "attributes"], "limit": HEALTH_PAGE_LIMIT,
     });
     if let Some(cursor) = cursor {
         query["cursor"] = json!(cursor);
@@ -876,6 +920,19 @@ async fn declared_by_observation(
     Ok(out)
 }
 
+/// Which code an Observation's author expects it to run on: `awaiting_code` when the first line of
+/// its baseline's description is `[awaiting-code]`. An overlay's description never says so.
+fn activation_expectation(observation: &Observation) -> &'static str {
+    let marked = ["[awaiting-code]\n", "[awaiting-code]\r\n"]
+        .iter()
+        .any(|line| observation.description.starts_with(line));
+    if observation.baseline_revision > 0 && marked {
+        "awaiting_code"
+    } else {
+        "current_code"
+    }
+}
+
 /// What every Observation's check of one scope shares.
 struct ScopeChecks<'a> {
     check: &'a Check<'a>,
@@ -894,6 +951,7 @@ impl ScopeChecks<'_> {
         index: usize,
         observation: &Observation,
     ) -> Result<(usize, VerificationItem), Failure> {
+        let activation_expectation = activation_expectation(observation);
         let issues = self
             .by_observation
             .get(&observation.observation_id)
@@ -906,6 +964,7 @@ impl ScopeChecks<'_> {
                     observation_id: observation.observation_id.clone(),
                     enabled: false,
                     status: "stopped",
+                    activation_expectation,
                     trace_count: 0,
                     log_count: 0,
                     metrics_seen: Vec::new(),
@@ -939,6 +998,7 @@ impl ScopeChecks<'_> {
                 observation_id: observation.observation_id.clone(),
                 enabled: true,
                 status,
+                activation_expectation,
                 trace_count: found.trace_count,
                 log_count: found.log_count,
                 metrics_seen: found.metrics_seen,
@@ -1078,6 +1138,40 @@ mod tests {
     }
 
     #[test]
+    fn details_only_explain_the_exact_active_report_in_either_order() {
+        let detail = RowValue::Map(vec![
+            ("log.event_name".into(), text(DETAIL_EVENT)),
+            (
+                "attributes".into(),
+                RowValue::Map(vec![
+                    ("struct.observations.stream_id".into(), text("s1")),
+                    ("struct.observations.condition_key".into(), text("k")),
+                    ("struct.observations.process_sequence".into(), text("2")),
+                    ("struct.observations.detail_code".into(), text("missing")),
+                    ("struct.observations.detail".into(), text("No order_id")),
+                ]),
+            ),
+        ]);
+        let mut rows = vec![
+            detail,
+            health("s1", "k", "refused", "2", "job", 0),
+            health("s2", "k", "refused", "2", "", 0),
+            health("s1", "other", "refused", "2", "", 0),
+        ];
+        for _ in 0..2 {
+            let (process, by_id) = fold_active_health_issues(&rows);
+            assert!(process.iter().all(|issue| issue.detail.is_none()));
+            let issue = json!(by_id["job"][0]);
+            assert_eq!(issue["detailCode"], "missing");
+            assert_eq!(issue["detail"], "No order_id");
+            rows.reverse();
+        }
+        rows.push(health("s1", "k", "refused", "3", "job", 0));
+        let (_, by_id) = fold_active_health_issues(&rows);
+        assert!(json!(by_id["job"][0]).get("detail").is_none());
+    }
+
+    #[test]
     fn health_folds_to_the_highest_sequence_and_leaves_resolved_conditions_out() {
         let rows = vec![
             health("s1", "c1", "queue_full", "3", "", 1_000_000),
@@ -1147,13 +1241,13 @@ mod tests {
             logs,
             "(struct.observation.id = 'job.done' AND service.name = 'checkout' AND \
              resource.deployment.environment.name = 'production' AND NOT log.event_name IN \
-             ('struct.observations.health', 'struct.observations.health.representative_id'))"
+             ('struct.observations.health', 'struct.observations.health.representative_id', 'struct.observations.health.detail'))"
         );
         let page = health_document("check\"out", "prod'uction", &since, &now, Some("abc"));
         let query = &page.get("queries").unwrap().as_array().unwrap()[0];
         assert_eq!(
             query.get("filter").unwrap().as_str().unwrap(),
-            "(log.event_name = 'struct.observations.health' AND service.name = 'check\"out' AND \
+            "(log.event_name IN ('struct.observations.health', 'struct.observations.health.detail') AND service.name = 'check\"out' AND \
              resource.deployment.environment.name = 'prod\\'uction')"
         );
         assert_eq!(query.get("cursor").unwrap().as_str(), Some("abc"));

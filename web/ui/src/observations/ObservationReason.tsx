@@ -43,10 +43,14 @@ export function ObservationReason({
               <span className="wrap-anywhere">
                 <span className="sr-only">Report from the SDK: </span>
                 {report.reason}
+                {report.detail ? <span className="mt-1 block">{report.detail}</span> : null}
               </span>
               <span className="wrap-anywhere">
                 <span className="text-ink-mid sm:sr-only">Code </span>
                 <span className="text-ink font-mono text-[11px]">{report.code ?? '–'}</span>
+                {report.detailCode ? (
+                  <span className="mt-1 block font-mono text-[11px]">{report.detailCode}</span>
+                ) : null}
               </span>
               <span className="tabular-nums">
                 <span className="text-ink-mid sm:sr-only">Last seen </span>

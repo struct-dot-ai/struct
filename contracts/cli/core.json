@@ -3642,6 +3642,12 @@
           "conditionKey": {
             "type": "string"
           },
+          "detail": {
+            "type": "string"
+          },
+          "detailCode": {
+            "type": "string"
+          },
           "lastSeenAt": {
             "anyOf": [
               {
@@ -4417,6 +4423,12 @@
               }
             ]
           },
+          "detail": {
+            "type": "string"
+          },
+          "detailCode": {
+            "type": "string"
+          },
           "observationId": {
             "anyOf": [
               {
@@ -4718,6 +4730,14 @@
       },
       "ObservationVerificationItem": {
         "properties": {
+          "activationExpectation": {
+            "description": "Author intent. `awaiting_code`: the first line of the baseline's description is `[awaiting-code]`, for code not deployed yet. Independent of `status`.",
+            "enum": [
+              "current_code",
+              "awaiting_code"
+            ],
+            "type": "string"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -4773,7 +4793,8 @@
         "required": [
           "observationId",
           "enabled",
-          "status"
+          "status",
+          "activationExpectation"
         ],
         "type": "object"
       },

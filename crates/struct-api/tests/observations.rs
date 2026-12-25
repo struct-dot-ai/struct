@@ -257,11 +257,12 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         .unwrap()
         .to_owned();
     let etag = headers.get("etag").unwrap().to_str().unwrap().to_owned();
+    assert_eq!(headers["x-struct-health-detail"], "1");
     // A repeat poll holding the package is answered 304.
     let mut conditional = CLIENT.to_vec();
     conditional.push(("if-none-match", &etag));
     conditional.push(("x-struct-base-artifact", &artifact_id));
-    let (status, _, _) = server
+    let (status, _, headers) = server
         .call(
             "GET",
             &format!("/api/observations/runtime/config?{pair}"),
@@ -271,6 +272,7 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         )
         .await;
     assert_eq!(status, 304);
+    assert_eq!(headers["x-struct-health-detail"], "1");
 
     // It downloads the package: the definition with its encodings, and the Observation.
     let (status, payload, headers) = server
@@ -284,6 +286,7 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(headers.get("content-type").unwrap(), "application/gzip");
+    assert!(!headers.contains_key("x-struct-health-detail"));
     assert_eq!(
         payload.len() as u64,
         descriptor["compressedBytes"].as_u64().unwrap()
@@ -533,6 +536,57 @@ async fn without_the_observation_services_their_routes_answer_500_after_their_ow
         "observation_configuration_not_permitted"
     );
     assert!(server.app.observations().is_none());
+}
+
+#[tokio::test]
+async fn an_invalid_rust_rule_withholds_configuration_and_downloads() {
+    use struct_api::observations::runtime::ClientRule;
+
+    let clock = Arc::new(SystemClock);
+    let mut server = Server::without_observations(clock.clone()).await;
+    let mut config = ObservationsConfig::default();
+    config.client_policy.clients.insert(
+        "struct-sdk-rust".into(),
+        ClientRule {
+            min_version: Some("2.0".into()),
+            ..ClientRule::default()
+        },
+    );
+    server.app = server.app.with_observations(Observations::new(
+        Arc::new(MemoryObservations::new(clock)),
+        config,
+    ));
+    let (status, key) = server
+        .json(
+            "POST",
+            "/api/ingest-keys/",
+            &server.admin,
+            Some(json!({"name": "sdk"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let ingest = key["token"].as_str().unwrap();
+    let pair = "service=checkout&environment=production";
+    let uri = format!("/api/observations/runtime/config?{pair}");
+    let (status, body, _) = server.call("GET", &uri, ingest, None, &CLIENT).await;
+    assert_eq!(status, 200);
+    let full: Value = serde_json::from_slice(&body).unwrap();
+    let id = full["result"]["artifactId"].as_str().unwrap();
+    let path = format!("/api/observations/runtime/artifacts/{id}?{pair}");
+    assert_eq!(
+        server.call("GET", &path, ingest, None, &CLIENT).await.0,
+        200
+    );
+    let rust = [("X-Struct-Client", "struct-sdk-rust/1.0.0")];
+    let (status, body, _) = server.call("GET", &uri, ingest, None, &rust).await;
+    assert_eq!(status, 200);
+    let disabled: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(disabled["kind"], "disabled");
+    assert_eq!(disabled["reason"]["code"], "client_not_approved");
+    let (status, body, _) = server.call("GET", &path, ingest, None, &rust).await;
+    assert_eq!(status, 403);
+    let denied: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(denied["detail"]["code"], "client_not_approved");
 }
 
 #[tokio::test]
@@ -792,6 +846,62 @@ impl Server {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
+}
+
+#[tokio::test]
+async fn empty_span_updates_are_refused_before_drafting_and_a_name_change_publishes() {
+    let server = Server::start().await;
+    let document = include_str!("../../../contracts/sil/examples/invalid/empty_span_update.json");
+    let (status, validation) = server
+        .json(
+            "POST",
+            "/api/observations/validate",
+            &server.admin,
+            Some(json!({"document": document})),
+        )
+        .await;
+    assert_eq!(status, 200, "{validation}");
+    assert_eq!(validation["valid"], false);
+    let problem = &validation["diagnostics"][0];
+    assert_eq!(
+        problem["path"],
+        "/observations/0/versions/0/definition/on/0/emit/span_update"
+    );
+    assert_eq!(
+        problem["message"],
+        "A span update must set at least one attribute, change the name or status, or add a link."
+    );
+    let (status, refused) = server
+        .json(
+            "POST",
+            "/api/observations/drafts",
+            &server.admin,
+            Some(json!({
+                "serviceName": "checkout", "environment": "production",
+                "target": {"kind": "baseline"}, "expectedTargetRevision": 0,
+                "document": document,
+                "operations": [{"kind": "addObservation", "observationId": "job.trace"}]
+            })),
+        )
+        .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["detail"]["code"], "sil_refused");
+    assert_eq!(refused["detail"]["diagnostics"], validation["diagnostics"]);
+
+    let mut document: Value = serde_json::from_str(document).unwrap();
+    let mut definition = document["observations"][0]["versions"][0]["definition"].take();
+    definition["on"][0]["emit"]["span_update"]["name"] = json!("job.completed");
+    let (status, receipt) = server.publish_one(0, "job.trace", definition).await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["publicationRevision"], 1);
+    let package = server.package().await;
+    let record = package.iter().find(|r| r["kind"] == "definition").unwrap();
+    let artifact = &record["artifact"];
+    assert_eq!(
+        artifact["definition"]["on"][0]["emit"]["span_update"]["name"],
+        "job.completed"
+    );
+    sil_core::compile_artifact(artifact.to_string().as_bytes()).unwrap();
 }
 
 /// Publication counts the captured fields of every event, span and span update output, a name

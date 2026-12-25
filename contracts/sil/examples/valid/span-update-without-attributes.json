@@ -1,0 +1,59 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "job.rename",
+      "description": "Names the current span when a job starts.",
+      "versions": [
+        {
+          "definition": {
+            "target": {"module": "acme.jobs", "symbol": "run"},
+            "at": {"event": "enter"},
+            "emit": {"span_update": {"target": "current", "attributes": {}, "name": "job.run"}}
+          }
+        }
+      ]
+    },
+    {
+      "id": "job.success",
+      "description": "Marks the current span successful on return.",
+      "versions": [
+        {
+          "definition": {
+            "target": {"module": "acme.jobs", "symbol": "run"},
+            "at": {"event": "return"},
+            "emit": {"span_update": {"target": "current", "status": {"code": "ok"}}}
+          }
+        }
+      ]
+    },
+    {
+      "id": "job.link",
+      "description": "Links the current span to the job origin.",
+      "versions": [
+        {
+          "definition": {
+            "target": {"module": "acme.jobs", "symbol": "run"},
+            "at": {"event": "enter"},
+            "emit": {
+              "span_update": {
+                "target": "current",
+                "links": [
+                  {
+                    "context": {
+                      "trace_id": "0123456789abcdef0123456789abcdef",
+                      "span_id": "0123456789abcdef",
+                      "trace_flags": 1,
+                      "remote": true
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

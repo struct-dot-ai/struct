@@ -24,7 +24,7 @@ Use `struct login --device` on a machine without a browser. The CLI keeps separa
 Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`. A person with an account on the server can instead run `login --device` and approve the code it prints in the server's web app; the CLI then acts with their role.
 
 ```sh
-struct login --profile local --mode self-hosted --server http://localhost:8080
+struct login --profile local --mode self-hosted --server http://127.0.0.1:8080
 struct --profile local --help
 struct --profile local docs keys
 struct --profile local telemetry services
@@ -109,7 +109,15 @@ report completed. Review `unknown` and `unsupported` separately. The checker run
 locally without starting the application. Confirm delivery with fresh traffic and
 `struct observations verify` after deployment.
 
+The `EXPECTATION` column in `verify` (`activationExpectation` with `--json`) shows
+`awaiting_code` for a baseline whose description starts with the line `[awaiting-code]`,
+published for code that may not be deployed yet. It never changes the status or health
+beside it. After rollout, check fresh values even if an older version is delivering,
+then clear the line. A dash means the server doesn't report the expectation.
+
 ## Moving to CLI 7
+
+CLI 7 is the default on npm. The Agent commands moved under `struct agent`, and the old names no longer work: `struct triage`, for example, is now `struct agent jobs triage`. Look up the others in the [table of old and new commands](https://docs.struct.ai/reference/cli#agent-command-paths), or stay on the old version with `npm install -g @struct-ai/cli@6.1.0`.
 
 For MCP setup, replace bare `struct connect` or `struct connect --agent claude_code` with `struct mcp install --client claude --print`. Replace `struct connect --agent cursor` with `struct mcp install --client cursor --print`. Omit `--print` to apply the configuration. Replace `struct connect --agent other_mcp` with `struct mcp url` and enter the URL in your client. Use `struct connect <provider>` for Cloud integrations.
 
@@ -119,6 +127,10 @@ Recovery commands include the selected profile or the custom server and mode. Fo
 `struct --profile work whoami` needs a new login, run `struct --profile work login`.
 If a new Cloud profile uses a separate observability server, the retry command includes
 `STRUCT_OBSERVABILITY_API_URL` until login saves both server addresses.
+
+Commands inside `--json` output also name the selected profile, or the custom server and mode.
+Run `verification.argv`, which `struct observations publish` and `stop` return, as given. Don't
+pick out its words by position, or add `--profile`, `--mode` or `--server` again, which exits 2.
 
 In the default Cloud profile, `struct logout` and `struct logout --all` also check for earlier
 single-login files (`~/.struct/config.json` and `~/.struct/mcp-config.json`). Only recognized
@@ -150,7 +162,7 @@ struct monitors list --json
 
 ## Build and verify
 
-Use Node.js 24 and npm in `cli/`. The build needs the synchronized `cloud.json` and `core.json` pair in [contracts/cli](../contracts/cli/README.md). Before synchronization, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. Cloud routing uses the [public endpoint inventory](../crates/struct-api/contract/endpoints.json) in this repository. Include that file in sparse checkouts, even when overriding the client contracts. No additional server checkout, service account or running server is needed.
+Use Node.js 24 and npm in `cli/`. The build needs `cloud.json`, proposed by the contract sync, and `core.json`, generated in this repository from the Rust contract, both in [contracts/cli](../contracts/cli/README.md). To build against other contracts, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. Cloud routing uses the [public endpoint inventory](../crates/struct-api/contract/endpoints.json) in this repository. Include that file in sparse checkouts, even when overriding the client contracts. No additional server checkout, service account or running server is needed.
 
 Offline guides come from the public docs tree (`../docs` when unified, otherwise `../external-docs` and `../docs/self-hosting`). Set `STRUCT_CLI_DOCS` to build against another reviewed public docs root. The public SIL reference supplies the worked examples. Generated files stay out of version control.
 

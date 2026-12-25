@@ -784,12 +784,20 @@ This counts possible emissions. To test a monitor over actual telemetry:
   group
     .command('verify')
     .description(
-      'Verify live Observation delivery: artifact readiness, active SDK health issues, and captured rows'
+      'Verify live Observation delivery: artifact readiness, active SDK health issues, captured rows, and whether the author expects upcoming code'
     )
     .argument('<scope-id>', 'scope ID returned by draft or scopes')
     .option('--since <when>', 'lookback window, e.g. 15m, 1h, 24h (default: 1h)')
     .option('--observation <id>', 'verify a single observation ID in this scope')
     .option('--revision <n>', 'compare live results with a publication revision in this scope')
+    .addHelpText(
+      'after',
+      `
+EXPECTATION (activationExpectation with --json) is awaiting_code when the first line of a
+baseline's description is [awaiting-code], and current_code otherwise. A dash means the server
+does not report it. It never changes STATUS or HEALTH. After rollout, verify fresh values, then
+clear the line with setDescription.`
+    )
     .action(verifyObservationsCommand);
   group
     .command('stop')

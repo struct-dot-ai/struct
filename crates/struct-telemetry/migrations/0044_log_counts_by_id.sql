@@ -45,7 +45,7 @@ FROM
     )), (
         SELECT nullIf(max(Minute), toDateTime(0)) + toIntervalMinute(1)
         FROM {database}.log_counts_1m_mv
-    )) - toIntervalMinute(2), toStartOfMinute(now()) - toIntervalHour(3))))) AND (l.Timestamp < toStartOfMinute(now()))
+    )) - toIntervalMinute(2), toStartOfMinute(now()) - toIntervalHour(3))))) AND (l.Timestamp < toDateTime64(toStartOfMinute(now()), 9))
     GROUP BY Minute, ServiceName, SeverityText, SeverityNumber, ScopeName, EventName
     UNION ALL
     SELECT
@@ -72,7 +72,7 @@ FROM
     )), (
         SELECT nullIf(max(Minute), toDateTime(0)) + toIntervalMinute(1)
         FROM {database}.log_counts_1m_mv
-    )) - toIntervalMinute(2), toStartOfMinute(now()) - toIntervalHour(3))))) AND (l.Timestamp < toStartOfMinute(now()))
+    )) - toIntervalMinute(2), toStartOfMinute(now()) - toIntervalHour(3))))) AND (l.Timestamp < toDateTime64(toStartOfMinute(now()), 9))
         GROUP BY ServiceName, Slot, EncodingId, ResourceId
     ) AS c
     INNER JOIN (SELECT EncodingId, EventName, SeverityText, SeverityNumber FROM {database}.observation_encodings FINAL) AS e ON e.EncodingId = c.EncodingId
@@ -133,7 +133,7 @@ FROM
     )), (
         SELECT nullIf(max(Minute), toDateTime(0)) + toIntervalMinute(1)
         FROM {database}.log_counts_1m_mv
-    ))) - toIntervalHour(2), toStartOfHour(now()) - toIntervalHour(3))))) AND (l.Timestamp < toStartOfMinute(now()))
+    ))) - toIntervalHour(2), toStartOfHour(now()) - toIntervalHour(3))))) AND (l.Timestamp < toDateTime64(toStartOfMinute(now()), 9))
     GROUP BY Minute, ServiceName, SeverityText, SeverityNumber, ScopeName, EventName
     UNION ALL
     SELECT
@@ -160,7 +160,7 @@ FROM
     )), (
         SELECT nullIf(max(Minute), toDateTime(0)) + toIntervalMinute(1)
         FROM {database}.log_counts_1m_mv
-    ))) - toIntervalHour(2), toStartOfHour(now()) - toIntervalHour(3))))) AND (l.Timestamp < toStartOfMinute(now()))
+    ))) - toIntervalHour(2), toStartOfHour(now()) - toIntervalHour(3))))) AND (l.Timestamp < toDateTime64(toStartOfMinute(now()), 9))
         GROUP BY ServiceName, Slot, EncodingId, ResourceId
     ) AS c
     INNER JOIN (SELECT EncodingId, EventName, SeverityText, SeverityNumber FROM {database}.observation_encodings FINAL) AS e ON e.EncodingId = c.EncodingId

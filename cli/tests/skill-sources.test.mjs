@@ -93,7 +93,7 @@ test('search continuation preserves a leading-dash query and reports result-limi
   const first = await run(['agent', 'skills', 'search', '--source', SOURCE, '--limit', '1', '--', '-redis'], false);
   assert.equal(first.code, 0, first.stderr);
   assert.match(first.stderr, /result limit was reached/);
-  const continuation = first.stderr.match(/struct agent skills search[^\n]+/)[0];
+  const continuation = first.stderr.match(/struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent skills search[^\n]+/)[0];
   assert.match(continuation, /--source-offset 4 -- -redis$/);
   // This query and fixture IDs need no shell quoting; execute the emitted argv.
   const next = await run(continuation.split(' ').slice(1), false);

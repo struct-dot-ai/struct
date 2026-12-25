@@ -55,6 +55,11 @@
     "code": "duration_requires_float_seconds"
   },
   {
+    "file": "empty_span_update.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
     "file": "event_severity_not_constant.json",
     "stage": "schema",
     "code": "json_schema"

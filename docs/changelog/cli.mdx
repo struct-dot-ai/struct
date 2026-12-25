@@ -1,11 +1,13 @@
 ---
 title: 'CLI releases'
-description: 'Changes planned for CLI 7.0.0 and the release history for CLI 6.1.0 and earlier.'
+description: 'CLI 7.0.0 migration notes and release history for CLI 6.1.0 and earlier.'
 ---
 
-## Next release — not yet published
+## 7.0.0 — December 19, 2026
 
-**Breaking change in CLI 7.0.0.** Agent commands move under `struct agent`. Update scripts before upgrading. The [migration table](/reference/cli#agent-command-paths-upcoming-cli-release) lists every prefix. Use `struct connect <provider>` for integrations. For MCP setup, replace bare `struct connect` and `struct connect --agent` with [`struct mcp install` or `struct mcp url`](/reference/cli-connections#three-different-mcp-uses).
+CLI 7 is now the default on npm, so `npm install -g @struct-ai/cli@latest` installs it. To stay on 6.1.0, run `npm install -g @struct-ai/cli@6.1.0`.
+
+**Breaking change in CLI 7.0.0.** Agent commands move under `struct agent`. Update scripts before upgrading. The [migration table](/reference/cli#agent-command-paths) lists every prefix. Use `struct connect <provider>` for integrations. For MCP setup, replace bare `struct connect` and `struct connect --agent` with [`struct mcp install` or `struct mcp url`](/reference/cli-connections#three-different-mcp-uses).
 
 - Use `struct observations status <scope-id> --snapshot` to count enabled baselines at a single revision across all pages. Add `--json` for definition IDs, SIL and skipped entries. Keep this output private.
 - `struct observations verify <scope-id> --revision <n>` compares a publication with the current head and live delivery evidence. Use `struct observations show <observation-id> --scope <scope-id> --expectation` to read the author's intent separately from delivery status.
@@ -40,7 +42,7 @@ description: 'Changes planned for CLI 7.0.0 and the release history for CLI 6.1.
 - `struct telemetry query` prints stderr notices from `plan.historyNotes` when part of a query's range is older than the 30-day raw retention. See [how far back a query reads](/observability/query-language#how-far-back-a-query-reads).
 - `struct telemetry query --all` reads a `raw`, `table` or `trace_summary` result to its end, following `nextCursor` and printing each page's rows in order as JSON Lines (NDJSON). It waits out `429` or `503` responses, stops after the page reaching `--max-rows` (default 10,000, max 1,000,000), and reports completion or stop details on stderr (and on the final stdout line with `--json`).
 
-Note: `@struct-ai/cli` `6.1.0` on npm has no `homepage` or `bugs` URL in its package metadata; that is fixed on `main` and ships in the next CLI release.
+Note: `@struct-ai/cli` `6.1.0` on npm has no `homepage` or `bugs` URL in its package metadata. CLI 7.0.0 adds both.
 
 ## 6.0.0 — November 20, 2026
 

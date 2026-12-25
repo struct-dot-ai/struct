@@ -15,7 +15,9 @@ import subprocess
 import sys
 import types
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from threading import Event, Thread
 
@@ -31,6 +33,8 @@ from struct_sdk._observations.config import (
     parse_descriptor,
 )
 from struct_sdk._observations.runtime import ObservationRuntime
+from .test_observation_compact_events import SIGNAL_LOGS, SIGNAL_OBSERVATION_BATCHES, one_int, start as compact_start
+from .test_observation_config import build, serve, server as config_server
 from .test_observation_init_native import _encoding_items, _native_encodings, configuration, sdk as sdk
 from .test_observation_outputs_native import app as app, source
 from ._encodings import encoding_block, standalone
@@ -366,6 +370,67 @@ def test_idle_tick_with_targets_in_a_module_not_loaded_looks_at_no_target(
     assert len(owner._bindings) == 1000
     assert module.run999(3) == 3
     assert owner.lifecycle.drain()["admitted"] == 1
+
+
+def test_refusal_heartbeat_tracks_server_support_and_delivery_ownership(compact_start, app, config_server, real_otlp_export):
+    session = compact_start()
+    client, health = session.owner.client, session.owner.health
+    client._api_url = config_server.url
+    client._status = replace(client.status, running=True)
+    original, app.run = app.run, lru_cache()(app.run)
+    config = configuration([one_int(app)])
+    package = build("full", [*config.definitions.values(), *config.observations.values()])
+    advertised = serve(package, health_detail=True)
+    config_server.respond = advertised
+    health._sink = None
+    health._clock = lambda: now
+
+    def tick():
+        session.owner.tick()
+        session.flush()
+        assert session.instance._logger_provider.force_flush()
+        return [(route, {k.removeprefix("struct.observations."): v[1] for k, v in r["attributes"].items()})
+                for route, r in session.records()
+                if r["attributes"].get("struct.observations.condition_key", (None, None))[1] == "binding:work:baseline"]
+
+    def refusal(count, route, code):
+        rows = tick()
+        assert len(rows) == count and not session.owner._bindings
+        actual, condition = rows[-2 if code else -1]
+        assert actual == route and condition["code"] == "unsupported_capability"
+        if code:
+            detail = rows[-1][1]
+            assert detail["detail_code"] == code and detail["detail"].endswith("Watch the calling Python function instead.")
+            for field in ("stream_id", "process_sequence"):
+                assert condition[field] == detail[field]
+            return detail
+
+    now = 0
+    client.poll_once()
+    refusal(2, SIGNAL_LOGS, "lru_cache")
+    for reply, count, route in [(advertised, 4, SIGNAL_LOGS), (serve(package), 5, SIGNAL_OBSERVATION_BATCHES),
+                                (lambda _: (503, {}, b""), 6, SIGNAL_OBSERVATION_BATCHES), (advertised, 8, SIGNAL_OBSERVATION_BATCHES)]:
+        now += 240
+        config_server.respond = reply
+        health.attach((lambda *args: None) if route == SIGNAL_LOGS else session.native.offer_health)
+        client.poll_once()
+        cached = refusal(count, route, "lru_cache" if reply is advertised else None)
+
+    app.run = len
+    builtin = refusal(10, SIGNAL_OBSERVATION_BATCHES, "builtin")
+    assert cached["stream_id"] == builtin["stream_id"] and cached["process_sequence"] < builtin["process_sequence"]
+    assert builtin["detail"].startswith("A built-in C function")
+    now += 240
+    health.attach(lambda *args: None)
+    health.collect()
+    assert health.stats().emission_failures == 2
+    assert session.instance._logger_provider.force_flush()
+    assert sum(route == SIGNAL_LOGS for route, _ in session.records()) == 4
+    health.attach(session.native.offer_health)
+    app.run = original
+    rows = tick()
+    assert len(rows) == 11 and rows[-1][1]["reason"] == "recovered"
+    assert session.records()[-1][1]["name"] == "struct.observations.health"
 
 
 def test_new_configuration_is_applied_by_the_next_tick(sdk, fleet, monkeypatch):

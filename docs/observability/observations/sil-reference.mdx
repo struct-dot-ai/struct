@@ -88,6 +88,7 @@ Events and spans omit unreadable values and record the reason in `struct.capture
 - **Span (`emit.span`):** requires `start` and `end` instead of `at` (see [Span with duration](#span-with-duration)). At most one Observation can create a span on a given target function.
   - **Node v1:** `parent: "current"` uses the active app span at start. Observations under the same app span are siblings, including across nested calls. Without a valid app parent or explicit IDs the span starts a new trace. See [Node Observation span parenting](/observability/instrumentation/typescript#node-observation-span-parenting).
 - **Span update (`emit.span_update`):** a point definition can update an existing span with `"target": "current"`. Use `"target": "observation"` only when this definition creates a span.
+  Set at least one attribute, change the name or status, or add a link. An empty `attributes` object alone doesn't change the span.
 - **Conditions (`when`):** `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `and`, `or`, `not`, e.g. `{"eq": [{"field": "status"}, "failed"]}`.
 - **Naming:** use lowercase names with dots and underscores (`refunds.provider`). Names cannot start with `struct.` or `otel.`. Metric names must start with a lowercase letter, contain only lowercase letters, digits, `_`, `.`, `/` or `-`, and be at most 255 characters. Keep event and span names short. Use standard OpenTelemetry names (`http.route`, `error.type`) only with their standard meaning. One trigger emits at most eight outputs.
 

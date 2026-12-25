@@ -299,6 +299,103 @@ test('Cloud recovery commands keep the selected profile or explicit custom origi
   }
 });
 
+test('a printed next step, run as printed in a fresh shell, reaches the server it came from', async (t) => {
+  const { api, obs, run, address, token } = await fixture(t);
+  await run(['--profile', 'lab', ...address, 'login', '--with-token'], { input: 'fixture-core' });
+  for (const [flags, selectors, credential, start] of [
+    [['--profile', 'lab'], {}, {}, '--profile lab'],
+    [[], { STRUCT_PROFILE: 'lab' }, {}, '--profile lab'],
+    [address, {}, token, address.join(' ')],
+    [[], { STRUCT_MODE: 'self-hosted', STRUCT_API_URL: api.origin() }, token, address.join(' ')],
+  ]) {
+    const list = [...flags, 'monitors', 'list'];
+    const text = await run(list, { env: { ...selectors, ...credential }, text: true });
+    const [, command] = /Start from `struct ([^`]+)`/.exec(text);
+    assert.equal(command, `${start} monitors templates`);
+    api.state.requests.length = 0;
+    await run(command.split(' '), { env: credential });
+    assert.deepEqual(
+      api.state.requests.map((request) => request.path),
+      ['/api/monitors/templates']
+    );
+  }
+  assert.equal(obs.state.requests.length, 0);
+});
+
+test('commands inside --json, run as given in a fresh shell, reach the server they came from', async (t) => {
+  const { api, obs, run, address, token } = await fixture(t);
+  const save = ['--server', api.origin(), 'login', '--with-token'];
+  await run(['--profile', 'lab', '--mode', 'self-hosted', ...save], { input: 'fixture-core' });
+  await run(['--profile', 'work', '--mode', 'cloud', ...save], { input: 'fixture-cloud' });
+  // Written by the server: a complete command and a sentence that names one.
+  const command = 'K8S_TOKEN=<token> struct connect kubernetes';
+  const sentence = 'Then run `struct connections grant-command <id>`.';
+  const connection = {
+    provider: 'kubernetes',
+    kind: 'kubernetes',
+    authMethod: 'token',
+    connectSupported: true,
+    setupCommands: true,
+    cliCommand: command,
+  };
+  const catalog = [{ provider: 'kubernetes', summary: sentence, connection }];
+  const publication = { scopeId: 'scope-1', publicationRevision: 2 };
+  const pageId = '11111111-1111-1111-1111-111111111111';
+  const verify = '/api/observations/scopes/scope-1/verify';
+  const browse = '/api/connections/notion-1/notion/pages';
+  const bodies = {
+    '/api/observations/drafts/draft-1/publish': publication,
+    '/api/observations/scopes/scope-1/publications/2': { publication },
+    [verify]: { scope: {}, summary: {}, observations: [] },
+    [browse]: { pages: [{ pageId, title: 'Runbooks' }], nextCursor: 'next' },
+    '/api/connections/catalog': { providers: catalog },
+    '/api/connections/setup': { connectCommand: command, notes: [sentence] },
+  };
+  api.state.api = ({ path }) => bodies[path] && { body: bodies[path] };
+
+  const publish = ['observations', 'publish', 'draft-1'];
+  const { verification: saved } = await run(['--profile', 'lab', ...publish]);
+  const { verification: unsaved } = await run([...address, ...publish], { env: token });
+  // The text says to run argv as given, with the token and its variables set again.
+  const advice = /^Run argv as given: .* STRUCT_TOKEN, set it and its STRUCT_TOKEN_\* variables/;
+  for (const { guidance } of [saved, unsaved]) assert.match(guidance, advice);
+  const twice = await run([...saved.argv.slice(1), '--profile', 'lab'], { code: 2, text: true });
+  assert.match(twice, /Give each selector once/);
+  const pages = await run(['--profile', 'work', 'notion', 'pages', 'notion-1']);
+  for (const [words, start, path, query, env] of [
+    [saved.argv, '--profile lab', verify, { since_seconds: '300' }],
+    [unsaved.argv, address.join(' '), verify, { since_seconds: '300' }, token],
+    [pages.pages[0].browseCommand.split(' '), '--profile work', browse, { parent_id: pageId }],
+    [pages.nextCommand.split(' '), '--profile work', browse, { cursor: 'next' }],
+  ]) {
+    assert.ok(words.join(' ').startsWith(`struct ${start} `), words.join(' '));
+    await run(words.slice(1), { env, text: true });
+    const request = api.state.requests.at(-1);
+    assert.equal(request.path, path);
+    assert.deepEqual({ ...request.query, ...query }, request.query);
+  }
+
+  const { providers } = await run(['--profile', 'work', 'connections', 'catalog']);
+  const setup = await run(['--profile', 'work', 'connect', 'kubernetes', '--print-commands']);
+  const selected = 'K8S_TOKEN=<token> struct --profile work connect kubernetes';
+  assert.equal(providers[0].connection.cliCommand, selected);
+  assert.equal(setup.connectCommand, selected);
+  assert.equal(providers[0].summary, sentence);
+  assert.deepEqual(setup.notes, [sentence]);
+  assert.equal(obs.state.requests.length, 0);
+});
+
+test('printed commands stay plain on Struct Cloud and never repeat an unusable address', async (t) => {
+  const { run } = await fixture(t);
+  const next = (start) => `Read a guide: ${start} docs <topic>  (for example: ${start} docs `;
+  assert.ok((await run(['docs', 'list'], { text: true })).includes(next('struct')));
+  for (const server of [[], ['--server', 'http://person:hunter2@127.0.0.1:9']]) {
+    const text = await run(['--mode', 'self-hosted', ...server, 'docs', 'list'], { text: true });
+    assert.ok(text.includes(next('struct --mode self-hosted')), text);
+    assert.doesNotMatch(text, /hunter2/);
+  }
+});
+
 test('named Cloud and self-hosted logout leave the default legacy login untouched', async (t) => {
   const { run, api, root } = await fixture(t);
   const file = join(root, '..', 'config.json');

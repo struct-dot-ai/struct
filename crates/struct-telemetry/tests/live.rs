@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
 use struct_telemetry::{
-    dedup, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+    dedup, ClickHouse, Config, Connection, Error, LockError, MigrateError, PlanError, Runner,
 };
 
 fn connection() -> Connection {
@@ -392,6 +392,140 @@ async fn a_migration_that_stopped_part_way_runs_again_to_the_end() {
     drop_database(&database).await;
 }
 
+/// Array parameters too large for the URL travel in the request's external table, the pieces of a
+/// split array as the one array they make. Empty pieces spelled with only whitespace between their
+/// brackets, first, between others and last, add no item, and a group of only empty pieces reads
+/// as an empty array, as when the same statement's parameters fit in the URL.
+#[tokio::test]
+#[ignore]
+async fn empty_pieces_spelled_with_whitespace_join_as_the_arrays_their_pieces_make() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Joined {
+        first: Vec<u64>,
+        middle: Vec<u64>,
+        last: Vec<u64>,
+        none: Vec<u64>,
+        strings: Vec<String>,
+    }
+    let sql = "SELECT arrayConcat({e0:Array(UInt64)}, {n:Array(UInt64)}) AS first, \
+               arrayConcat({n:Array(UInt64)}, {e1:Array(UInt64)}, {n:Array(UInt64)}) AS middle, \
+               arrayConcat({n:Array(UInt64)}, {e2:Array(UInt64)}) AS last, \
+               arrayConcat({e0:Array(UInt64)}, {e1:Array(UInt64)}, {e2:Array(UInt64)}) AS none, \
+               arrayConcat({s0:Array(String)}, {s1:Array(String)}) AS strings";
+    let clickhouse = clickhouse();
+    for count in [3u64, 12_000] {
+        let numbers: Vec<u64> = (0..count).map(|n| n * 7 % 1_000_003).collect();
+        let spelled = format!(
+            "[{}]",
+            numbers
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let settings = [
+            ("param_e0", "[ ]"),
+            ("param_e1", "[  ]"),
+            ("param_e2", "[ ]"),
+            ("param_n", spelled.as_str()),
+            ("param_s0", "[ ]"),
+            ("param_s1", "[' ', ' a ']"),
+        ];
+        // The large array does not fit in the URL, so every array moves into the table.
+        let moves = count > 3;
+        assert_eq!(ClickHouse::text_bytes(sql, &settings) != sql.len(), moves);
+        let rows: Vec<Joined> = clickhouse.rows(sql, &settings).await.unwrap();
+        let twice = [numbers.clone(), numbers.clone()].concat();
+        assert_eq!(
+            rows,
+            [Joined {
+                first: numbers.clone(),
+                middle: twice,
+                last: numbers.clone(),
+                none: Vec::new(),
+                strings: vec![" ".into(), " a ".into()],
+            }],
+            "{count} numbers"
+        );
+    }
+}
+
+/// A numeric array parameter over the URL budget that is not one whole array, its closing bracket
+/// missing or doubled, fails, alone and joined by `arrayConcat` with a whole array the statement
+/// also reads on its own: never an empty or partial answer. Correctly closed, the same arrays
+/// return every element, and so does a long String array whose items hold brackets in quotes.
+#[tokio::test]
+#[ignore]
+async fn an_array_parameter_without_its_one_closing_bracket_fails_instead_of_reading_empty() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Read {
+        n: u64,
+        joined: Vec<u64>,
+        has: u8,
+    }
+    let numbers: Vec<String> = (0..12_000u64).map(|n| (n * 3).to_string()).collect();
+    let items = numbers.join(",");
+    let whole = format!("[{items}]");
+    let sibling = format!(
+        "[{}]",
+        (0..9_000u64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let alone = "SELECT length({p:Array(UInt64)}) AS n";
+    let joined = "SELECT length({p:Array(UInt64)}) AS n, \
+                  arrayConcat({p:Array(UInt64)}, {v:Array(UInt64)}) AS joined, \
+                  has({v:Array(UInt64)}, 8999) AS has";
+    let clickhouse = clickhouse();
+    for bad in [format!("[{items}"), format!("[{items}]]")] {
+        let settings = [("param_p", bad.as_str()), ("param_v", sibling.as_str())];
+        // Left in the URL as it is, the parameter makes the request too long to send.
+        let answer = clickhouse.text(alone, &settings).await;
+        assert!(
+            matches!(answer, Err(Error::Transport(_))),
+            "alone: {answer:?}"
+        );
+        let answer = clickhouse.rows::<Read>(joined, &settings).await;
+        assert!(
+            matches!(answer, Err(Error::Transport(_))),
+            "joined: {answer:?}"
+        );
+    }
+    let settings = [("param_p", whole.as_str()), ("param_v", sibling.as_str())];
+    assert_eq!(clickhouse.text(alone, &settings).await.unwrap(), "12000\n");
+    let expected: Vec<u64> = (0..12_000u64).map(|n| n * 3).chain(0..9_000).collect();
+    assert_eq!(
+        clickhouse.rows::<Read>(joined, &settings).await.unwrap(),
+        [Read {
+            n: 12_000,
+            joined: expected,
+            has: 1
+        }]
+    );
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Strings {
+        strings: Vec<String>,
+    }
+    let quoted: Vec<String> = (0..8_000).map(|n| format!("x]{n}[")).collect();
+    let spelled = format!(
+        "[{}]",
+        quoted
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let settings = [("param_q", spelled.as_str()), ("param_r", "[']', '[']")];
+    let sql = "SELECT arrayConcat({q:Array(String)}, {r:Array(String)}) AS strings";
+    assert_ne!(ClickHouse::text_bytes(sql, &settings), sql.len());
+    let strings = [quoted, vec!["]".into(), "[".into()]].concat();
+    assert_eq!(
+        clickhouse.rows::<Strings>(sql, &settings).await.unwrap(),
+        [Strings { strings }]
+    );
+}
+
 #[tokio::test]
 #[ignore]
 async fn an_insert_sent_again_is_stored_once() {
@@ -585,7 +719,14 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
         .await;
         let clickhouse = clickhouse();
         let upgrade = migrations_from(42);
-        assert_eq!(upgrade[0].to_string(), "0042_observation_tail_fields");
+        assert_eq!(
+            upgrade.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "0042_observation_tail_fields",
+                "0043_minute_timestamp_bounds",
+                "0044_log_counts_by_id"
+            ]
+        );
         // The schema through 0041, recorded as the runner records it.
         schema_before(&database, 42).await;
         for view in ["span_metrics_1m_refresh"] {
@@ -732,6 +873,85 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
     }
 }
 
+#[tokio::test]
+#[ignore = "needs ClickHouse"]
+async fn minute_refreshes_and_sweeps_include_the_last_nanosecond_but_not_the_next_minute() {
+    let database = fresh("minute_end").await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    let ch = clickhouse();
+    let end = count("SELECT toUInt64(toStartOfMinute(now())) AS n").await;
+    for sql in [
+        "observation_encodings (EncodingId, SpanNameField, LastSeen) VALUES (1, -1, now())",
+        "observation_resources (ResourceId, LastSeen) VALUES (1, now())",
+    ] {
+        ch.execute(&format!("INSERT INTO {database}.{sql}"), &[])
+            .await
+            .unwrap();
+    }
+    for (table, columns, values) in [
+        ("otel_traces", "StatusCode", "if(ns = 1, 'Error', 'Ok')"),
+        (
+            "observation_spans",
+            "EncodingId, ResourceId, Contributions, Completion, StatusCode",
+            "1, 1, 1, 'complete', if(ns = 1, 'Error', 'Ok')",
+        ),
+        ("observation_events", "EncodingId, ResourceId", "1, 1"),
+        ("otel_logs", "SeverityText", "'Info'"),
+    ] {
+        ch.execute(&format!("SYSTEM STOP MERGES {database}.{table}"), &[])
+            .await
+            .unwrap();
+        for (layout, offsets) in [
+            ("split", "60000000000, 1000000000"),
+            ("split", "999999999, 1"),
+            ("split", "0"),
+            ("mixed", "60000000000, 1000000000, 999999999, 1, 0"),
+        ] {
+            ch.execute(&format!(
+                "INSERT INTO {database}.{table} (ServiceName, Timestamp, {columns}) \
+                 SELECT '{table}_{layout}', fromUnixTimestamp64Nano(toInt64({end}) * 1000000000 - toInt64(ns)), {values} \
+                 FROM (SELECT arrayJoin([{offsets}]) AS ns)"
+            ), &[]).await.unwrap();
+        }
+    }
+    #[derive(Deserialize)]
+    struct Writer {
+        name: String,
+        as_select: String,
+    }
+    let writers: Vec<Writer> = ch
+        .rows(
+            &format!(
+                "SELECT name, as_select FROM system.tables WHERE database = '{database}' \
+         AND name IN ('span_metrics_1m_refresh', 'span_metrics_1m_sweep', \
+                      'log_counts_1m_refresh', 'log_counts_1m_sweep')"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(writers.len(), 4);
+    for writer in writers {
+        let query = writer
+            .as_select
+            .replace("now()", &format!("toDateTime({end})"));
+        let totals = if writer.name.starts_with("span") {
+            "countMerge(Calls) = 4 AND countMerge(Errors) = 1"
+        } else {
+            "countMerge(Logs) = 4"
+        };
+        let groups = count(&format!(
+            "SELECT count() AS n FROM (SELECT ServiceName FROM ({query}) GROUP BY ServiceName \
+             HAVING {totals} AND min(Minute) = toDateTime({end} - 60) AND max(Minute) = min(Minute))"
+        )).await;
+        assert_eq!(groups, 4, "{}", writer.name);
+    }
+    drop_database(&database).await;
+}
+
 /// A run of one refresh, from an empty rollup: the counts it stores, as `minutes ago the bucket
 /// started, service, severity, scope, event name, count`.
 async fn log_counts(database: &str, refresh: &str, now: &str) -> Vec<String> {
@@ -769,7 +989,7 @@ async fn log_counts(database: &str, refresh: &str, now: &str) -> Vec<String> {
         .collect()
 }
 
-/// The minute log refreshes before 0043 and after it store the same counts, for the same rows:
+/// The minute log refreshes before 0044 and after it store the same counts, for the same rows:
 ///
 /// - A log and an Observation event of one service, severity, scope and event name count together,
 ///   and so do events of two resources with one scope name.
@@ -783,7 +1003,7 @@ async fn log_counts(database: &str, refresh: &str, now: &str) -> Vec<String> {
 #[ignore]
 async fn the_minute_log_counts_are_the_same_after_the_upgrade() {
     let database = fresh("log_counts").await;
-    schema_before(&database, 43).await;
+    schema_before(&database, 44).await;
     let clickhouse = clickhouse();
     let refreshes = ["log_counts_1m_refresh", "log_counts_1m_sweep"];
     #[derive(Deserialize)]
@@ -871,7 +1091,7 @@ async fn the_minute_log_counts_are_the_same_after_the_upgrade() {
         .migrate()
         .await
         .unwrap();
-    assert_eq!(report.applied, ["0043_log_counts_by_id"]);
+    assert_eq!(report.applied, ["0044_log_counts_by_id"]);
     assert_eq!(count(&last).await, last_before);
 
     assert_eq!(log_counts(&database, refreshes[1], now).await, hourly);
