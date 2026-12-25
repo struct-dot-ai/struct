@@ -80,6 +80,10 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from struct_sdk._fork_safe_http import fork_safe_session
+from struct_sdk._logging import contain as _contain
+from struct_sdk._logging import detecting_resource as _detecting_resource
+from struct_sdk._logging import in_struct_export as _in_struct_export
+from struct_sdk._logging import own_logger
 from struct_sdk._otel_logs import (
     BatchLogRecordProcessor,
     LoggerProvider,
@@ -97,34 +101,13 @@ from struct_sdk._otel_logs import is_request_too_large as _is_request_too_large
 if TYPE_CHECKING:
     from struct_sdk._auto import FullAppState
 
-logger = logging.getLogger("struct_sdk")
+logger = own_logger("struct_sdk")
 # A library must not configure logging on the host's behalf. Attach a NullHandler
 # to the top-level ``struct_sdk`` logger so that, absent host configuration, the
 # SDK's own records are dropped instead of triggering the "No handlers could be
 # found" fallback. Child loggers (struct_sdk.anthropic, .langchain, ...) propagate
 # here, so one handler covers them all. (Python logging library guidance.)
 logger.addHandler(logging.NullHandler())
-
-
-class _OwnLogger(logging.Logger):
-    """One of Struct's own loggers. Logging on it never raises an ordinary exception into Struct's
-    work: the host's log handlers, filters and record factory run inside the call."""
-
-    def _log(self, *args: Any, stacklevel: int = 1, **kwargs: Any) -> None:
-        with contextlib.suppress(Exception):  # A report would go to the same handlers.
-            super()._log(*args, stacklevel=stacklevel + 1, **kwargs)
-
-
-def _own(source: logging.Logger) -> None:
-    """Make ``source`` an ``_OwnLogger``, still of the class the host gives its loggers.
-    ``_filter_exporter_loggers`` finds Struct's loggers. A module that may log before that next runs
-    calls this on its own."""
-    if not isinstance(source, _OwnLogger):
-        with contextlib.suppress(Exception):  # A class that can't be extended stays as it is.
-            source.__class__ = type(type(source).__name__, (_OwnLogger, type(source)), {})
-
-
-_own(logger)
 
 try:
     _SDK_VERSION = _pkg_version("struct-sdk")
@@ -635,46 +618,6 @@ _EXPORT_TIMEOUT_SECONDS = 10.0
 # normally answers in milliseconds.
 _EXPORT_ATTEMPT_TIMEOUT_SECONDS = 3.0
 
-# None outside Struct's own work: its start, exports, collections, polls and shutdown. Inside it,
-# whether OpenTelemetry's records about it move to DEBUG under struct_sdk (True) or stay in the
-# host's logs (False).
-_in_struct_export: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
-    "struct_sdk_in_struct_export", default=None
-)
-
-
-class _StructExportDiagnostics(logging.Filter):
-    """Struct's exporters log retries at WARNING and dropped batches at ERROR
-    into the host's logs, and OpenTelemetry's metrics SDK logs an ERROR for a
-    host callback that raises while Struct's reader collects. Those faults are
-    already handled, so records from Struct's own export and collection activity
-    move to DEBUG under struct_sdk; records from the host's own exporters and
-    readers pass through.
-
-    Every other record logged during Struct's work, such as urllib3's on each request, stays in the
-    host's logs. This filter runs the host's filters and handlers for it, so an error in one ends
-    here and not the work that logged."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        moves = _in_struct_export.get()
-        if moves is None:
-            return True
-        name = record.name
-        token = _in_struct_export.set(None)  # The host's handlers aren't Struct's work, and get past this filter.
-        try:
-            if moves and (
-                name.startswith(("opentelemetry.exporter", _METRICS_SDK_LOGGERS)) or name in _BATCH_PROCESSOR_LOGGERS
-            ):
-                source = "OpenTelemetry metrics" if name.startswith(_METRICS_SDK_LOGGERS) else "OTLP exporter"
-                _safe(lambda: logger.debug("%s: %s", source, record.getMessage()), site="export.diagnostic")
-            else:
-                _safe(lambda: logging.Logger.handle(logging.getLogger(name), record), site="export.host_handler")
-        finally:
-            _in_struct_export.reset(token)
-        return False
-
-
-_EXPORT_DIAGNOSTICS = _StructExportDiagnostics()
 _exporter_loggers_lock = threading.Lock()
 _exporter_loggers_seen = 0
 
@@ -690,18 +633,6 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_exporter_loggers_lock_after_fork)
 
 
-# Where OpenTelemetry's batch processors report a full queue, by release.
-_BATCH_PROCESSOR_LOGGERS = (
-    "opentelemetry.sdk._shared_internal",
-    "opentelemetry.sdk.trace.export",
-    "opentelemetry.sdk._logs._internal.export",
-    "opentelemetry.sdk.logs._internal.export",
-)
-# Where the metrics SDK reports a collection: a callback that raised, a reader
-# shut down twice or never registered.
-_METRICS_SDK_LOGGERS = "opentelemetry.sdk.metrics"
-
-
 def _filter_exporter_loggers() -> None:
     # Filters on a parent logger skip records logged on its children, and the
     # module loggers differ across releases, so filter every OpenTelemetry and
@@ -713,12 +644,8 @@ def _filter_exporter_loggers() -> None:
     with _exporter_loggers_lock:
         known = list(loggers.items())  # The app's threads may add more meanwhile.
         for name, candidate in known:
-            if not isinstance(candidate, logging.Logger):
-                continue
-            if name.startswith("struct_sdk"):
-                _own(candidate)
-            elif name.startswith(("opentelemetry", "urllib3")) and _EXPORT_DIAGNOSTICS not in candidate.filters:
-                candidate.filters.insert(0, _EXPORT_DIAGNOSTICS)  # Before any filter of the host's.
+            if name.partition(".")[0] in ("opentelemetry", "urllib3") and isinstance(candidate, logging.Logger):
+                _contain(candidate)
         _exporter_loggers_seen = len(known)
 
 
@@ -1509,10 +1436,8 @@ def _build_resource(
         )
         if value is not None
     }
-    # Resource.create reads these on another thread, where an error in the host's log handlers, on
-    # OpenTelemetry's warning about a wrong pair, would lose them all.
-    from_env = OTELResourceDetector().detect().attributes
-    resource = Resource.create({**from_env, **explicit})
+    with _detecting_resource():
+        resource = Resource.create(explicit)
     detected = {key: value for key, value in _detected_attributes().items() if key not in resource.attributes}
     if detected:
         resource = Resource(detected).merge(resource)
@@ -1520,7 +1445,7 @@ def _build_resource(
     defaults: dict[str, Any] = {}
     # Resource.create fills a missing name with OpenTelemetry's "unknown_service";
     # only a name nobody gave is replaced.
-    if not service_name and "service.name" not in from_env:
+    if not service_name and "service.name" not in OTELResourceDetector().detect().attributes:
         defaults["service.name"] = "default-agent"
     if "service.version" not in attributes:
         defaults["service.version"] = "0.0.0"
@@ -2336,7 +2261,6 @@ class StructSDK:
             import importlib
 
             mod = importlib.import_module(module_path)
-            _filter_exporter_loggers()  # The module's own logger is new.
             mod.patch(self)  # type: ignore[attr-defined]
             _patched_integrations.add(lib_name)
             logger.info("Auto-instrumented: %s", lib_name)

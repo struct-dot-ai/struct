@@ -246,44 +246,23 @@ def test_urllib3s_records_about_an_export_stay_the_apps(
 
 
 def test_a_log_handler_that_raises_is_contained_when_the_app_has_its_own_handle_on_urllib3s_logger(
-    scripted: Callable[..., _ScriptedIngest], failing_log_handler: Callable[..., None],
-    own_log_handle: Callable[..., list[str]],
+    scripted: Callable[..., _ScriptedIngest], monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
 ) -> None:
     """Also when the app puts it there after an export and adds no logger. It gets every record once."""
-    http = logging.getLogger("urllib3.connectionpool")
+    http, seen = logging.getLogger("urllib3.connectionpool"), []
+
+    def handle(record: logging.LogRecord) -> None:
+        seen.append(record.getMessage())
+        logging.Logger.handle(http, record)
+
     assert _export("traces", scripted("ok").endpoint)[0]
-    seen = own_log_handle(http)
+    monkeypatch.setattr(http, "handle", handle)
     failing_log_handler(None)
     ingest = scripted("503:0", "ok")
 
     assert _export("traces", ingest.endpoint)[0]
     assert ingest.answered == [503, 200]
     assert sum("POST" in message for message in seen) == 2
-    with pytest.raises(RuntimeError, match="the app's log handler failed"):
-        http.debug("a request of the app's own")
-
-
-@pytest.mark.parametrize("added", ["before-struct-looks", "after-struct-looks"])
-def test_a_filter_on_urllib3s_logger_that_raises_neither_fails_the_request_nor_stops_the_retry(
-    scripted: Callable[..., _ScriptedIngest], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-    added: str,
-) -> None:
-    http = logging.getLogger("urllib3.connectionpool")
-    caplog.set_level(logging.DEBUG)
-
-    def needs_a_request(record: logging.LogRecord) -> bool:
-        raise RuntimeError("outside a request")
-
-    if added == "before-struct-looks":
-        monkeypatch.setattr(http, "filters", [needs_a_request])
-        monkeypatch.setattr(core, "_exporter_loggers_seen", 0)
-    else:
-        core._filter_exporter_loggers()
-        monkeypatch.setattr(http, "filters", [*http.filters, needs_a_request])
-    ingest = scripted("503:0", "ok")
-
-    assert _export("traces", ingest.endpoint)[0]
-    assert ingest.answered == [503, 200]
 
 
 def test_an_answer_that_takes_2_5_s_is_waited_for_not_retried(

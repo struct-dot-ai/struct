@@ -28,7 +28,6 @@ The wire contract, which the server route has to match:
 from __future__ import annotations
 
 import json
-import logging
 import math
 import os
 import random
@@ -52,6 +51,7 @@ from opentelemetry.context import (
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from struct_sdk import core
+from struct_sdk._logging import own_logger
 from struct_sdk._observations.config import (
     CONFIGURATION_FORBIDDEN,
     CONFIGURATION_UNAVAILABLE,
@@ -69,7 +69,7 @@ from struct_sdk._observations.identity import client_identity_headers, sdk_versi
 from struct_sdk._event_loop import _call_if_alive
 from struct_sdk._fork_safe_http import DDTRACE_UNTRACED_HEADERS, environment_settings, fork_safe_session
 
-logger = logging.getLogger("struct_sdk")
+logger = own_logger("struct_sdk")
 
 # Struct's hosted observability API, which serves both runtime routes.
 DEFAULT_API_URL = "https://obs-api.struct.ai"

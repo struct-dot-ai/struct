@@ -5,6 +5,7 @@ health records take this path while no native queue runs."""
 import builtins
 import logging
 import threading
+import time
 from typing import Any, Callable
 
 import pytest
@@ -124,25 +125,41 @@ def test_a_full_queue_or_a_shut_down_processor_reports_at_debug_only(
     assert any("shutdown" in message.lower() for message in moved)
 
 
+def _overfill(signal: str, lost: int) -> tuple[Any, Any]:
+    """Hands a processor three records it can take and ``lost`` it can't, then shuts it down."""
+    exporter: Any = _BlockingSpanExporter() if signal == "span" else _BlockingLogExporter()
+    cls: Any = _StructBatchSpanProcessor if signal == "span" else _StructBatchLogRecordProcessor
+    processor = cls(exporter, max_queue_size=2, max_export_batch_size=1, schedule_delay_millis=60_000)
+    callback = processor.on_end if signal == "span" else processor.on_emit
+    try:
+        callback(_record(signal))
+        assert exporter.entered.wait(5)
+        for _ in range(2 + lost):
+            callback(_record(signal))
+    finally:
+        exporter.release.set()
+        processor.shutdown()
+    return callback, exporter
+
+
+@pytest.mark.parametrize("signal", ["span", "log"])
+def test_a_full_queue_is_reported_once_and_not_for_each_lost_record(
+    signal: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """OpenTelemetry drops a report that repeats its last one within 20 s."""
+    now = {"span": 1e10, "log": 2e10}[signal]  # Long after what another test had reported.
+    monkeypatch.setattr(time, "time", lambda: now)
+    caplog.set_level(logging.DEBUG)
+    _overfill(signal, lost=50)
+    assert sum("full" in r.getMessage().lower() for r in caplog.records) == 1
+
+
 @pytest.mark.parametrize("signal", ["span", "log"])
 def test_a_log_handler_that_raises_on_those_reports_never_fails_the_apps_own_call(
     signal: str, failing_log_handler: Callable[..., None]
 ) -> None:
     """They are written while the app ends a span or logs a line."""
-    exporter: Any = _BlockingSpanExporter() if signal == "span" else _BlockingLogExporter()
-    cls: Any = _StructBatchSpanProcessor if signal == "span" else _StructBatchLogRecordProcessor
-    processor = cls(exporter, max_queue_size=2, max_export_batch_size=1, schedule_delay_millis=60_000)
-    callback = processor.on_end if signal == "span" else processor.on_emit
     failing_log_handler("struct_sdk")
-    try:
-        callback(_record(signal))
-        assert exporter.entered.wait(5)
-        for _ in range(4):
-            callback(_record(signal))
-    finally:
-        exporter.release.set()
-        processor.shutdown()
+    callback, exporter = _overfill(signal, lost=2)
     callback(_record(signal))
-
-    sent = exporter.get_finished_spans() if signal == "span" else exporter.get_finished_logs()
-    assert len(sent) == 3  # The one being sent when the queue filled, and the two the queue holds.
+    assert len(exporter.get_finished_spans() if signal == "span" else exporter.get_finished_logs()) == 3

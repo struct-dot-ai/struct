@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import sys
 from collections.abc import Generator
 from contextvars import ContextVar, Token
@@ -36,9 +35,10 @@ from urllib.parse import urlparse
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
+from struct_sdk._logging import own_logger
 from struct_sdk.core import _contain_logged, _record_span_error, _span_error_description
 
-logger = logging.getLogger("struct_sdk._genai_content")
+logger = own_logger("struct_sdk._genai_content")
 
 # Max size for content attributes (JSON strings on spans).
 _MAX_CONTENT_SIZE = 128 * 1024  # 128KB — generous limit for full message capture

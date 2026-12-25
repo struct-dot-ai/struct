@@ -60,7 +60,6 @@ import contextlib
 import contextvars
 import functools
 import json
-import logging
 import os
 import sys
 import threading
@@ -86,12 +85,13 @@ from struct_sdk._genai_content import (
     _contain,
     truncate_and_serialize,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import CONTENT_KEYS, buffer_content
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.pydantic_ai")
+logger = own_logger("struct_sdk.pydantic_ai")
 
 _SCOPE = "pydantic-ai"
 _MESSAGE_FORMAT_VERSION = 6

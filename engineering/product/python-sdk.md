@@ -67,23 +67,32 @@ Contain telemetry failures at the instrumentation boundary. Log diagnostics at D
 traceback on first failure at a site, so a repeated export fault cannot flood application logs.
 
 Contain ordinary exceptions from the application's log handlers and filters on every message Struct
-logs, and on what OpenTelemetry or urllib3 logs while Struct starts, sends telemetry, collects
-metrics, polls its settings or shuts down. They must not keep Struct from starting, lose telemetry,
-end a Struct thread or fail the application's call. The handlers still get each of these messages.
-Elsewhere the exceptions reach the application as usual. Let control exceptions such as
+logs, and on what OpenTelemetry or urllib3 logs while Struct is imported, starts, sends telemetry,
+collects metrics, polls its settings or shuts down. They must not keep Struct from starting, lose
+telemetry, end a Struct thread or fail the application's call. The handlers still get each of these
+messages. Elsewhere the exceptions reach the application as usual. Let control exceptions such as
 `KeyboardInterrupt` and `SystemExit` through: a handler that raises `SystemExit` on a Struct thread
 still ends that thread.
 
-Contain them on OpenTelemetry's and urllib3's loggers with a logging filter. Don't replace functions
-on loggers Struct doesn't own. An application can replace part of Python's logging itself, such as a
-logger's `handle`, the logger class or the record factory. If that code raises on its own on one of
-these loggers, Struct doesn't contain it.
+Log Struct's own messages only through `own_logger`, which contains an error in any part of the
+application's logging. On OpenTelemetry's and urllib3's loggers, contain errors with a logging
+filter that runs the application's filters and handlers itself. Don't replace a logger's class or its
+functions. An application can replace part of Python's logging itself, such as a logger's `handle`,
+the logger class or the record factory. If that code raises on its own on one of these loggers,
+Struct doesn't contain it.
+
+Logging that works must give the application what it would without this containment: each record
+once, through the logger that made it, and with the code that logged it still in its place on the
+call stack, where handlers such as loguru's look for it.
 
 See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
+`test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message`,
 `test_a_log_handler_that_raises_does_not_cut_init_short` and
 `test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry`.
 
 Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
+
+Verified by: [each message](../../sdks/python/tests/test_logging.py)
 
 Verified by: [startup](../../sdks/python/tests/test_core.py)
 
