@@ -28,7 +28,7 @@
 
 import type { Server } from "node:http";
 
-import { getGlobalState, peekGlobalState } from "./global-state.js";
+import { getGlobalState, peekGlobalState, STRUCT_STATE_KEY } from "./global-state.js";
 import { nodeRequire } from "./node-require.js";
 
 /** What Struct flushes: anything with OpenTelemetry's `forceFlush()`. */
@@ -158,7 +158,8 @@ export function enableRequestFlush(marker: unknown): void {
  */
 function sendAsServersClose(): void {
   const state = getGlobalState();
-  if (state.serverClose !== undefined) return;
+  // Where a frozen `globalThis` leaves each SDK copy its own state, each would wrap close() again.
+  if ((globalThis as Record<symbol, unknown>)[STRUCT_STATE_KEY] !== state || state.serverClose !== undefined) return;
   const { prototype } = (nodeRequire("node:http") as typeof import("node:http")).Server;
   const original = prototype.close;
   Object.defineProperty(state, "serverClose", { value: original, configurable: true, enumerable: true, writable: true });

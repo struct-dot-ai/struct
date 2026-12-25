@@ -6,7 +6,7 @@
  * Next.js waits for its web server to close, then calls `process.exit()`. Struct sends its data
  * within that wait, so these fail if a release stops waiting.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
@@ -48,11 +48,22 @@ beforeAll(() => {
   }
 }, 180_000);
 
+const ended = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
+
 let sink: OtlpSink;
+const children: ChildProcess[] = [];
 beforeEach(async () => {
   sink = await OtlpSink.start();
 });
-afterEach(() => sink.close());
+afterEach(async () => {
+  // A test that failed may not have stopped its app.
+  for (const child of children.splice(0)) {
+    if (ended(child)) continue;
+    child.kill("SIGKILL");
+    await once(child, "exit");
+  }
+  await sink.close();
+});
 
 describe.each(builds)("Next.js %s built with %s", (line, bundler, flags) => {
   const app = join(fixtures, line);
@@ -93,13 +104,14 @@ describe.each(builds)("Next.js %s built with %s", (line, bundler, flags) => {
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    children.push(child);
     let output = "";
     for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk: Buffer) => (output += chunk.toString()));
     const exited = once(child, "exit") as Promise<[number | null, string | null]>;
     // A client that keeps its connection open would hold the server open for some seconds more.
     const get = (path: string) => fetch(`http://127.0.0.1:${port}${path}`, { headers: { connection: "close" } });
     for (let ready = false; !ready; ) {
-      if (child.exitCode !== null) throw new Error(`the app exited early:\n${output}`);
+      if (ended(child)) throw new Error(`the app exited early:\n${output}`);
       // Any answer will do: Next.js 15's standalone output lacks its own 404 page with Turbopack.
       ready = await get("/ready").then(() => true, () => false);
       if (!ready) await sleep(50);
