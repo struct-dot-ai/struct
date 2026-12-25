@@ -359,10 +359,12 @@ Verified by: [test_langgraph.py](../../sdks/python/tests/test_langgraph.py)
 ## SDK-PY-118 — LangChain runs the app's callbacks as it does without Struct
 
 Struct's handler never changes which of the application's callbacks LangChain runs. For an async call
-to a text-only model, LangChain skips the ordinary handlers once one of them is inline. Let it choose
-among the application's handlers before Struct's inline handler joins them.
+to a text-only model, LangChain skips the ordinary handlers once one of them is inline. Let it start
+the call with the application's handlers alone, and then with Struct's inline one. The call's span
+leaves out the time that the application's `on_llm_start` handlers took.
 
-See the test `test_a_text_model_runs_the_apps_callbacks_as_without_struct`.
+See the tests `test_a_text_model_runs_the_apps_callbacks_as_without_struct` and
+`test_a_text_models_span_leaves_out_the_apps_start_callbacks`.
 
 Verified by: [test_langchain.py](../../sdks/python/tests/test_langchain.py)
 
