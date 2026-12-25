@@ -13,12 +13,14 @@ import {
   BLOCK_BYTES,
   BLOCK_SLOTS,
   CONTROL_BYTES,
+  ENDED,
   freeBlock,
   HEADER_WORDS,
   MAX_BLOCKS,
   OWNER,
   RING_BYTES,
   type SharedMemory,
+  TABLE_BYTES,
 } from '../worker-threads.js';
 import type { Freshness } from './freshness.js';
 
@@ -26,6 +28,7 @@ import type { Freshness } from './freshness.js';
 export const COUNT_ROWS = 960;
 const RING_AT = HEADER_WORDS * 4;
 const SLOTS_AT = RING_AT + RING_BYTES;
+const TABLES_AT = SLOTS_AT + BLOCK_SLOTS * 4;
 
 /** More of a block's header words. `HEAD` and `TAIL` count bytes read and written, and wrap at 2^32. */
 const HEAD = 1;
@@ -33,6 +36,11 @@ const TAIL = 2;
 const SLOTS = 3;
 /** What the worker's open calls hold, by kind. */
 const HELD = 4;
+/** The table the worker is to add measurements to, and one more than the one it is adding to right now, or 0. */
+const TABLE = 8;
+const ADDING = 9;
+/** How many doubles of each table are in use. */
+const USED = 10;
 const COUNTS = HEADER_WORDS - COUNT_ROWS;
 /** Where a count stops, long before 32 bits run out: the main thread may be too busy to take it for hours. */
 const MAX_COUNT = 2 ** 30;
@@ -42,6 +50,9 @@ export const CALLS = 0;
 export const PAIRS = 1;
 export const START_BYTES = 2;
 export const SPAN_BYTES = 3;
+
+/** How often the main thread looks whether a worker is done with a measurement, which takes it less than a microsecond. */
+const LOOKS = 1000;
 
 /** The control area's words. The publication being written is `WRITING`; `VERSION` is the last whole one. */
 const VERSION = 0;
@@ -101,6 +112,11 @@ export class Block {
     return load(this.words, OWNER);
   }
 
+  /** Whether that thread has ended: nothing more is written. */
+  get ended(): boolean {
+    return load(this.words, ENDED) === 1;
+  }
+
   claim(thread: number): boolean {
     return compareExchange(this.words, OWNER, 0, thread) === 0;
   }
@@ -156,6 +172,22 @@ export class Block {
     return load(this.words, HELD + kind);
   }
 
+  /** Keeps the main thread from reading a table until `closeTable`. False when it already took that one. */
+  openTable(table: number): boolean {
+    store(this.words, ADDING, table + 1);
+    // The main thread changes tables first and looks for this second, so one of the two sees the other.
+    return this.table === table;
+  }
+
+  closeTable(): void {
+    store(this.words, ADDING, 0);
+  }
+
+  /** How many doubles of the open table are in use from now on. They are written already. */
+  use(table: number, doubles: number): void {
+    store(this.words, USED + table, doubles);
+  }
+
   // ---------------------------------------------------------------------------------------------
   // The main thread's side
 
@@ -186,6 +218,52 @@ export class Block {
   /** A row's count since the last call. */
   takeCount(row: number): number {
     return this.words[COUNTS + row] === 0 ? 0 : exchange(this.words, COUNTS + row, 0);
+  }
+
+  /**
+   * A table with measurements that the worker no longer adds to, which `clearTable` gives back.
+   * Has the worker change tables for it, unless it left one behind before. Undefined when there is
+   * nothing, or when the worker was suspended while adding to it: a later call gets that one.
+   */
+  fullTable(): number | undefined {
+    const { words } = this;
+    let table = 1 - words[TABLE];
+    if (this.used(table) === 0) {
+      table = 1 - table;
+      if (this.used(table) === 0) return undefined;
+      store(words, TABLE, 1 - table);
+    }
+    for (let i = 0; i < LOOKS; i++) if (load(words, ADDING) !== table + 1) return table;
+    return this.ended ? table : undefined;
+  }
+
+  used(table: number): number {
+    return load(this.words, USED + table);
+  }
+
+  clearTable(table: number): void {
+    store(this.words, USED + table, 0);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Both sides
+
+  /** The table the worker is to add to. */
+  get table(): number {
+    return load(this.words, TABLE);
+  }
+
+  /** Whether more than half of that one is in use. */
+  get filling(): boolean {
+    return this.used(this.table) > TABLE_BYTES / 16;
+  }
+
+  doubles(table: number): Float64Array {
+    return new Doubles(this.shared, this.base + TABLES_AT + table * TABLE_BYTES, TABLE_BYTES / 8);
+  }
+
+  bytes(table: number): Uint8Array {
+    return new Bytes(this.shared, this.base + TABLES_AT + table * TABLE_BYTES, TABLE_BYTES);
   }
 }
 
