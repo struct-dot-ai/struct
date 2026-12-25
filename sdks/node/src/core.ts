@@ -38,6 +38,7 @@ import {
   emitEventsFor,
   emitSpanContentFor,
 } from "./content-capture.js";
+import { captureConsole, diagnostic, guardBatch } from "./console-logs.js";
 import {
   getAgentSpan,
   getManualAgentSpan,
@@ -115,6 +116,8 @@ export interface InitOptions {
   endpoint?: string;
   captureContent?: boolean;
   contentCapture?: ContentCaptureMode;
+  /** Copy bounded console messages to the selected logger. Disabled by default. */
+  consoleCapture?: boolean;
   /**
    * Controls lazy AI-library auto-instrumentation (`openai`, `@anthropic-ai/sdk`,
    * `@langchain/core`, and Vercel AI SDK `ai`). Pass `false` or `{ enabled: false }`
@@ -215,11 +218,11 @@ const LOG_ENABLED = process.env.STRUCT_SDK_LOG === "1";
 /** The SDK's own `[struct-sdk]` console lines. Internal: not re-exported from `index.ts`. */
 export const defaultInternalLogger: InternalLogger = {
   info: (msg, ...args) => {
-    if (LOG_ENABLED) console.info(`[struct-sdk] ${msg}`, ...args);
+    if (LOG_ENABLED) diagnostic(() => console.info(`[struct-sdk] ${msg}`, ...args));
   },
-  warn: (msg, ...args) => console.warn(`[struct-sdk] ${msg}`, ...args),
+  warn: (msg, ...args) => diagnostic(() => console.warn(`[struct-sdk] ${msg}`, ...args)),
   debug: (msg, ...args) => {
-    if (LOG_ENABLED) console.debug(`[struct-sdk] ${msg}`, ...args);
+    if (LOG_ENABLED) diagnostic(() => console.debug(`[struct-sdk] ${msg}`, ...args));
   },
 };
 
@@ -653,6 +656,7 @@ export function reportSuppressed(err: unknown, site: string, logger: InternalLog
 }
 
 export class StructSDK {
+  private _releaseConsole?: () => void;
   private _initialized = false;
   private _tracerProvider: NodeTracerProvider | undefined;
   private _loggerProvider: LoggerProvider | undefined;
@@ -765,9 +769,11 @@ export class StructSDK {
     // is false, so a disabled SDK is a no-op rather than a hazard.
     try {
       // Explicit settings isolate Struct from OTEL_EXPORTER_OTLP_* and cap attempts at 3 s.
+      const startup = peekNodeStart();
       const target = {
         endpoint: this._endpoint,
         ingestKey: typeof ingestKey === "string" ? ingestKey : "",
+        preload: startup?.sdk === this,
       };
       const resourceAttributes = { ...detectedAttributes(), ...identity };
 
@@ -790,12 +796,9 @@ export class StructSDK {
       } else {
         const { NodeTracerProvider, BatchSpanProcessor } = privateTrace.loadPrivateTrace();
         const spanExporter = buildSpanExporter(target, this._internalLogger);
-        const startup = peekNodeStart();
         if (startup?.sdk === this) startup.exporters.push(spanExporter);
-        const spanProcessor = sendAllAtShutdown(
-          new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS }),
-          spanExporter
-        );
+        const SpanBatch = (target.preload && startup?.batches?.BatchSpanProcessor) || BatchSpanProcessor;
+        const spanProcessor = sendAllAtShutdown(new SpanBatch(spanExporter, { ...BATCH_SETTINGS }), spanExporter);
 
         this._spanFanout = new FanoutSpanProcessor();
         this._closeSpanExports = closeableExports(spanExporter);
@@ -804,7 +807,7 @@ export class StructSDK {
           spanProcessors: [
             new MetadataSpanProcessor(this._internalLogger),
             new RequestFlushSpanProcessor(),
-            spanProcessor,
+            guardBatch(spanProcessor),
             this._spanFanout,
           ],
         });
@@ -819,7 +822,7 @@ export class StructSDK {
       }
       this._buildHealthLogs = () => {
         const { HealthLogProcessor } = loadRuntime();
-        const processor = new HealthLogProcessor(target);
+        const processor = guardBatch(new HealthLogProcessor(target));
         const provider = new LoggerProvider({
           resource: privateResource ?? resourceFromAttributes(resourceAttributes),
           processors: [new RequestFlushLogRecordProcessor(), processor],
@@ -930,6 +933,12 @@ export class StructSDK {
       `Struct SDK initialized: service=${serviceName} endpoint=${this._endpoint} content_capture=${this._contentCapture} opentelemetry=${shared ? "app" : "private"}`
     );
 
+    try {
+      const destination = loggerProvider ?? (hasAppTracer ? undefined : this._loggerProvider);
+      if (destination && options.consoleCapture === true) {
+        this._releaseConsole = captureConsole(destination, hasAppLogger);
+      }
+    } catch {}
     if (this.captureContent) {
       try {
         if (claimContentCaptureNotice()) {
@@ -1022,8 +1031,9 @@ export class StructSDK {
     this._closeLogExports = closeableExports(logExporter);
     const startup = peekNodeStart();
     if (startup?.sdk === this) startup.exporters.push(logExporter);
+    const LogBatch = (startup?.sdk === this && startup.batches?.BatchLogRecordProcessor) || BatchLogRecordProcessor;
     const logProcessor = sendAllAtShutdown(
-      new GatedLogRecordProcessor(new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS })),
+      new GatedLogRecordProcessor(guardBatch(new LogBatch({ exporter: logExporter, ...BATCH_SETTINGS }))),
       logExporter
     );
     const logFanout = new FanoutLogRecordProcessor();
@@ -1145,6 +1155,8 @@ export class StructSDK {
    */
   async shutdown(timeoutMs?: number): Promise<void> {
     const timeout = timeoutMs ?? this._shutdownTimeoutMs;
+    this._releaseConsole?.();
+    this._releaseConsole = undefined;
 
     safe(() => releaseAutoInstrument(this), "auto_instrument.release", this._internalLogger);
     this._dropFlushables();

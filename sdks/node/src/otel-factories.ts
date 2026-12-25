@@ -32,6 +32,7 @@ import {
   type SpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
 
+import { guardBatch, guardReader } from "./console-logs.js";
 import {
   DEFAULT_ENDPOINT,
   defaultInternalLogger,
@@ -994,7 +995,7 @@ function initMetricReaders() {
   const { MetricReader, PeriodicExportingMetricReader } = otel.loadMetricSdk();
 
   /** The metric reader a factory returns when it has an ingest key and a valid URL. */
-  class StructMetricReader extends PeriodicExportingMetricReader {
+  class StructMetricReader extends guardReader(PeriodicExportingMetricReader) {
     /** Removes this reader from a flush registry; run once, at shutdown. */
     unregisterFlush: (() => void) | undefined;
     /** Stops the exporter sending, once shutdown has finished or timed out. */
@@ -1077,7 +1078,7 @@ export function structSpanProcessor(options?: StructExporterOptions): SpanProces
       const exporter = buildSpanExporter(target, logger, { resolveResourceIdentity: identity.resolve });
       processor.life.exportQueue = (exporter as { [EXPORT_QUEUE]?: ExportQueue })[EXPORT_QUEUE];
       processor.life.closeExports = closeableExports(exporter);
-      processor.life.batch = new BatchSpanProcessor(exporter, batchOptions());
+      processor.life.batch = guardBatch(new BatchSpanProcessor(exporter, batchOptions()));
       attachIdentitySlot(processor, identity);
       // struct.flush() flushes it; the per-request flush leaves it to the app's setup (@vercel/otel).
       processor.life.unregisterFlush = registerFlushable(processor, "span");
@@ -1103,7 +1104,7 @@ export function structLogRecordProcessor(options?: StructExporterOptions): LogRe
       const exporter = buildLogExporter(target, logger, { resolveResourceIdentity: identity.resolve });
       processor.life.exportQueue = (exporter as { [EXPORT_QUEUE]?: ExportQueue })[EXPORT_QUEUE];
       processor.life.closeExports = closeableExports(exporter);
-      processor.life.batch = new BatchLogRecordProcessor({ exporter, ...batchOptions() });
+      processor.life.batch = guardBatch(new BatchLogRecordProcessor({ exporter, ...batchOptions() }));
       attachIdentitySlot(processor, identity);
       processor.life.unregisterFlush = registerFlushable(processor, "log");
     },

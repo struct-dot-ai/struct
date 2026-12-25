@@ -73,11 +73,34 @@ Verified by: [flush.test.ts](../../sdks/node/test/flush.test.ts)
 
 Only the plain Node register preload, used directly or through the explicit start entry,
 can install global OpenTelemetry components in a fresh process. Respect an existing owner. Ordinary imports, factories, flush and initialization leave
-globals alone.
+OpenTelemetry globals alone.
+
+Both preloads leave the console alone by default. With `STRUCT_CONSOLE_CAPTURE=true`,
+send a separate record through the preload's log pipeline for each call to `console.log`,
+`info`, `warn`, `error` or `debug`. Keep the original terminal call intact. Record time,
+severity, method and active trace context. Copy only a primitive string first argument
+of at most 1,024 UTF-16 code units. Use an omission marker for longer strings and no
+body for other types. Do not format the arguments again.
+
+Install one set of hooks across module formats. An explicit opted-in app logger takes
+over future calls. When two app loggers compete, stop capture and prevent a private
+fallback while either app opt-in remains. See the [console guide](../../sdks/node/README.md).
+
+Established export sockets alone, SDK export timers and retry waits must not delay
+natural exit. The two-second best-effort drain starts at Node's `beforeExit` event,
+not at the last application call. Name lookup, establishing connections and unfinished
+operating-system writes may delay that event. Do not shorten the retry budget for a
+running app or change the lifetime of its connections, timers or metric callbacks.
 
 See the test `registers no global provider, context manager or propagator`.
 
 Verified by: [flush.test.ts](../../sdks/node/test/flush.test.ts)
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+Verified by: [console-logs.test.ts](../../sdks/node/test/console-logs.test.ts)
+
+Verified by: [preload-agent.test.ts](../../sdks/node/test/preload-agent.test.ts)
 
 ## TS-APP-8 — At the end of a Vercel request, a flush of Struct's span processor waits at most 2 s
 
