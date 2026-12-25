@@ -4,6 +4,8 @@ import asyncio
 import inspect
 import json
 import logging
+import os
+import subprocess
 import sys
 import threading
 import types
@@ -112,6 +114,49 @@ class TestStructSDKInit:
         assert sdk._initialized and sdk._tracer_provider is not None
         assert sdk._content_capture is ContentCaptureMode.NONE
         assert sum("'everything'" in message for message in seen) == 1
+
+    @pytest.mark.parametrize(
+        ("setting", "wrong"),
+        [
+            ("OTEL_RESOURCE_ATTRIBUTES", "team=payments,"),
+            ("OTEL_TRACES_SAMPLER", "sometimes"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "api-key:none"),
+        ],
+    )
+    def test_a_log_handler_that_raises_on_a_wrong_opentelemetry_setting_does_not_cut_init_short(
+        self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+        failing_log_handler: Callable[..., None], setting: str, wrong: str,
+    ):
+        """OpenTelemetry warns about it while init() sets up. The app's logs still get that warning."""
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "checkout")
+        monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=payments")
+        monkeypatch.setenv(setting, wrong)
+        failing_log_handler(None, logging.WARNING)
+
+        sdk.init(ingest_key="pk-test", endpoint="http://localhost:4318")
+
+        assert sdk._initialized and sdk._tracer_provider is not None
+        resource = sdk._tracer_provider.resource.attributes
+        assert (resource["service.name"], resource["team"]) == ("checkout", "payments")
+        assert any(r.levelno == logging.WARNING and r.name.startswith("opentelemetry") for r in caplog.records)
+
+    def test_a_log_handler_that_raises_on_a_wrong_opentelemetry_setting_does_not_fail_the_import_of_struct(self):
+        """OpenTelemetry's logs SDK detects the resource while it is imported."""
+        app = """
+import logging
+
+class Failing(logging.Handler):
+    def emit(self, record):
+        raise RuntimeError("the app's log handler failed")
+
+logging.getLogger().addHandler(Failing())
+import struct_sdk
+print("imported")
+"""
+        env = {**os.environ, "OTEL_RESOURCE_ATTRIBUTES": "team"}
+        run = subprocess.run([sys.executable, "-c", app], env=env, capture_output=True, text=True, timeout=60)
+
+        assert run.stdout == "imported\n", run.stderr
 
     def test_a_log_handler_that_raises_does_not_stop_a_library_from_being_traced(
         self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]

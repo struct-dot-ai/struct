@@ -19,10 +19,10 @@ from opentelemetry.instrumentation.distro import (
     BaseDistro,  # type: ignore[attr-defined]
 )
 
-from struct_sdk.core import DEFAULT_ENDPOINT, _contain_host_handlers
+from struct_sdk.core import DEFAULT_ENDPOINT, _own
 
 logger = logging.getLogger(__name__)
-_contain_host_handlers(logger)
+_own(logger)
 
 _STRUCT = "struct"
 _LOADER_LOGGER = "opentelemetry.instrumentation.auto_instrumentation._load"

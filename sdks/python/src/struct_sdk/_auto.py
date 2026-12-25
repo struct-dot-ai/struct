@@ -48,10 +48,11 @@ from struct_sdk._otel_logs import LoggerProvider, LogRecordProcessor
 from struct_sdk.core import (
     _StructBatchLogRecordProcessor,
     _body_value,
-    _contain_host_handlers,
     _contain_logged,
+    _filter_exporter_loggers,
     _log_processor,
     _new_metric_reader,
+    _own,
     _safe,
     _span_processor,
     _suppressed,
@@ -61,7 +62,7 @@ if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
 logger = logging.getLogger("struct_sdk.auto")
-_contain_host_handlers(logger)
+_own(logger)
 
 # Entry-point names registered by opentelemetry-instrumentation-* packages.
 SUPPORTED_INSTRUMENTATIONS = (
@@ -702,6 +703,7 @@ def _instrument_one(
         logger.debug("Skipping %s instrumentation: %s", entry_point.name, conflict)
         return False
     instrumentor_class = entry_point.load()
+    _filter_exporter_loggers()  # The module's own logger is new.
     # Instrumentors are singletons whose constructor resets their config; check
     # the shared instance before re-initializing one the host already owns.
     instrumentor = instrumentor_class.__new__(instrumentor_class)

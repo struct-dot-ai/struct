@@ -346,7 +346,7 @@ class TestSafeHelper:
         failing_log_handler("struct_sdk")
         for source in own:
             seen = own_log_handle(source)
-            source.handle(source.makeRecord(source.name, logging.WARNING, __file__, 1, "a message", (), None))
+            source.warning("a message")
             assert seen == ["a message"]
 
     def test_a_logger_class_of_the_apps_stays_in_use_and_is_contained(self) -> None:
@@ -358,11 +358,39 @@ class TestSafeHelper:
                 raise RuntimeError("the app's logger class failed")
 
         source = AppLogger("struct_sdk.with_a_class_of_the_apps")
-        core._contain_host_handlers(source)
+        core._own(source)
         source.warning("a message")
 
         assert seen == ["a message"]
         assert isinstance(source, AppLogger)
+
+    def test_a_logger_class_of_the_apps_that_cannot_be_extended_stays_as_it_is(self) -> None:
+        class AppLogger(logging.Logger):
+            def __init_subclass__(cls, *, team: str) -> None:
+                """A subclass has to name its team."""
+
+        source = AppLogger("struct_sdk.with_a_class_that_cannot_be_extended")
+        core._own(source)
+
+        assert type(source) is AppLogger
+
+    def test_structs_loggers_contain_a_record_factory_that_raises(self) -> None:
+        def needs_a_request(*args: Any, **kwargs: Any) -> logging.LogRecord:
+            raise RuntimeError("outside a request")
+
+        factory = logging.getLogRecordFactory()
+        logging.setLogRecordFactory(needs_a_request)
+        try:
+            core.logger.warning("a message")
+        finally:
+            logging.setLogRecordFactory(factory)
+
+    def test_a_record_of_structs_names_the_code_that_logged_it(self, caplog: pytest.LogCaptureFixture) -> None:
+        core.logger.warning("a message")
+
+        [record] = caplog.records
+        assert record.pathname == __file__
+        assert record.funcName == "test_a_record_of_structs_names_the_code_that_logged_it"
 
     def test_safe_no_exception_no_log(self, caplog: pytest.LogCaptureFixture) -> None:
         called: list[int] = []
