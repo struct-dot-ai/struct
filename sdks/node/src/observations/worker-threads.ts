@@ -12,6 +12,8 @@ import { getObservationsState } from '../global-state.js';
 import { SDK_VERSION } from '../version.js';
 import { loadWorkerLink } from './load-local.js';
 import { observationsSwitchedOff } from './options.js';
+import type { TraceContextReader } from './runtime/core/core.js';
+import type { Redaction } from './runtime/core/redaction.js';
 import type { Defined } from './runtime/worker-records.js';
 
 /** `Symbol.for` key of the guard registry (seam A), as the transform's header reads it. */
@@ -42,6 +44,15 @@ const { apply } = Reflect;
 const { fill } = Int32Array.prototype;
 const Words = Int32Array, Longs = BigInt64Array;
 
+/** What `struct.init()` in a worker thread asks for there. */
+export interface OwnOptions {
+  /** Captures nothing. */
+  off: boolean;
+  /** Masks these fields too. */
+  redaction: Redaction | undefined;
+  traceContext: TraceContextReader | undefined;
+}
+
 /** The buffers every thread uses, from the main thread. */
 export interface SharedMemory {
   /** The control area and the blocks. Grows with the number of workers. */
@@ -54,6 +65,9 @@ export interface SharedMemory {
 export interface Threads extends SharedMemory {
   /** The thread that started this one. */
   parent: number;
+  own?: OwnOptions;
+  /** In a worker, has each function look at `own` with its next call. */
+  wake?: () => void;
   /** On the main thread, by thread: what each worker's messages have defined so far. It outlives a runtime. */
   readers: Record<number, Defined | undefined>;
   /** On the main thread, by ID and part: the listings of the modules workers loaded. They outlive those workers, and a runtime. */
