@@ -63,10 +63,15 @@ Verified by: [flush.test.ts](../../sdks/node/test/flush.test.ts)
 ## TS-APP-6 — Outside Vercel Struct flushes when the web server closes, and a faulty request context never reaches the app
 
 Outside Vercel skip per-request flushing. Instead, wrap `close()` on Node's `http.Server` once per
-process. Send what Struct holds when a server starts to close, and again before it reports that it
-has closed, waiting at most two seconds. Add no signal listener, and keep the app's exit code and
-the order of its stop. Missing or throwing request context must leave application behavior
-unchanged.
+process. Send what Struct holds when a server starts to close, and again before its `close()`
+callback runs, waiting at most two seconds. Node's own `close` event is unchanged: it fires before
+that second send. Add no signal listener, and keep the app's exit code and the order of its stop.
+Missing or throwing request context must leave application behavior unchanged.
+
+If `globalThis` was frozen before the SDK loaded, leave `close()` alone and send nothing at the
+stop. The SDK's ESM and CommonJS builds can't share state there, so each would wrap it. The guide
+doesn't mention this: on every release line `withStruct` supports, Next.js itself can't serve a
+request with `globalThis` frozen that early.
 
 See the test `does nothing outside Vercel, and a faulty request context never reaches the app`.
 
@@ -77,6 +82,10 @@ Verified by: [flush.test.ts](../../sdks/node/test/flush.test.ts)
 See the test `%s sends the last requests' data, then exits as it does without Struct`.
 
 Verified by: [stop.test.ts](../../sdks/node/test/next-versions/stop.test.ts)
+
+See the test `leaves http.Server's close() alone when a frozen globalThis keeps the built ESM and CJS packages from sharing state`.
+
+Verified by: [global-state.test.ts](../../sdks/node/test/global-state.test.ts)
 
 ## TS-APP-7 — Only explicit plain Node startup can configure global OpenTelemetry
 
