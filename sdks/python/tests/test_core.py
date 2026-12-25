@@ -97,6 +97,22 @@ class TestStructSDKInit:
         assert sdk._initialized
         assert traced == ["ai_one", "ai_two"]
 
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_a_log_handler_that_raises_does_not_cut_init_short_when_the_app_has_its_own_handle_on_structs_logger(
+        self, sdk: StructSDK, failing_log_handler: Callable[..., None], own_log_handle: Callable[..., list[str]], deferred: bool
+    ):
+        """The app can only set it once Struct is imported, so after Struct has put its guard there."""
+        seen = own_log_handle(core.logger)
+        failing_log_handler("struct_sdk", logging.WARNING)
+
+        sdk.init(ingest_key="pk-test", content_capture="everything", endpoint="http://localhost:4318", defer_start=deferred)
+        if deferred:
+            sdk.start()
+
+        assert sdk._initialized and sdk._tracer_provider is not None
+        assert sdk._content_capture is ContentCaptureMode.NONE
+        assert sum("'everything'" in message for message in seen) == 1
+
     def test_a_log_handler_that_raises_does_not_stop_a_library_from_being_traced(
         self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
     ):

@@ -336,24 +336,33 @@ class TestSafeHelper:
         core._safe(raises, site="t2")  # The first report, with its traceback.
         core._safe(raises, site="t2")
 
-    def test_safe_contains_it_through_a_handle_the_app_gave_structs_logger(
-        self, failing_log_handler: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    def test_each_of_structs_loggers_contains_a_handle_the_app_sets_at_any_time(
+        self, failing_log_handler: Callable[..., None], own_log_handle: Callable[..., list[str]]
     ) -> None:
-        def raises() -> None:
-            raise RuntimeError("nope")
+        core._filter_exporter_loggers()
+        known = list(logging.Logger.manager.loggerDict.values())
+        own = [x for x in known if isinstance(x, logging.Logger) and x.name.startswith("struct_sdk")]
+        assert core.logger in own
+        failing_log_handler("struct_sdk")
+        for source in own:
+            seen = own_log_handle(source)
+            source.handle(source.makeRecord(source.name, logging.WARNING, __file__, 1, "a message", (), None))
+            assert seen == ["a message"]
 
+    def test_a_logger_class_of_the_apps_stays_in_use_and_is_contained(self) -> None:
         seen: list[str] = []
 
-        def handle(record: logging.LogRecord) -> None:
-            seen.append(record.getMessage())
-            logging.Logger.handle(core.logger, record)
+        class AppLogger(logging.Logger):
+            def handle(self, record: logging.LogRecord) -> None:
+                seen.append(record.getMessage())
+                raise RuntimeError("the app's logger class failed")
 
-        monkeypatch.setattr(core.logger, "handle", handle)
-        failing_log_handler("struct_sdk")
-        core._safe(raises, site="t2")
-        core._safe(raises, site="t2")
+        source = AppLogger("struct_sdk.with_a_class_of_the_apps")
+        core._contain_host_handlers(source)
+        source.warning("a message")
 
-        assert seen == ["Struct SDK suppressed exception at t2"] * 2
+        assert seen == ["a message"]
+        assert isinstance(source, AppLogger)
 
     def test_safe_no_exception_no_log(self, caplog: pytest.LogCaptureFixture) -> None:
         called: list[int] = []

@@ -106,6 +106,29 @@ logger = logging.getLogger("struct_sdk")
 logger.addHandler(logging.NullHandler())
 
 
+class _OwnLogger(logging.Logger):
+    """One of Struct's own loggers. An error in the host's log handlers and filters ends at its
+    ``handle``, also in a ``handle`` the host gives it, whenever that is."""
+
+    @property
+    def handle(self) -> Any:  # type: ignore[override]
+        host_handle = vars(self).get("handle") or super().handle
+
+        def handle(record: logging.LogRecord) -> None:
+            with contextlib.suppress(Exception):  # A report would go to the same handlers.
+                host_handle(record)
+
+        return handle
+
+    @handle.setter
+    def handle(self, handle: Callable[[logging.LogRecord], None]) -> None:
+        vars(self)["handle"] = handle
+
+    @handle.deleter
+    def handle(self) -> None:
+        vars(self).pop("handle", None)
+
+
 def _contain_host_handlers(source: logging.Logger) -> None:
     """Keep an error in the host's log handlers and filters from changing what Struct does.
 
@@ -117,9 +140,12 @@ def _contain_host_handlers(source: logging.Logger) -> None:
 
     ``_filter_exporter_loggers`` finds the loggers. A module of Struct's that may log before that
     next runs calls this on its own."""
+    if source.name.startswith("struct_sdk"):
+        if not isinstance(source, _OwnLogger):
+            source.__class__ = type(type(source).__name__, (_OwnLogger, type(source)), {})
+        return
     if getattr(source.handle, "__struct_wrapped__", None) is source.handle:
         return
-    own = source.name.startswith("struct_sdk")
     host_handle = vars(source).get("handle")
 
     def handle(record: logging.LogRecord) -> None:
@@ -129,8 +155,6 @@ def _contain_host_handlers(source: logging.Logger) -> None:
             else:
                 host_handle(record)
         except Exception:  # noqa: BLE001
-            if own:
-                return  # A report would go to the same handlers.
             if _in_struct_export.get() is None:
                 raise
             _suppressed("export.host_handler")
@@ -523,7 +547,6 @@ def _safe(fn: Callable[[], None], *, site: str) -> None:
 def _suppressed(site: str) -> None:
     """``_safe``'s report, for a hot path that contains an exception inline:
     call it from the ``except Exception`` block."""
-    _contain_host_handlers(logger)  # The host may have given it another ``handle`` since.
     if site in _first_failure_logged:
         logger.debug("Struct SDK suppressed exception at %s", site)
     else:
@@ -727,7 +750,8 @@ def _filter_exporter_loggers() -> None:
                 candidate.addFilter(_EXPORT_DIAGNOSTICS)
             if moved or name.startswith(("urllib3", "struct_sdk")):
                 _contain_host_handlers(candidate)
-                contained.append(candidate)
+                if not isinstance(candidate, _OwnLogger):
+                    contained.append(candidate)
         _contained_loggers = contained
         _exporter_loggers_seen = len(known)
 
