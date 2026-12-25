@@ -223,7 +223,7 @@ function parseObservationGuide(silDocMarkdown) {
 function forVersionSeven(markdown) {
   return markdown
     .replace(
-      /^These guides are written for CLI \*\*7\*\*[\s\S]*?(?=^## )/m,
+      /^These guides are written for CLI \*\*(?:6\.1\.0|7)\*\*[\s\S]*?(?=^## )/m,
       'These guides describe Struct CLI 7.0.1. Use `struct agent --help` for Agent commands.\n\n'
     )
     .replace(/^## (?:Agent command paths|Choose the command path).*\n[\s\S]*?(?=^## )/m, '')
