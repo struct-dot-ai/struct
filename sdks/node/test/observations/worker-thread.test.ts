@@ -1,8 +1,8 @@
 /**
- * Observations off the main thread: a worker thread whose startup runs `struct.init()`, either
- * directly or because Node passes the app's `--import` preloads to every worker (as in pino's
- * transport thread), starts nothing and sends no health condition, while the main thread captures
- * and stays healthy. This runs the built package in child processes against the local fake API.
+ * `struct.init()` off the main thread: a worker thread whose startup runs it, either directly or
+ * because Node passes the app's `--import` preloads to every worker (as in pino's transport thread),
+ * starts no runtime of its own and sends no health condition, while the main thread captures and
+ * stays healthy. This runs the built package in child processes against the local fake API.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -28,7 +28,7 @@ import {
 const packageDir = fileURLToPath(new URL('../..', import.meta.url));
 const sdk = pathToFileURL(path.join(packageDir, 'dist/esm/index.js')).href;
 const preload = pathToFileURL(path.join(packageDir, 'dist/esm/observations/preload.js')).href;
-const WORKER_LINE = 'Observations run on the main thread only; this worker thread captures nothing';
+const WORKER_LINE = 'Observations not started: worker_not_connected';
 
 function newestMtime(dir: string): number {
   let newest = 0;
@@ -204,6 +204,8 @@ describe.runIf(observationsNodeSupported(process.versions.node))('struct.init() 
     expect(configPolls()).toBeGreaterThan(0);
     const events = api.batches.flatMap((batch) => decode(batch, records));
     expect(events.map((event) => [event.observation, event.event, event.fields])).toEqual([
+      // The worker's call, which the main thread's runtime sends.
+      ['obs_work', 'work.enter', { 'work.n': { int: '100' } }],
       ['obs_work', 'work.enter', { 'work.n': { int: '7' } }],
     ]);
     expect(healthSent()).toBe(false);

@@ -17,7 +17,7 @@
 import { existsSync } from 'node:fs';
 import { MessageChannel, Worker, receiveMessageOnPort, type MessagePort } from 'node:worker_threads';
 
-import { TRANSFORM_THREAD_ENTRY } from './load-local.js';
+import { transformThreadEntry } from './load-local.js';
 import type { LoadTransformRequest } from './load-transform.js';
 import type { SkippedFunction } from './transform/transform.js';
 import type { FailureReason } from './transform/unchanged-files.js';
@@ -84,7 +84,7 @@ function isReply(value: unknown, id: number): value is { id: number } & Transfor
 }
 
 export function createTransformThread(options: TransformThreadOptions = {}): TransformThread {
-  const entry = options.entry ?? TRANSFORM_THREAD_ENTRY;
+  const entry = options.entry ?? transformThreadEntry();
   const idleMs = options.idleMs ?? TRANSFORM_THREAD_IDLE_MS;
   const timeoutMs = options.timeoutMs ?? TRANSFORM_THREAD_TIMEOUT_MS;
   let running: Running | null = null;
