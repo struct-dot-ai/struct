@@ -596,6 +596,16 @@ describe("a web server that closes, outside Vercel", () => {
     const event = new Promise((resolve) => other.server.once("close", resolve));
     expect(other.server.close()).toBe(other.server);
     await event;
+
+    // Another tool wrapped close() first, with a result of its own.
+    resetFlushablesForTests();
+    const result = {} as Server;
+    vi.spyOn(Server.prototype, "close").mockReturnValue(result);
+    enableRequestFlush("1");
+    const returned = new Server().close();
+    resetFlushablesForTests();
+    vi.restoreAllMocks();
+    expect(returned).toBe(result);
   });
 
   it("leaves an error the app's callback throws an uncaught exception", async () => {

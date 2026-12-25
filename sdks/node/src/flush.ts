@@ -163,7 +163,7 @@ function sendAsServersClose(): void {
   const original = prototype.close;
   Object.defineProperty(state, "serverClose", { value: original, configurable: true, enumerable: true, writable: true });
   prototype.close = function close(this: Server, callback?: (error?: Error) => void): Server {
-    original.call(this, (...args) => {
+    const result = original.call(this, (...args) => {
       // The flush's own timers don't keep Node running, and nothing else may be left to.
       const running = setTimeout(noop, MAX_TIMER_MS);
       void flushStructComponents(SERVER_CLOSE_TIMEOUT_MS).then(() => {
@@ -174,7 +174,7 @@ function sendAsServersClose(): void {
     });
     // A client that keeps sending can hold the server open until the platform kills the app.
     void flushStructComponents(SERVER_CLOSE_TIMEOUT_MS);
-    return this;
+    return result;
   };
 }
 
