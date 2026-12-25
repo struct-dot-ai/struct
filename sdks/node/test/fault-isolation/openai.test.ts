@@ -1,9 +1,9 @@
-import { type Tracer } from "@opentelemetry/api";
+import { SpanStatusCode, type Tracer } from "@opentelemetry/api";
 import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   StructSDK,
@@ -125,5 +125,79 @@ describe("OpenAI wrapCreate — fault isolation", () => {
       process.off("unhandledRejection", onU);
     }
     expect(unhandled).toEqual([]);
+  });
+
+  describe("a promise shaped like the package's, which Struct can't follow", () => {
+    const boom = new Error("not a real promise");
+    const shaped = (parse: () => unknown, more = {}) => ({
+      parse,
+      asResponse: () => Promise.resolve({}),
+      responsePromise: Promise.resolve({}),
+      then: () => { throw boom; },
+      ...more,
+    });
+    /** Makes one call that returns `promise`, lets `app` use it, and returns the status of each span that ended. */
+    async function statusesAfter(promise: object, app: (promise: any) => void): Promise<SpanStatusCode[]> {
+      const spanExporter = new InMemorySpanExporter();
+      buildHarness().sdk.addSpanProcessor(new SimpleSpanProcessor(spanExporter));
+      const original = vi.fn(() => ({ promise }));
+      const unhandled = vi.fn();
+      process.on("unhandledRejection", unhandled);
+      try {
+        const wrapped = _wrapCreateForTest((() => original().promise) as never);
+        const returned = wrapped.call({}, { model: "gpt-5.5", input: "hi" } as never) as object;
+        expect(returned === promise).toBe(true);
+        app(returned);
+        await new Promise<void>((res) => setImmediate(res));
+      } finally {
+        process.off("unhandledRejection", unhandled);
+      }
+      expect(original).toHaveBeenCalledTimes(1);
+      expect(unhandled).not.toHaveBeenCalled();
+      return spanExporter.getFinishedSpans().map((span) => span.status.code);
+    }
+
+    describe.each<[string, () => unknown]>([
+      ["parse() throws", () => { throw boom; }],
+      ["the parsed promise's `then` can't be read", () => ({ get then() { throw boom; } })],
+      ["the parsed promise's then() throws", () => ({ then() { throw boom; } })],
+      ["the parsed promise calls back and then throws", () => ({
+        then(done: (answer: unknown) => void) { done({ id: "resp_x", output: [] }); throw boom; },
+      })],
+    ])("%s", (_fault, fault) => {
+      let results: unknown[] = [];
+      const parse = () => {
+        results.push(boom);
+        return (results[results.length - 1] = fault());
+      };
+      beforeEach(() => { results = []; });
+
+      it("ends the span once when Struct asks for the answer", async () => {
+        expect(await statusesAfter(shaped(parse), () => {})).toEqual([SpanStatusCode.OK]);
+        expect(results).toHaveLength(1);
+      });
+
+      it("ends the span once when the app asks, and the app gets its own result", async () => {
+        const app = (promise: { parse(): unknown }) => {
+          let got: unknown;
+          try {
+            got = promise.parse();
+          } catch (error) {
+            got = error;
+          }
+          expect(got === results[0]).toBe(true);
+        };
+        expect(await statusesAfter(shaped(parse), app)).toEqual([SpanStatusCode.OK]);
+        expect(results).toHaveLength(1);
+      });
+    });
+
+    it("asks for nothing once it can't watch the second promise", async () => {
+      const parse = vi.fn(() => Promise.reject(boom));
+      const second = Object.freeze(shaped(parse));
+      const app = (promise: { _thenUnwrap(): unknown }) => expect(promise._thenUnwrap()).toBe(second);
+      expect(await statusesAfter(shaped(parse, { _thenUnwrap: () => second }), app)).toEqual([SpanStatusCode.OK]);
+      expect(parse).not.toHaveBeenCalled();
+    });
   });
 });
