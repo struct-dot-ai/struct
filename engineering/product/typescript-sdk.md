@@ -96,6 +96,14 @@ See the test `struct.agent wrap yields a single invoke_agent; children parent un
 
 Verified by: [langchain-anthropic.test.ts](../../sdks/node/test/e2e/langchain-anthropic.test.ts)
 
+LangChain runs the app's callbacks for a model inside that model's call. A provider call the app makes
+there is its own, so give it a span. A provider call in the app's own chat model class stays part of
+LangChain's span, because an extra call there looks the same as the model's real one.
+
+See the test `a call made in %s of %s gets its own span`.
+
+Verified by: [langchain-callback-calls.test.ts](../../sdks/node/test/integrations/langchain-callback-calls.test.ts)
+
 ## SDK-TS-10 — None mode sends no content anywhere
 
 In `None`, omit model content from span attributes and log events. A disabled span field cannot be a
