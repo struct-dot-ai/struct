@@ -1591,12 +1591,12 @@ export class ObservationsRuntime {
   }
 
   /** Ticks the core (metric intervals, expired spans), then drains one batch into delivery and leaves
-   * the rest to `wake`. `force` collects the current metric interval now: for a flush, before an
-   * instance may freeze. True when an interval was collected. */
-  private drain(force = false): boolean {
+   * the rest to `wake`. A `pass` ticks only for the metric interval a flush asked for: that goes
+   * before any later event. */
+  private drain(pass = false): void {
     const core = this.core;
-    if (core === undefined || this.inCore) return false;
-    let collected: boolean;
+    if (core === undefined || this.inCore) return;
+    let batch: Uint8Array | null = null;
     this.inCore = true;
     try {
       if (core.cutTemporary()) {
@@ -1604,10 +1604,13 @@ export class ObservationsRuntime {
         const bound = setItems(this.bound);
         for (let i = 0; i < bound.length; i++) this.refresh(bound[i]);
       }
-      collected = core.tick(force);
+      if (!pass || core.wanted > core.intervals) core.tick(false);
       const ownsCut = this.continuation === undefined;
-      this.due = core.waiting > 0;
-      let prepared = this.shouldSend(core) && this.sendOne(core) ? 1 : 0;
+      if (!pass) this.due = true;
+      if (this.shouldSend(core)) batch = core.drain(MAX_RECORDS);
+      if (core.waiting === 0) this.due = false;
+      if (batch !== null) this.delivery.offer(batch, core.contents);
+      let prepared = batch === null ? 0 : 1;
       if (ownsCut) {
         while (prepared < MAX_BATCHES_PER_TICK && core.drainPaid()) prepared++;
         if (core.paidFrames > 0) this.continuation = startTimer(() => this.finishContinuation(core), 0);
@@ -1615,8 +1618,7 @@ export class ObservationsRuntime {
     } finally {
       this.leaveCore();
     }
-    this.wake();
-    return collected;
+    if (batch !== null) this.wake();
   }
 
   /**
@@ -1629,15 +1631,6 @@ export class ObservationsRuntime {
     return (core.batchReady(behind) || (this.due && !behind && core.waiting > 0)) && this.delivery.hasRoom();
   }
 
-  /** Drains one batch into the send queue. False when the core had none. */
-  private sendOne(core: Core): boolean {
-    const batch = core.drain(MAX_RECORDS);
-    if (core.waiting === 0) this.due = false;
-    if (batch === null) return false;
-    this.delivery.offer(batch, core.contents);
-    return true;
-  }
-
   /**
    * Sends a batch on the next pass of the event loop, when one should go: captures call this once
    * enough waits, and delivery once a batch is sent. One batch a pass, so requests the app is
@@ -1647,23 +1640,14 @@ export class ObservationsRuntime {
     const core = this.core;
     if (this.waking || core === undefined || this.stopped || !this.shouldSend(core)) return;
     this.waking = true;
-    onNextPass(() => this.inOwnContext(() => this.pass()));
-  }
-
-  private pass(): void {
-    this.waking = false;
-    const core = this.core;
-    if (core === undefined || this.stopped || this.inCore || !this.shouldSend(core)) return;
-    let sent = false;
-    this.inCore = true;
-    try {
-      sent = this.sendOne(core);
-    } catch {
-      this.fault();
-    } finally {
-      this.leaveCore();
-    }
-    if (sent) this.wake();
+    onNextPass(() => this.inOwnContext(() => {
+      this.waking = false;
+      try {
+        if (!this.stopped) this.drain(true);
+      } catch {
+        this.fault();
+      }
+    }));
   }
 
   private finishContinuation(core: Core): void {
@@ -1860,33 +1844,23 @@ export class ObservationsRuntime {
       };
     }
     this.prepareFlush();
-    const core = this.core;
+    // What this flush covers is set now: nothing captured later extends it.
+    const core = this.core, covers = core?.mark();
     let wait!: { done: Promise<boolean>; drop: () => void };
-    let dropped = false;
-    // Whether all this flush covers has left the core. Set once the current metric interval is
-    // collected, after the last one's points have gone; what is captured later doesn't extend it.
-    let left: (() => boolean) | undefined;
-    // Each round waits for the batches queued by then. The flush ends with the round that has the
-    // last of what it covers, or when a request fails.
+    // Each round waits for the covered batches queued by then. The flush ends with the round that has
+    // the last of them, or when a request fails.
     const round = (): Promise<void> => {
       let more = core !== undefined && this.core === core && !this.stopped;
       try {
-        if (more && this.drain(left === undefined)) left ??= core!.mark();
-        more &&= left?.() !== true;
+        this.drain();
+        more &&= covers!(core!.drained);
       } catch {
         this.fault();
       }
-      wait = this.delivery.flushWait(more);
-      return chain(wait.done, (sent) => (sent && more && !dropped ? round() : undefined));
+      wait = this.delivery.flushWait(more, covers);
+      return chain(wait.done, (sent) => (sent && more ? round() : undefined));
     };
-    const done = round();
-    return {
-      done,
-      drop: () => {
-        dropped = true;
-        wait.drop();
-      },
-    };
+    return { done: round(), drop: () => wait.drop() };
   }
 
   /**

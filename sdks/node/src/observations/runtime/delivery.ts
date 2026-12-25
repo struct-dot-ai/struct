@@ -14,7 +14,6 @@
  * A dropped batch counts once per record, in `X-Struct-Delivery`'s `refused`.
  */
 import { getObservationsState } from '../../global-state.js';
-import { addOwners, MAX_BATCH_BYTES, type BatchContents } from './core/codec.js';
 import {
   append,
   byteLength,
@@ -31,6 +30,7 @@ import {
   stopTimer,
   trimTrailingSlashes,
 } from './primordials.js';
+import { addOwners, MAX_BATCH_BYTES, type BatchContents, type Drained } from './core/codec.js';
 import { HttpFailure, retryAfterMs, type HttpSend } from './http.js';
 
 export const BATCH_PATH = '/v1/observations/batches';
@@ -77,7 +77,7 @@ export interface DeliveryOptions {
   sleep?: (ms: number) => Promise<void>;
   /** A batch was dropped: true when its records were counted, else this delivery's status counts them. */
   onLost?: (contents: BatchContents, reason: string) => boolean;
-  /** A batch was sent or dropped, so another may fit. */
+  /** A batch was compressed, sent or dropped, so another may fit. */
   onRoom?: () => void;
 }
 
@@ -172,7 +172,7 @@ export class Delivery {
     if (contents !== undefined) {
       if (this.options.onLost?.(contents, reason) === true) return;
       records = 0;
-      for (let i = 0; i < contents.length; i++) records += contents[i].count;
+      for (let i = 0; i < contents.records.length; i++) records += contents.records[i].count;
     }
     this.status.refused[reason] = (this.status.refused[reason] ?? 0) + records;
   }
@@ -185,9 +185,10 @@ export class Delivery {
     return queued + shared.batches < MAX_QUEUED_BATCHES && queuedBytes + shared.bytes + size <= MAX_QUEUED_BYTES;
   }
 
-  /** Whether any batch the core can make would be admitted now, and never dropped for room later. */
+  /** Whether any batch the core can make would be admitted now, and never dropped for room later. During a flush
+   * batches compress one by one, so that no later one overtakes the flush's. */
   hasRoom(): boolean {
-    return !this.stopped && this.admits(MAX_BATCH_BYTES + GZIP_GROWTH_BYTES);
+    return !this.stopped && (this.flushing === 0 || this.compressed.size === 0) && this.admits(MAX_BATCH_BYTES + GZIP_GROWTH_BYTES);
   }
 
   /** Whether a batch already waits behind the one being sent. A cut's reservation is no batch until it is published. */
@@ -216,7 +217,7 @@ export class Delivery {
       old?.pending === undefined && sharedCompressions().batches === 0;
   }
 
-  publishCut(credit: CutCredit, indices: readonly number[]): void {
+  publishCut(credit: CutCredit, indices: readonly number[], contents?: readonly BatchContents[]): void {
     if (this.cut !== credit || credit.pending !== undefined) return;
     const pending: Pending[] = [];
     let kept = 0;
@@ -227,7 +228,7 @@ export class Delivery {
         continue;
       }
       kept++;
-      const slot: Pending = { body: undefined, size, prepared: undefined };
+      const slot: Pending = { body: undefined, contents: contents?.[kept - 1], size, prepared: undefined };
       append(pending, slot);
       append(this.queue, slot);
     }
@@ -246,11 +247,10 @@ export class Delivery {
     }
   }
 
-  offerCut(credit: CutCredit, batch: Uint8Array | null, contents?: BatchContents): void {
+  offerCut(credit: CutCredit, batch: Uint8Array | null): void {
     const pending = credit.pending;
     if (this.cut !== credit || pending === undefined || credit.next >= pending.length) return;
     const slot = pending[credit.next++];
-    slot.contents = contents;
     const charge = slot.size;
     if (credit.next === pending.length) this.cut = undefined;
     if (batch === null || byteLength(batch) > charge) {
@@ -338,6 +338,7 @@ export class Delivery {
             // One caller's fault ends no other caller's wait.
           }
         }
+        this.options.onRoom?.();
       }
     };
     void chain(chain(compressed, settle, settle), undefined, () => undefined);
@@ -368,8 +369,9 @@ export class Delivery {
    * callers' stay. Requests never hold the process themselves; these holds do. `done` tells
    * whether there were batches to wait for and all of them were sent or dropped. For a caller with
    * `more` to send, while an earlier runtime's compressions take the room, it is true after 10 ms.
+   * `covers` tells by what was drained before a batch whether this caller waits for it.
    */
-  flushWait(more = false): { done: Promise<boolean>; drop: () => void } {
+  flushWait(more = false, covers: (before: Drained) => boolean = () => true): { done: Promise<boolean>; drop: () => void } {
     if (this.stopped) return { done: resolved(false), drop: () => undefined };
     this.flushing++;
     // Holds the process (not `unref`'d) until this caller's wait ends; saved timer functions.
@@ -380,14 +382,15 @@ export class Delivery {
     // This flush's batches: those queued now, and those its compressions still running become.
     // Later offers are not this flush's. Every subscription below is one the caller leaves.
     const watched: Pending[] = [];
+    const mine = ({ contents }: Pending | Compression) => contents === undefined || covers(contents.before);
     const jobs = this.compressed.items(), compressing: Compression[] = [];
-    for (let i = 0; i < jobs.length; i++) if (!jobs[i].reserved) append(compressing, jobs[i]);
+    for (let i = 0; i < jobs.length; i++) if (!jobs[i].reserved && mine(jobs[i])) append(compressing, jobs[i]);
     const crowded = more && this.admitted === 0 && !this.hasRoom();
     const any = crowded || this.queue.length + compressing.length > 0;
     let compressLeft = compressing.length;
     let left = 0;
     let finished = false;
-    const finish = (): void => {
+    const finish = (all = left <= 0 && compressLeft === 0): void => {
       if (finished) return;
       finished = true;
       stopTimer(keepAlive, true);
@@ -400,7 +403,7 @@ export class Delivery {
       watched.length = 0;
       compressing.length = 0;
       this.flushing--;
-      resolve(any && left <= 0 && compressLeft === 0);
+      resolve(any && all);
       // A batch a failed flush left behind goes back to the background schedule.
       if (this.flushing === 0 && this.queue.length > 0) this.kick();
     };
@@ -432,7 +435,7 @@ export class Delivery {
       if (compressLeft === 0) followSend();
     };
     this.flushers.add(finish);
-    for (let i = 0; i < this.queue.length; i++) watch(this.queue[i]);
+    for (let i = 0; i < this.queue.length; i++) if (mine(this.queue[i])) watch(this.queue[i]);
     for (let i = 0; i < compressing.length; i++) compressing[i].waiting.add(compressed);
     if (crowded) startTimer(finish, 10);
     else if (compressLeft === 0) {
@@ -442,7 +445,7 @@ export class Delivery {
       this.interruptWait();
       this.kick();
     }
-    return { done, drop: finish };
+    return { done, drop: () => finish(false) };
   }
 
   /** Flush callers still waiting, or subscribed to the running send's end or to a compression (for tests). */
@@ -483,8 +486,8 @@ export class Delivery {
     const batches: { contents?: BatchContents }[] = this.compressed.items();
     for (let i = 0; i < this.queue.length; i++) append(batches, this.queue[i]);
     for (let i = 0; i < batches.length; i++) {
-      const contents = batches[i].contents;
-      if (contents !== undefined) for (let c = 0; c < contents.length; c++) addOwners(owners, contents[c].entry);
+      const records = batches[i].contents?.records;
+      if (records !== undefined) for (let r = 0; r < records.length; r++) addOwners(owners, records[r].entry);
     }
   }
 

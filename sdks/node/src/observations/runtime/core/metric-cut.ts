@@ -5,9 +5,9 @@ import { MAX_BATCH_BYTES, MAX_DEFINITIONS, metricEntryBytes, metricFrameBase, me
 
 export interface CutDelivery {
   reserveCut(sizes: readonly number[]): CutCredit | undefined;
-  publishCut(credit: CutCredit, indices: readonly number[]): void;
+  publishCut(credit: CutCredit, indices: readonly number[], contents?: readonly BatchContents[]): void;
   releaseCut(credit: CutCredit): void;
-  offerCut(credit: CutCredit, batch: Uint8Array | null, contents?: BatchContents): void;
+  offerCut(credit: CutCredit, batch: Uint8Array | null): void;
   canReserveCut(): boolean;
 }
 

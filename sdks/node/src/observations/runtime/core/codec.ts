@@ -52,8 +52,10 @@ export function addOwners(owners: SavedSet<string>, entry: Entry): void {
   for (let i = 0; i < entry.observations.length; i++) owners.add(entry.observations[i]);
 }
 
-/** How many of a batch's records each definition has, so a lost batch is counted record by record. */
-export type BatchContents = readonly { readonly entry: Entry; readonly count: number }[];
+/** How many events and spans have been drained into batches, and how many metric intervals with every point. */
+export interface Drained { readonly events: number; readonly intervals: number }
+/** How many of a batch's records each definition has, so a lost batch is counted record by record, and what was drained before it. */
+export interface BatchContents { readonly records: readonly { readonly entry: Entry; readonly count: number }[]; readonly before: Drained }
 
 export class EventRecord {
   constructor(

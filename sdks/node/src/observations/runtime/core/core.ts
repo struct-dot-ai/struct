@@ -20,6 +20,7 @@ import {
   type BatchContents,
   type BatchRecord,
   type Contribution,
+  type Drained,
   type Entry,
   type Header,
   type ResourceValue,
@@ -396,6 +397,7 @@ interface FundedCut {
 interface FrozenCut {
   credit: CutCredit;
   frames: PointRecord[][];
+  contents: BatchContents[];
   sequence: number;
   next: number;
 }
@@ -644,7 +646,7 @@ export class Core {
   /** Called when a record leaves enough waiting for a batch of its own; the runtime sends it soon after. */
   onBatchReady: (() => void) | undefined;
   /** What the last batch drained carries. */
-  contents: BatchContents = [];
+  contents: BatchContents | undefined;
   /** Whose records were lost since `takeLosses` last asked, by reason. */
   private losses = { __proto__: null } as unknown as Record<string, SavedSet<string> | undefined>;
   private instruments: Record<string, Instrument | undefined> = { __proto__: null } as unknown as Record<string, Instrument | undefined>;
@@ -662,6 +664,10 @@ export class Core {
   private intervalStart = 0;
   private points: PointRecord[] = [];
   private pointsHead = 0;
+  /** Metric intervals collected, the last one a flush asked for, and the events admitted by the last collection. */
+  intervals = 0;
+  wanted = 0;
+  private collected = 0;
   private sequence = 0;
   private selections: CoreSelection[] = [];
   private refusedCounts: Record<string, number> = { __proto__: null } as unknown as Record<string, number>;
@@ -1617,11 +1623,14 @@ export class Core {
     return this.queueTail - this.queueHead + this.points.length - this.pointsHead;
   }
 
-  /** Tells, when asked later, whether all that waits now has left for batches. */
-  mark(): () => boolean {
-    const last = this.admitted;
-    const points = this.pointsHead < this.points.length ? this.points : undefined;
-    return () => this.admitted - (this.queueTail - this.queueHead) >= last && this.points !== points;
+  get drained(): Drained {
+    return { events: this.admitted - (this.queueTail - this.queueHead), intervals: this.intervals - (this.pointsHead < this.points.length ? 1 : 0) };
+  }
+
+  /** For a flush: asks for the current metric interval, and tells by what was `drained` before a batch whether it holds that, or anything from before now. */
+  mark(): (drained: Drained) => boolean {
+    const events = this.admitted, wanted = (this.wanted = this.intervals + 1);
+    return (drained) => drained.events < events || drained.intervals < wanted;
   }
 
   /**
@@ -1645,8 +1654,8 @@ export class Core {
   }
 
   /** `lose` for every record of a batch. */
-  loseBatch(contents: BatchContents, reason: string): void {
-    for (let i = 0; i < contents.length; i++) this.lose(contents[i].entry, reason, contents[i].count);
+  loseBatch({ records }: BatchContents, reason: string): void {
+    for (let i = 0; i < records.length; i++) this.lose(records[i].entry, reason, records[i].count);
   }
 
   /** The Observations that lost records since the last call, by reason. */
@@ -1659,7 +1668,6 @@ export class Core {
   /** Adds each Observation with something still here, the current metric interval included. */
   addUnsent(owners: SavedSet<string>): void {
     this.collect(now());
-    while (this.drainPaid()) continue;
     for (let i = this.queueHead; i < this.queueTail; i++) addOwners(owners, entryOf(this.queue[i]!));
     for (let i = this.pointsHead; i < this.points.length; i++) addOwners(owners, this.points[i].entry);
   }
@@ -1726,15 +1734,17 @@ export class Core {
     return rotated;
   }
 
-  /** The controller's tick: collects the metric interval every minute (now, with `force`), unless the last one's points wait. True when it did. */
+  /** The controller's tick: collects the metric interval every minute (now, with `force`), and when a flush asked for it. Points go before
+   * events, so a flush's wait until all that waited at the last collection has gone: they hold up no earlier flush. True when points wait. */
   tick(force: boolean, at = now()): boolean {
     if (this.openSpans !== 0) this.clearCutPairs(at, true);
     const due = force || at - this.intervalStart >= COLLECTION_INTERVAL_NS;
-    const collects = due && this.pointsHead === this.points.length;
-    if (collects) this.collect(at);
-    else if (due && !force) this.refuse('metric_collection_skipped');
+    if (due || (this.wanted > this.intervals && this.drained.events >= this.collected)) {
+      if (this.pointsHead === this.points.length) this.collect(at);
+      else if (due) this.refuse('metric_collection_skipped');
+    }
     if (this.retry.length > 0) this.registerMetrics();
-    return collects;
+    return this.pointsHead < this.points.length || this.frozenCut !== undefined;
   }
 
   /**
@@ -1742,7 +1752,9 @@ export class Core {
    * instrument; a series idle for `IDLE_INTERVALS` collections is forgotten (`series_evicted`).
    */
   private collect(at: number): void {
-    const paid = this.paidCut;
+    const paid = this.paidCut, before = this.drained;
+    this.intervals = before.intervals + 1;
+    this.collected = this.admitted;
     const keys = saved.keys(this.instruments);
     for (let k = 0; k < keys.length; k++) {
       const instrument = this.instruments[keys[k]] as Instrument;
@@ -1792,16 +1804,17 @@ export class Core {
         if (instrument?.retiredOwners === 0) this.forgetRetired(key);
       }
       this.paidCut = undefined;
-      const frames: PointRecord[][] = [], indices: number[] = [];
+      const frames: PointRecord[][] = [], indices: number[] = [], contents: BatchContents[] = [];
       for (let i = 0; i < paid.plan.frames.length; i++) {
         const { points } = paid.plan.frames[i];
         if (points.length === 0) continue;
         append(frames, points);
         append(indices, i);
+        append(contents, contentsOf(points, points.length, before));
       }
-      this.cutDelivery?.publishCut(paid.credit, indices);
+      this.cutDelivery?.publishCut(paid.credit, indices, contents);
       if (frames.length > 0) {
-        this.frozenCut = { credit: paid.credit, frames, sequence: this.sequence, next: 0 };
+        this.frozenCut = { credit: paid.credit, frames, contents, sequence: this.sequence, next: 0 };
         this.sequence += frames.length;
       }
     }
@@ -1897,7 +1910,6 @@ export class Core {
     const cut = this.frozenCut, header = this.header, delivery = this.cutDelivery;
     if (cut === undefined || header === undefined || delivery === undefined) return false;
     const points = cut.frames[cut.next];
-    const contents = contentsOf(points, points.length);
     let body: Uint8Array | null = null;
     try {
       const seed = drawRandom(0);
@@ -1912,8 +1924,8 @@ export class Core {
         }
       }
     } finally {
-      if (body === null) this.loseBatch(contents, 'encode_failed');
-      delivery.offerCut(cut.credit, body, contents);
+      if (body === null) this.loseBatch(cut.contents[cut.next], 'encode_failed');
+      delivery.offerCut(cut.credit, body);
       points.length = 0;
       if (++cut.next === cut.frames.length) this.frozenCut = undefined;
     }
@@ -1934,7 +1946,7 @@ export class Core {
       const reasons = this.reasons();
       const batch = encodeBatch(header, this.sequence, seed, this.wallBase, records, take, { reasons, counters: this.trailerCounters(reasons) });
       if (batch === null) return null;
-      this.contents = contentsOf(records, batch.taken);
+      this.contents = contentsOf(records, batch.taken, this.drained);
       this.pointsHead += batch.taken;
       if (this.pointsHead === this.points.length) {
         this.points = [];
@@ -1971,7 +1983,7 @@ export class Core {
     const reasons = this.reasons();
     const batch = encodeBatch(header, this.sequence, random, this.wallBase, records, take, { reasons, counters: this.trailerCounters(reasons) });
     if (batch === null) return null;
-    this.contents = contentsOf(records, batch.taken);
+    this.contents = contentsOf(records, batch.taken, this.drained);
     for (let i = 0; i < batch.taken; i++) {
       this.queueBytes -= this.queueCharges[this.queueHead]!;
       this.queue[this.queueHead] = undefined;
@@ -3294,7 +3306,7 @@ function entryOf(record: BatchRecord): Entry {
 }
 
 /** The first `taken` records, counted by definition entry. */
-function contentsOf(records: readonly BatchRecord[], taken: number): BatchContents {
+function contentsOf(records: readonly BatchRecord[], taken: number, before: Drained): BatchContents {
   const out: { entry: Entry; count: number }[] = [];
   const known = { __proto__: null } as unknown as Record<string, { entry: Entry; count: number } | undefined>;
   let last: { entry: Entry; count: number } | undefined;
@@ -3306,7 +3318,7 @@ function contentsOf(records: readonly BatchRecord[], taken: number): BatchConten
     }
     last.count++;
   }
-  return out;
+  return { records: out, before };
 }
 
 function hexOf32(bytes: Uint8Array): string {

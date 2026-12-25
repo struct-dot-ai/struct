@@ -26,11 +26,11 @@ import { OtlpSink, decodeLogs, itemsOf } from '../helpers/otlp-sink.js';
 import { cleanupHarness, compile, decodeAll, ENVIRONMENT, fakeApi, healthLogger, SERVICE } from './runtime-harness.js';
 import { evaluate, guard } from './transform-harness.js';
 
-const broken = vi.hoisted(() => ({ gzip: false }));
+const broken = vi.hoisted(() => ({ gzip: false, delays: [] as number[] }));
 vi.mock(import('../../src/observations/runtime/primordials.js'), async (original) => {
   const real = await original();
   const gzip = (data: Uint8Array, done: (error: Error | null, out: Buffer) => void) =>
-    broken.gzip ? done(new Error('gzip failed'), Buffer.alloc(0)) : real.saved.gzip(data, done);
+    broken.gzip ? done(new Error('gzip failed'), Buffer.alloc(0)) : setTimeout(() => real.saved.gzip(data, done), broken.delays.pop() ?? 0);
   return { ...real, saved: { ...real.saved, gzip: gzip as typeof real.saved.gzip } };
 });
 const packageDir = fileURLToPath(new URL('../..', import.meta.url));
@@ -73,7 +73,7 @@ afterEach(async () => {
   Health.resetSharedForTests();
 });
 
-async function fixture(body: unknown = SMALL, receive: () => HttpResponse | Promise<HttpResponse> = () => answer(202), others = {}) {
+async function fixture(body: unknown = SMALL, receive: (events: () => number[]) => HttpResponse | Promise<HttpResponse> = () => answer(202), others = {}) {
   const records = compile(Object.entries({ queue: body, ...others }).map(([observation, definition]) => ({ observation, definition })));
   const outputs = Object.fromEntries(records.flatMap(({ observation, record }) =>
     (record.encodings as { id: string; definition: { kind: string } }[]).map(({ id, definition }) => [id, `${observation} ${definition.kind}`])));
@@ -84,6 +84,7 @@ async function fixture(body: unknown = SMALL, receive: () => HttpResponse | Prom
     return Number(revision) > upTo ? [] : [[id, { id, revision: Number(revision), definitions: [record.artifact.definition_id] }]];
   }))));
   serve(1);
+  const eventsOf = (batch: Buffer) => decodeAll(batch, records).events.map((event) => Number(event.fields.n.int));
   const accepted: Buffer[] = [];
   const health = healthLogger();
   const { runtime } = startObservations({
@@ -91,8 +92,8 @@ async function fixture(body: unknown = SMALL, receive: () => HttpResponse | Prom
     resource: { 'service.name': SERVICE }, sdkVersion: '0.0.0-dev.1', logger: () => health.logger, env: {}, random: () => 0.5, intervalMs: 60_000,
     send: async (request) => {
       if (request.method === 'GET') return nodeHttp(request);
-      const response = await receive();
-      if (response.status < 300) accepted.push(gunzipSync(request.body!));
+      const batch = gunzipSync(request.body!), response = await receive(() => eventsOf(batch));
+      if (response.status < 300) accepted.push(batch);
       return response;
     },
   }) as { runtime: ObservationsRuntime };
@@ -126,7 +127,7 @@ async function fixture(body: unknown = SMALL, receive: () => HttpResponse | Prom
       return () => (resolve(), call);
     },
     /** Each accepted batch's event numbers. */
-    batches: () => decoded().map(({ events }) => events.map((event) => Number(event.fields.n.int))),
+    batches: () => accepted.map(eventsOf),
     /** The losses the last accepted batch reports, by whose they were. */
     counters: () => Object.fromEntries(decoded(-1)[0].counters.map((lost) => [`${outputs[lost.encoding_id]} ${lost.reason}`, lost.count])),
     /** Flushes, that many minutes later for health, and tells what health reports by the next tick. */
@@ -188,25 +189,48 @@ it('sends a slow server fewer, larger batches, but metric points at once', async
     await turn();
   }
   expect(f.delivery.queued.batches).toBe(2);
-  // The minute's collection, then the tick that finds its points waiting.
-  f.core.tick(true);
-  f.runtime.tickNow();
-  expect(f.delivery.queued.batches).toBe(3);
-  expect(f.core.waiting).toBe(2_048);
+  // Each minute's collection, then the tick that finds its points waiting.
+  for (let minute = 1; minute <= 2; minute++) {
+    f.core.tick(true);
+    f.runtime.tickNow();
+    expect(f.delivery.queued.batches).toBe(2 + minute);
+    f.capture(1);
+  }
+  expect(f.core.waiting).toBe(2_050);
+  // A flush's points go behind the events that already waited at the last collection.
+  const flush = f.runtime.forceFlush();
   server.resolve(answer(202));
-  await until(() => f.accepted.length === 4);
+  await flush;
   const decoded = f.decoded();
-  expect(decoded.map((batch) => [batch.events.length, batch.metrics.length])).toEqual([[512, 0], [512, 0], [0, 1], [2_048, 0]]);
+  expect(decoded.map((batch) => [batch.events.length, batch.metrics.length])).toEqual([[512, 0], [512, 0], [0, 1], [0, 1], [2_050, 0], [0, 1]]);
   expect(decoded[2].metrics).toMatchObject([{ metric: 'queue.items', value: { sum: String((3_071 * 3_072) / 2) } }]);
-  expect(f.batches().flat()).toEqual(numbers(3_072));
+  expect(f.batches().flat()).toEqual(numbers(3_074));
+});
+
+it.each([
+  ['events', SMALL, 0],
+  ['events and metric points, some of an earlier interval,', { ...SMALL, emit: { ...SMALL.emit, metrics: counters(1) } }, 1_500 + 2_001],
+])('ends a flush once its %s have arrived, while a later batch gets no answer', async (_, body, points) => {
+  const server = Promise.withResolvers<HttpResponse>();
+  const f = await fixture(body, (events) => (events()[0] >= 8_192 ? new Promise(() => undefined) : server.promise));
+  f.capture(1_500);
+  f.core.tick(true);
+  f.capture(6_692);
+  // The later batch is ready to be packed at once, and its compression is faster.
+  broken.delays.push(50);
+  const flush = f.runtime.forceFlush();
+  f.capture(4_096);
+  await until(() => f.core.waiting === 0 && compressed(f.delivery));
+  server.resolve(answer(202));
+  await flush;
+  expect(f.batches().flat()).toEqual(numbers(8_192));
+  // An interval has 2,000 series at most, and one for all the values past that.
+  expect(f.decoded().flatMap((batch) => batch.metrics)).toHaveLength(points);
+  expect(f.delivery.queued.batches).toBe(1);
 });
 
 it('ends a flush once all that waited when it started has arrived, whatever is captured meanwhile', async () => {
-  const f = await fixture(SMALL, async () => {
-    f.capture(1);
-    await new Promise((resolve) => setTimeout(resolve, 2));
-    return answer(202);
-  }, Object.fromEntries([0, 8, 16, 24, 32].map((from) => ['points.' + from, { ...SMALL, emit: { metrics: counters(8, from) } }])));
+  const f = await fixture(SMALL, () => { f.capture(1); return answer(202); }, Object.fromEntries([0, 8, 16, 24, 32].map((from) => ['points.' + from, { ...SMALL, emit: { metrics: counters(8, from) } }])));
   // Forty counters of 2,000 series each: 157 batches, and the send queue holds 64. Then ten more in the next interval.
   f.capture(2_000);
   f.core.tick(true);
@@ -226,7 +250,7 @@ it('waits in a flush, up to its deadline, for room that an earlier runtime still
   setTimeout(() => (earlier.batches = 0), 200);
   f.capture(10);
   expect(await f.runtime.flushWithin(20)).toBe(false);
-  expect(f.delivery.flushersNow).toBe(0);
+  expect([f.delivery.flushersNow, f.accepted.length]).toEqual([0, 0]);
   await f.runtime.forceFlush();
   expect(f.batches()).toEqual([numbers(10)]);
 });

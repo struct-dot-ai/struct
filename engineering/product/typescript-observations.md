@@ -350,6 +350,8 @@ Pack a batch on the next pass of the event loop, outside the async context of th
 it. Pack at most one a pass so that the app's other work runs in between. While a batch already
 waits behind the one being sent, keep events until 4,096 or 2 MiB wait. Send metric points as soon
 as there is room. End a flush once all that waited when it started is sent, or when a request fails.
+A flush sends the current metric values too. Collect them once the events that waited at the last
+collection are packed, so that flushes close together don't hold each other up.
 
 Keep at most 8 MiB of events and spans, and leave them there while the send queue has no room. Count
 each lost record by reason and definition, including every record of a dropped batch. Report each
