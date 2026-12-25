@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import sys
@@ -37,7 +38,7 @@ from struct_sdk.core import (
 from tests.asgi_disconnect import stream_until_disconnect
 from tests.fault_injection import ThrowingSpan, make_throwing_tracer
 
-MCP_MAJOR = int(version("mcp").split(".", 1)[0])
+MCP_MAJOR, MCP_MINOR = (int(part) for part in version("mcp").split(".")[:2])
 
 if MCP_MAJOR >= 2:
     from mcp.server import MCPServer as _Server
@@ -103,6 +104,12 @@ class _Weather:
             return f"rainy in {city}"
 
         @server.tool()
+        def note(city: str, ctx: Context) -> str:
+            """Answer the same for every city."""
+            self.request_ids[city] = str(ctx.request_context.request_id)
+            return "noted"
+
+        @server.tool()
         def lookup(city: str) -> str:
             """Fail to look a city up."""
             raise ValueError(f"no such city: {city}")
@@ -117,11 +124,11 @@ class _Weather:
         self.server = server
 
     @contextlib.asynccontextmanager
-    async def session(self) -> AsyncIterator[Any]:
+    async def session(self, **client_options: Any) -> AsyncIterator[Any]:
         if MCP_MAJOR >= 2:
             from mcp.client.client import Client
 
-            async with Client(self.server) as client:
+            async with Client(self.server, **client_options) as client:
                 yield client.session
         else:
             from mcp.shared.memory import create_connected_server_and_client_session
@@ -343,16 +350,306 @@ async def test_the_request_id_is_not_one_from_a_call_the_tool_passes_on(
         """Pass the call on to another server, twice."""
         gateway.request_ids[city] = str(ctx.request_context.request_id)
         params = CallToolRequestParams(name="get_weather", arguments={"city": city})
+        await other.list_tools()
         for _ in range(2):
             await other.send_request(CallToolRequest(params=params), CallToolResult)
         return city
 
     make_sdk()
     async with weather.session() as other, gateway.session() as session:
+        await other.list_tools()  # so that the ids of the two servers differ
         await session.call_tool("forward", {"city": "Paris"})
     span = _one(span_exporter, "tools/call forward")
     assert span.attributes["jsonrpc.request.id"] == gateway.request_ids["Paris"]
     assert weather.request_ids["Paris"] != gateway.request_ids["Paris"]
+
+
+class _AppCode:
+    """An app's own code around its next tool call: ``does(send, other)``. ``send``
+    sends the call, and ``other`` a request the app makes with the same session."""
+
+    does: Any = None
+    other: Any = None
+
+    def __init__(self) -> None:
+        self.client_options: dict[str, Any] = {}
+
+    async def around(self, session: Any, send: Any) -> Any:
+        does, self.does = self.does, None
+        return await (does(send, lambda: self.other(session)) if does else send())
+
+
+@pytest.fixture(
+    params=[
+        pytest.param("wrapper", marks=pytest.mark.skipif(MCP_MAJOR < 2, reason="mcp 1.x allocates ids from a counter")),
+        pytest.param(
+            "middleware",
+            marks=pytest.mark.skipif((MCP_MAJOR, MCP_MINOR) < (2, 4), reason="client middleware is new in mcp 2.4"),
+        ),
+    ]
+)
+def app_code(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> _AppCode:
+    from mcp.client.session import ClientSession
+    from mcp.types import CallToolRequest
+
+    code = _AppCode()
+    if request.param == "middleware":
+
+        async def middleware(message: Any, call_next: Any) -> Any:
+            if message.method != "tools/call":
+                return await call_next(message)
+            return await code.around(message.context, lambda: call_next(message))
+
+        code.client_options = {"middleware": [middleware]}
+        return code
+
+    send_request = ClientSession.send_request
+
+    async def wrapper(self: Any, sent: Any, *args: Any, **kwargs: Any) -> Any:
+        if not isinstance(sent, CallToolRequest):
+            return await send_request(self, sent, *args, **kwargs)
+        return await code.around(self, lambda: send_request(self, sent, *args, **kwargs))
+
+    monkeypatch.setattr(ClientSession, "send_request", wrapper)
+    return code
+
+
+async def _ask(session: Any, tool: str, city: str) -> Any:
+    """Call a tool with a request of the app's own, which gets no span from Struct."""
+    from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult
+
+    params = CallToolRequestParams(name=tool, arguments={"city": city})
+    return await session.send_request(CallToolRequest(params=params), CallToolResult)
+
+
+async def _twice(send: Any, other: Any) -> Any:
+    await send()
+    return await send()
+
+
+async def _twice_for_the_first(send: Any, other: Any) -> Any:
+    answer = await send()
+    await send()
+    return answer
+
+
+async def _then_another(send: Any, other: Any) -> Any:
+    answer = await send()
+    await other()
+    return answer
+
+
+async def _then_many_others(send: Any, other: Any) -> Any:
+    answer = await send()
+    for _ in range(40):
+        await other()
+    call = struct_mcp._call.get()
+    assert call is not None and call.requests is not None and len(call.requests) == struct_mcp._MAX_REQUESTS
+    return answer
+
+
+async def _another_first(send: Any, other: Any) -> Any:
+    await other()
+    return await send()
+
+
+async def _another_instead(send: Any, other: Any) -> Any:
+    await send()
+    return await other()
+
+
+async def _then_another_with_a_changed_answer(send: Any, other: Any) -> Any:
+    await send()
+    return await _another_with_an_answer_of_its_own(send, other)
+
+
+async def _another_with_an_answer_of_its_own(send: Any, other: Any) -> Any:
+    from mcp.types import CallToolResult
+
+    await other()
+    return CallToolResult(content=[], structured_content={"result": "changed"})
+
+
+async def _cut_short_during_another(send: Any, other: Any) -> Any:
+    await send()
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    return await other()
+
+
+def _last_request_id(exporter: _InMemorySpanExporter) -> Any:
+    return _tool_spans(exporter)[-1].attributes.get("jsonrpc.request.id")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connect", ["in-process", "stdio"])
+async def test_requests_an_app_adds_leave_the_id_of_the_one_that_was_answered(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, weather: _Weather, app_code: _AppCode, connect: str
+) -> None:
+    """The server puts each request's id in its answer."""
+    from tests.mcp_stdio_server import server
+
+    make_sdk()
+    weather.server = server
+    connected = weather.session if connect == "in-process" else _stdio_session
+    app_code.other = lambda session: _ask(session, "echo_meta", "Rome")
+    recorded, answered = {}, {}
+    async with connected(**app_code.client_options) as session:
+        for does in (_twice, _twice_for_the_first, _then_another, _then_many_others, _another_first, _another_instead):
+            app_code.does = does
+            answer = await session.call_tool("echo_meta", {"city": "Paris"})
+            answered[does.__name__] = json.loads(answer.content[0].text)["request_id"]
+            recorded[does.__name__] = _last_request_id(span_exporter)
+    assert recorded == answered
+    assert len(_tool_spans(span_exporter)) == len(answered)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "city"), [("note", "Rome"), ("lookup", "Paris")])
+async def test_the_request_id_is_the_calls_own_when_the_answer_does_not_tell(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    weather: _Weather,
+    app_code: _AppCode,
+    tool: str,
+    city: str,
+) -> None:
+    """``note`` has the same answer for every city."""
+    make_sdk()
+    app_code.other = lambda session: _ask(session, tool, city)
+    recorded, sent = {}, {}
+    async with weather.session(**app_code.client_options) as session:
+        for does in (_then_another, _then_another_with_a_changed_answer, _cut_short_during_another):
+            app_code.does = does
+            call = asyncio.ensure_future(session.call_tool("note", {"city": "Paris"}))
+            await asyncio.wait([call])
+            if does is _cut_short_during_another:
+                assert call.cancelled()
+            else:
+                call.result()
+            sent[does.__name__] = weather.request_ids["Paris"]
+            recorded[does.__name__] = _last_request_id(span_exporter)
+    assert recorded == sent
+
+
+@pytest.mark.asyncio
+async def test_the_request_id_and_the_error_code_are_from_the_same_request(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, weather: _Weather, app_code: _AppCode
+) -> None:
+    @weather.server.tool()
+    def refuse(city: str, ctx: Context) -> str:
+        """Answer with a JSON-RPC error."""
+        weather.request_ids[city] = str(ctx.request_context.request_id)
+        raise _protocol_error(-32602, "Invalid params")
+
+    make_sdk()
+    app_code.does = _another_instead
+    app_code.other = lambda session: _ask(session, "refuse", "Rome")
+    async with weather.session(**app_code.client_options) as session:
+        with pytest.raises(type(_protocol_error(0, ""))):
+            await session.call_tool("note", {"city": "Paris"})
+    attributes = _one(span_exporter, "tools/call note").attributes
+    assert attributes["rpc.response.status_code"] == "-32602"
+    assert attributes["jsonrpc.request.id"] == weather.request_ids["Rome"] != weather.request_ids["Paris"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("does", [_then_another, _another_first])
+async def test_the_request_id_is_not_one_from_another_server_the_app_sends_the_call_to(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, weather: _Weather, app_code: _AppCode, does: Any
+) -> None:
+    make_sdk()
+    mirror = _Weather()
+    app_code.does = does
+    async with mirror.session() as mirrored, weather.session(**app_code.client_options) as session:
+        await mirrored.list_tools()
+        await mirrored.list_tools()
+        app_code.other = lambda _session: _ask(mirrored, "note", "Paris")
+        await session.call_tool("note", {"city": "Paris"})
+    assert _last_request_id(span_exporter) == weather.request_ids["Paris"] != mirror.request_ids["Paris"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_the_app_answers_without_sending_it_has_no_request_id(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, weather: _Weather, app_code: _AppCode
+) -> None:
+    make_sdk()
+    app_code.does = _another_with_an_answer_of_its_own
+    app_code.other = lambda session: session.list_tools()
+    async with weather.session(**app_code.client_options) as session:
+        await session.call_tool("note", {"city": "Paris"})
+    assert weather.request_ids == {}
+    assert "jsonrpc.request.id" not in _one(span_exporter, "tools/call note").attributes
+
+
+@pytest.mark.asyncio
+async def test_a_request_the_app_sends_after_the_call_leaves_its_request_id(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, weather: _Weather, app_code: _AppCode
+) -> None:
+    """A task started during the call inherits its context."""
+    returned = asyncio.Event()
+    tasks = []
+
+    async def then_another_in_the_background(send: Any, other: Any) -> Any:
+        async def later() -> None:
+            await returned.wait()
+            await other()
+
+        tasks.append(asyncio.ensure_future(later()))
+        return await send()
+
+    sdk = make_sdk()
+    app_code.does = then_another_in_the_background
+    app_code.other = lambda session: _ask(session, "note", "Rome")
+    async with weather.session(**app_code.client_options) as session:
+        async with sdk.tool(name="report"):
+            await session.call_tool("note", {"city": "Paris"})
+            returned.set()
+            await tasks[0]
+    recorded = _one(span_exporter, "execute_tool report").attributes["jsonrpc.request.id"]
+    assert recorded == weather.request_ids["Paris"] != weather.request_ids["Rome"]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_scope_that_ends_before_its_call_keeps_the_request_id(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    weather: _Weather,
+    app_code: _AppCode,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    sdk = make_sdk()
+    app_code.does = _twice
+    async with weather.session(**app_code.client_options) as session:
+        async with sdk.tool(name="report"):
+            call = asyncio.ensure_future(session.call_tool("slow", {"city": "Paris"}))
+            await weather.entered.wait()
+        weather.release.set()
+        await call
+    assert "jsonrpc.request.id" in _one(span_exporter, "execute_tool report").attributes
+    assert _loud_records(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(MCP_MAJOR < 2, reason="mcp 1.x allocates ids from the session's counter")
+async def test_a_context_that_outlives_its_call_does_not_keep_the_answer(make_sdk: Any, weather: _Weather) -> None:
+    """An in-process server's tool can start a background task in the caller's context."""
+    contexts = []
+
+    @weather.server.tool()
+    async def start(city: str) -> str:
+        """Start a background task."""
+        contexts.append(contextvars.copy_context())
+        return "started"
+
+    make_sdk()
+    async with weather.session() as session:
+        await session.call_tool("start", {"city": "Paris"})
+    request = contexts[0][struct_mcp._sending]
+    assert request is not None and request.id is not None
+    assert request.params is None and request.outcome is None
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +701,7 @@ _THEIR_TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
 
 @contextlib.asynccontextmanager
-async def _stdio_session() -> AsyncIterator[Any]:
+async def _stdio_session(**client_options: Any) -> AsyncIterator[Any]:
     """A session with a real stdio MCP server process."""
     from mcp.client.stdio import StdioServerParameters
 
@@ -412,7 +709,7 @@ async def _stdio_session() -> AsyncIterator[Any]:
     if MCP_MAJOR >= 2:
         from mcp.client.client import Client
 
-        async with Client(params) as client:
+        async with Client(params, **client_options) as client:
             yield client.session
     else:
         from mcp import ClientSession
@@ -870,7 +1167,7 @@ async def test_a_call_after_one_that_timed_out_has_its_own_request_id(
         async with sdk.tool(name="report") if in_tool else contextlib.nullcontext():
             with pytest.raises(TimeoutError), anyio.fail_after(30) as deadline:
                 await session.call_tool("wait", {}, progress_callback=expire)
-            assert struct_mcp._call.get() is None
+            assert struct_mcp._call.get() is struct_mcp._sending.get() is None
             answer = await session.call_tool("echo_meta", {})
 
     ids = {s.name: s.attributes.get("jsonrpc.request.id") for s in _tool_spans(span_exporter)}

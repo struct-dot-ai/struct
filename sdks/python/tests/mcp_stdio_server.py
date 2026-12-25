@@ -20,8 +20,8 @@ server = _Server("echo")
 
 
 @server.tool()
-def echo_meta(ctx: Context) -> str:
-    """Return the request's _meta and id."""
+def echo_meta(ctx: Context, city: str = "") -> str:
+    """Return the request's _meta and id, whatever the city."""
     meta: Any = ctx.request_context.meta
     if meta is not None and not isinstance(meta, dict):
         meta = meta.model_dump()

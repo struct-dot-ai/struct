@@ -43,7 +43,7 @@ import inspect
 import json
 import logging
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, Generator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
 from opentelemetry import propagate, trace
 from opentelemetry.trace import StatusCode
@@ -65,21 +65,48 @@ _TRACER_NAME = "struct-sdk-mcp"
 _METHOD = "tools/call"
 # 8 KiB of JSON, like struct.tool()'s arguments and result.
 _MAX_TOOL_CONTENT = 8192
+# Requests kept, with their answers, until their tool call ends: the first and the latest.
+_MAX_REQUESTS = 16
 _request_id_wrappers: list[tuple[Any, str, Any]] = []
 
 
+class _Request:
+    """A ``tools/call`` request sent during a tool call, and what came of it."""
+
+    def __init__(self, dispatcher: Any, params: Any) -> None:
+        self.dispatcher = dispatcher
+        self.params = params
+        self.id: Any = None
+        self.outcome: Any = None  # the raw result, or the exception
+
+
 class _Call:
-    """A tool call under way: its span, and the MCP 2 dispatcher that sends it."""
+    """A tool call under way: its span, and the requests sent during it."""
 
     def __init__(self, span: trace.Span) -> None:
         self.span = span
-        self.dispatcher: Any = None
+        self.requests: Optional[list[_Request]] = []  # None once the call has ended
+
+    def add(self, request: _Request) -> None:
+        """Keep ``request``. The first one's id goes on the span at once: an
+        enclosing ``struct.tool()`` span can end before the call does."""
+        if self.requests is None:
+            return
+        if not self.requests:
+            self.set_id(request.id)
+        self.requests.append(request)
+        if len(self.requests) > _MAX_REQUESTS:
+            del self.requests[1]
+
+    def set_id(self, request_id: Any) -> None:
+        if self.span.is_recording() and isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
+            self.span.set_attribute("jsonrpc.request.id", str(request_id))
 
 
 # The tool call under way in this context, for the request id MCP 2 gives it.
 _call: ContextVar[Optional[_Call]] = ContextVar("struct_mcp_call", default=None)
-# The method of the request MCP 2's in-process dispatcher is handling in this context.
-_in_process_method: ContextVar[Any] = ContextVar("struct_mcp_in_process_method", default=None)
+# The request MCP 2 is sending in this context.
+_sending: ContextVar[Optional[_Request]] = ContextVar("struct_mcp_sending", default=None)
 
 
 def patch(sdk: StructSDK) -> None:
@@ -95,35 +122,11 @@ def patch(sdk: StructSDK) -> None:
     _patch_mcp2_request_ids()
 
 
-def _record_allocated_request_id(request_id: Any) -> None:
-    """Put the id of this context's tool call on its span. If client middleware
-    sends the call again, the last id stays: its request got the answer."""
-    call = _call.get()
-    if call is None or not call.span.is_recording():
-        return
-    if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
-        call.span.set_attribute("jsonrpc.request.id", str(request_id))
-
-
-def _sent_by(dispatcher: Any) -> bool:
-    """Whether ``dispatcher`` sends this context's tool call: the first one to send
-    a call does. An in-process server's tool runs in the same context, and the
-    calls it passes on to other servers go through theirs."""
-    call = _call.get()
-    if call is None:
-        return False
-    if call.dispatcher is None:
-        call.dispatcher = dispatcher
-    return call.dispatcher is dispatcher
-
-
 def _patch_mcp2_request_ids() -> None:
     """Observe the id MCP 2 gives each tool call, without predicting or changing it.
 
-    A network dispatcher writes the id on the call's JSON-RPC message. The
-    in-process one sends no message: it makes a context with the id right after
-    it is asked to dispatch the call. Other requests sent during the call, such
-    as a ``tools/list``, have ids of their own.
+    A network dispatcher writes the id on the request's JSON-RPC message. The
+    in-process one sends no message: it makes a context with the id.
     """
     try:
         from mcp.shared.direct_dispatcher import DirectDispatcher
@@ -131,50 +134,126 @@ def _patch_mcp2_request_ids() -> None:
     except ImportError:  # MCP 1.x has a session-local counter instead.
         return
 
-    def on_write(dispatcher: Any, message: Any, *_args: Any, **_kwargs: Any) -> None:
-        if getattr(message, "method", None) == _METHOD and _sent_by(dispatcher):
+    def on_write(_dispatcher: Any, message: Any, *_args: Any, **_kwargs: Any) -> None:
+        if getattr(message, "method", None) == _METHOD:
             _record_allocated_request_id(message.id)
 
-    def on_dispatch(_dispatcher: Any, method: Any, *_args: Any, **_kwargs: Any) -> None:
-        _in_process_method.set(method)
-
     def on_make_context(
-        dispatcher: Any, on_progress: Any = None, request_id: Any = None, *_args: Any, **_kwargs: Any
+        _dispatcher: Any, _on_progress: Any = None, request_id: Any = None, *_args: Any, **_kwargs: Any
     ) -> None:
-        # A notification has no id.
-        if request_id is not None and _in_process_method.get() == _METHOD and _sent_by(dispatcher):
-            _record_allocated_request_id(request_id)
+        _record_allocated_request_id(request_id)
 
-    _observe(JSONRPCDispatcher, "_write", on_write)
-    _observe(DirectDispatcher, "_dispatch_request", on_dispatch)
-    _observe(DirectDispatcher, "_make_context", on_make_context)
+    _replace(JSONRPCDispatcher, "send_raw_request", _tracking_requests)
+    _replace(JSONRPCDispatcher, "_write", functools.partial(_observing, on_write))
+    _replace(DirectDispatcher, "send_raw_request", _tracking_requests)
+    _replace(DirectDispatcher, "_make_context", functools.partial(_observing, on_make_context))
 
 
-def _observe(owner: Any, name: str, observer: Any) -> None:
-    """Show ``observer`` each ``owner.name`` call, then make the call as it was."""
+def _replace(owner: Any, name: str, wrap: Callable[[Any], Any]) -> None:
     original = getattr(owner, name, None)
     if original is None:
         logger.debug("mcp has no %s.%s to read request ids from", owner.__name__, name)
         return
-
-    @functools.wraps(original)
-    def observed(self: Any, *args: Any, **kwargs: Any) -> Any:
-        _contain(lambda: observer(self, *args, **kwargs), site=f"mcp.request_id.{name}")
-        return original(self, *args, **kwargs)
-
-    setattr(owner, name, observed)
+    setattr(owner, name, functools.wraps(original)(wrap(original)))
     _request_id_wrappers.append((owner, name, original))
 
 
+def _observing(observer: Any, original: Any) -> Any:
+    """``original``, showing ``observer`` each call first."""
+
+    def observed(*args: Any, **kwargs: Any) -> Any:
+        _contain(lambda: observer(*args, **kwargs), site="mcp.request_id.allocated")
+        return original(*args, **kwargs)
+
+    return observed
+
+
+def _record_allocated_request_id(request_id: Any) -> None:
+    """Give the request this context is sending its id, the first one allocated: an
+    in-process server handles the request in the same context, where notifications
+    and other requests follow."""
+    call, request = _call.get(), _sending.get()
+    if call is None or request is None or request.id is not None or request_id is None:
+        return
+    request.id = request_id
+    call.add(request)
+
+
+def _tracking_requests(original: Any) -> Any:
+    """``send_raw_request``, noting each ``tools/call`` sent during a tool call."""
+
+    async def send_raw_request(self: Any, method: Any, params: Any, *args: Any, **kwargs: Any) -> Any:
+        if _call.get() is None or method != _METHOD:
+            return await original(self, method, params, *args, **kwargs)
+        request = _Request(self, params)
+        token = _sending.set(request)
+        try:
+            request.outcome = await original(self, method, params, *args, **kwargs)
+            return request.outcome
+        except Exception as e:
+            request.outcome = e
+            raise
+        finally:
+            _contain(lambda: _sending.reset(token), site="mcp.request_id.reset")
+
+    return send_raw_request
+
+
 @contextlib.contextmanager
-def _call_recorded_on(span: trace.Span) -> Generator[None, None, None]:
-    """``span`` gets the request id of the call made in this block."""
-    token = _call.set(_Call(span))
+def _recording_request_id(
+    span: trace.Span, session: Any, name: Any, arguments: Any
+) -> Generator[Callable[[Any], None], None, None]:
+    """``span`` gets the id of the request that answered the tool call made in this
+    block. The block passes the call's result to the function it is given."""
+    call = _Call(span)
+    token = _call.set(call)
+
+    def end(outcome: Any) -> None:
+        requests, call.requests = call.requests or [], None
+        if len(requests) > 1:
+            call.set_id(_request_behind(outcome, requests, session, name, arguments).id)
+        for request in requests:  # a context made during the call can outlive it
+            request.params = request.outcome = None
+
     try:
-        yield
+        yield lambda result: _contain(lambda: end(result), site="mcp.request_id.end")
+    except BaseException as e:
+        _contain(functools.partial(end, e), site="mcp.request_id.end")
+        raise
     finally:
         # An abandoned call can be finalized in another context, which refuses the token.
         _contain(lambda: _call.reset(token), site="mcp.request_id.reset")
+
+
+def _request_behind(outcome: Any, requests: list[_Request], session: Any, name: Any, arguments: Any) -> _Request:
+    """The request whose answer the app got as ``outcome``.
+
+    Client middleware (mcp 2.4.0) can send the call again, which gets the answer from
+    the last one, or make other calls. An in-process server's tool can pass the call
+    on to another server. When ``outcome`` doesn't tell, because the app changed the
+    answer or the call was cut short, it is the last request for the same tool and
+    arguments.
+    """
+    from pydantic_core import to_jsonable_python
+
+    checks: tuple[Callable[[_Request], Any], ...] = (
+        lambda r: r.dispatcher is session._dispatcher,
+        lambda r: r.outcome is not None
+        and (r.outcome is outcome or type(outcome).model_validate(r.outcome) == outcome),
+        lambda r: r.params["name"] == name,
+        lambda r: (r.params.get("arguments") or {}) == to_jsonable_python(arguments or {}, exclude_none=True),
+    )
+    for check in checks:
+        if len(requests) > 1:
+            requests = [r for r in requests if _holds(check, r)] or requests
+    return requests[-1]
+
+
+def _holds(check: Callable[[_Request], Any], request: _Request) -> bool:
+    try:
+        return bool(check(request))
+    except Exception:  # noqa: BLE001 — such as an answer of another type than the outcome
+        return False
 
 
 def _accepts_meta(call_tool: Any) -> bool:
@@ -244,8 +323,9 @@ def _call_tool_telemetry(
 
         _safe(enrich, site="mcp.call_tool.enrich")
         try:
-            with _call_recorded_on(outer):
+            with _recording_request_id(outer, session, name, arguments) as answered:
                 result = yield f, args, propagated(outer)
+                answered(result)
         except Exception as e:
             exc = e  # ``except ... as e`` unbinds ``e`` before the closure runs
 
@@ -276,8 +356,9 @@ def _call_tool_telemetry(
 
         _safe(lambda: _set_request_attrs(span, sdk, name, arguments, session), site="mcp.call_tool.request_attrs")
         try:
-            with _call_recorded_on(span):
+            with _recording_request_id(span, session, name, arguments) as answered:
                 result = yield f, args, propagated(span)
+                answered(result)
         except Exception as e:
             # Snapshot outside the lambdas (``except ... as e`` unbinds ``e``).
             # These run on the host's error path, and stringifying a hostile
