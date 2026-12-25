@@ -75,10 +75,11 @@ children to the existing owner so a single invocation yields one span at each le
 
 A LangChain chat model's span covers the provider requests the model makes. A request the
 application makes itself has its own span: from a callback, between the pieces of a streamed answer
-or after the call. The call stack tells the two apart. It doesn't show who started a task or thread,
-so a request with no LangChain code on its stack counts as the model's there until the LangChain call
-ends. LangChain runs an async call's callbacks in tasks of their own, unless they set `run_inline`.
-Requests from those tasks, and from what they start, are the application's.
+or after the call. The call stack tells the two apart. It doesn't show who started a task or thread.
+On one that inherited the LangChain call's context, a request with no LangChain code on its stack
+counts as the model's until that call ends. Without that context, it is the application's. LangChain
+runs an async call's callbacks in tasks of their own, unless they set `run_inline`. Requests from
+those tasks, and from what they start, are the application's too.
 
 An async call to a text-only model can also have a provider span, the only one with its tokens.
 

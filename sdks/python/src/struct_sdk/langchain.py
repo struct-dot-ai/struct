@@ -216,7 +216,7 @@ def _wrap_callback_dispatch() -> None:
 
     @functools.wraps(original)
     async def dispatch(handler: Any, *args: Any, **kwargs: Any) -> None:
-        if not handler.run_inline and isinstance(_otel_context.get_value(_GENAI_SUPPRESS_KEY), _ModelCall):
+        if not getattr(handler, "run_inline", True) and isinstance(_otel_context.get_value(_GENAI_SUPPRESS_KEY), _ModelCall):
             _otel_context.attach(_otel_context.set_value(_GENAI_SUPPRESS_KEY, None))
         await original(handler, *args, **kwargs)
 

@@ -21,8 +21,7 @@ import httpx
 import openai
 import pytest
 from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler, manager
-from langchain_core.language_models import BaseLLM, FakeListLLM
-from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.language_models import BaseChatModel, BaseLLM, FakeListLLM
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult, Generation, LLMResult
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -283,11 +282,8 @@ def app(caplog: pytest.LogCaptureFixture) -> Iterator[_App]:
     unpatch()
     sdk = StructSDK()
     sdk.init(
-        ingest_key="pk-test-key",
-        service_name="test-agent",
-        endpoint="http://localhost:4318",
-        content_capture=ContentCaptureMode.NONE,
-        auto_instrument=False,
+        ingest_key="pk-test-key", service_name="test-agent", endpoint="http://localhost:4318",
+        content_capture=ContentCaptureMode.NONE, auto_instrument=False,
     )
     app = _App()
     sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(app.exporter))  # type: ignore[union-attr]
@@ -557,6 +553,11 @@ def test_struct_starts_if_langchain_runs_callbacks_another_way(app: _App, monkey
 
     assert app.recorded() == {"langchain": 1}
 
+    struct_langchain.unpatch()
+    monkeypatch.setattr(manager, "_ahandle_event_for_handler", lambda event, handler: asyncio.sleep(0), raising=False)
+    struct_langchain.patch(sdk)
+    asyncio.run(manager._ahandle_event_for_handler("on_llm_end", _Callbacks(app)))
+
 
 # --- the model's own requests ------------------------------------------------
 
@@ -598,9 +599,7 @@ async def test_each_prompts_request_is_recorded_once_whichever_is_answered_first
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("run", [_ainvoke, _astream])
-async def test_a_langchain_models_request_is_recorded_once_after_a_callbacks_langchain_call(
-    app: _App, run: Any
-) -> None:
+async def test_a_langchain_models_request_is_recorded_once_after_a_callbacks_langchain_call(app: _App, run: Any) -> None:
     class Checks(AsyncCallbackHandler):
         run_inline = True
 
