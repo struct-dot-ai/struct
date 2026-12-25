@@ -616,7 +616,7 @@ _EXPORT_TIMEOUT_SECONDS = 10.0
 _EXPORT_ATTEMPT_TIMEOUT_SECONDS = 3.0
 
 # What this thread or task does for Struct, if anything: "sending" (or polling), "collecting" metrics,
-# which runs the host's callbacks, or "collecting for the host", whose only reader is then Struct's.
+# which runs the host's callbacks, or "collecting for the host", if Struct made its meter provider.
 _in_struct_export: contextvars.ContextVar[str] = contextvars.ContextVar("struct_sdk_in_struct_export", default="")
 
 
@@ -626,7 +626,8 @@ class _StructExportDiagnostics(logging.Filter):
     host callback that raises while Struct's reader collects. Those faults are
     already handled, so records from Struct's own export and collection activity
     move to DEBUG under struct_sdk; records from the host's own exporters and
-    readers pass through. What the host's only reader reports keeps its level."""
+    readers pass through. If Struct made the host's meter provider, what the
+    metrics SDK logs keeps its level."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         work = _in_struct_export.get()

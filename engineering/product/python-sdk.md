@@ -78,10 +78,12 @@ Pass the application's methods only what Struct's call passes: one that doesn't 
 would lose the message.
 
 What OpenTelemetry's exporters and metrics SDK log about Struct's own exports and collections goes
-through it too, to DEBUG under `struct_sdk`, and never straight to the application's handlers. Where
-Struct's reader is the application's only one, what is wrong with the application's own metrics keeps
-its level. Leave out what urllib3 logs about Struct's own exports and polls: moved as well, it would
-reach a handler that sends logs over HTTP, and each upload would cause the next one.
+through it too, to DEBUG under `struct_sdk`, and never straight to the application's handlers. If
+Struct created the application's global meter provider, what is wrong with the application's own
+metrics keeps its level. If the application built the provider, it goes to DEBUG in Struct's
+collections, even if Struct's reader is the only one there. Leave out what urllib3 logs about
+Struct's own exports and polls: moved as well, it would reach a handler that sends logs over HTTP,
+and each upload would cause the next one.
 
 Don't contain the rest on OpenTelemetry's and urllib3's loggers: what OpenTelemetry and its
 instrumentations log while Struct is imported or starts, such as a warning about a wrong setting, a
