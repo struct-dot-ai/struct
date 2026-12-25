@@ -523,6 +523,23 @@ describe.skipIf(!supported)('plain Node startup', () => {
     expect(server?.traceId).toBe(client?.traceId);
   });
 
+  it.each(['trickle', '503:8'])(
+    'bounds the drain when an OTLP receiver answers with %s',
+    async (response) => {
+      sink.setThen(response);
+      const before = sink.to('/v1/traces').length;
+      const started = performance.now();
+      try {
+        await run(['--require', register, '-e', span]);
+        expect(spansSince(before)).toHaveLength(1);
+        expect(performance.now() - started).toBeLessThan(5_000);
+      } finally {
+        sink.setThen('ok');
+        sink.finishTrickles();
+      }
+    }
+  );
+
   it('traces http from the first send on if a CommonJS module loaded it before the preload', async () => {
     const before = sink.to('/v1/traces').length;
     await run([
@@ -541,23 +558,6 @@ describe.skipIf(!supported)('plain Node startup', () => {
     ]);
     expect(spansSince(before).map((s) => s.name).sort()).toEqual(['GET', 'GET', 'first']);
   });
-
-  it.each(['trickle', '503:8'])(
-    'bounds the drain when an OTLP receiver answers with %s',
-    async (response) => {
-      sink.setThen(response);
-      const before = sink.to('/v1/traces').length;
-      const started = performance.now();
-      try {
-        await run(['--require', register, '-e', span]);
-        expect(spansSince(before)).toHaveLength(1);
-        expect(performance.now() - started).toBeLessThan(5_000);
-      } finally {
-        sink.setThen('ok');
-        sink.finishTrickles();
-      }
-    }
-  );
 });
 
 it.skipIf(supported)(
