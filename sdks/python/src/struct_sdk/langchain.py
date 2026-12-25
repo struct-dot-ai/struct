@@ -10,6 +10,7 @@ Auto-applied by ``struct.init()`` when ``langchain-core`` is installed.
 from __future__ import annotations
 
 import contextvars
+import copy
 import functools
 import json
 import logging
@@ -44,8 +45,8 @@ _STRUCT_WRAPPED = "_struct_wrapped_configure"
 _active_handler: Optional["StructCallbackHandler"] = None
 # (cls, original_classmethod) tuples so we can restore on unpatch.
 _patched_configures: list[tuple[type, Any]] = []
-# (cls, attribute, original) for the BaseTool.run / arun wrappers.
-_patched_tool_runs: list[tuple[type, str, Any]] = []
+# (cls, attribute, original) for the wrapped LangChain methods.
+_patched_methods: list[tuple[type, str, Any]] = []
 # The tool runs started under the innermost BaseTool.run / arun call, as
 # (handler, run key, run state); see _wrap_tool_runs.
 _tool_scope: contextvars.ContextVar[Optional[list[tuple[Any, str, Any]]]] = contextvars.ContextVar(
@@ -135,10 +136,11 @@ def patch(sdk: StructSDK) -> None:
         _patched_configures.append((target, original_cm))
         setattr(target, "configure", _make_wrapper(original_func))
 
-    try:
-        _wrap_tool_runs()
-    except Exception:  # noqa: BLE001 — spans still come from the callbacks
-        logger.debug("Struct SDK could not wrap BaseTool.run/arun", exc_info=True)
+    for wrap in (_wrap_tool_runs, _wrap_text_model_start):
+        try:
+            wrap()
+        except Exception:  # noqa: BLE001 — spans still come from the callbacks
+            logger.debug("Struct SDK could not apply %s", wrap.__name__, exc_info=True)
 
     langchain_core.__struct_patched = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
@@ -153,8 +155,8 @@ def unpatch() -> None:
             setattr(cls, "configure", original_cm)
         except Exception:  # noqa: BLE001
             pass
-    while _patched_tool_runs:
-        cls, attribute, original = _patched_tool_runs.pop()
+    while _patched_methods:
+        cls, attribute, original = _patched_methods.pop()
         try:
             setattr(cls, attribute, original)
         except Exception:  # noqa: BLE001
@@ -197,7 +199,7 @@ def _wrap_tool_runs() -> None:
             continue
         wrapper = make(original)
         setattr(wrapper, _STRUCT_WRAPPED, True)
-        _patched_tool_runs.append((BaseTool, attribute, original))
+        _patched_methods.append((BaseTool, attribute, original))
         setattr(BaseTool, attribute, wrapper)
 
 
@@ -229,6 +231,43 @@ def _async_tool_run(original: Any) -> Any:
         return result
 
     return arun
+
+
+def _wrap_text_model_start() -> None:
+    """Keep the app's ordinary ``on_llm_start`` callbacks running next to Struct's.
+
+    ``AsyncCallbackManager.on_llm_start`` skips the ordinary handlers once one of the
+    handlers is inline, and Struct's is. So LangChain reports each run twice, by its own
+    rules: to the app's handlers, and then to Struct's."""
+    from langchain_core.callbacks.manager import AsyncCallbackManager
+
+    from struct_sdk._genai_content import _contain
+    from struct_sdk.core import _suppressed
+
+    original: Any = AsyncCallbackManager.__dict__.get("on_llm_start")
+    if original is None or getattr(original, _STRUCT_WRAPPED, False):
+        return
+
+    @functools.wraps(original)
+    async def on_llm_start(self: Any, serialized: Any, prompts: Any, run_id: Any = None, **kwargs: Any) -> Any:
+        ours = [h for h in self.handlers if isinstance(h, StructCallbackHandler)]
+        if not ours or all(h.run_inline for h in self.handlers):
+            return await original(self, serialized, prompts, run_id, **kwargs)
+        app, struct = copy.copy(self), copy.copy(self)
+        app.handlers = [h for h in self.handlers if not isinstance(h, StructCallbackHandler)]
+        struct.handlers = ours
+        runs = await original(app, serialized, prompts, run_id, **kwargs)
+        try:
+            for prompt, run in zip(prompts, runs):
+                run.handlers = self.handlers
+                await original(struct, serialized, [prompt], run.run_id, **kwargs)
+        except Exception:  # noqa: BLE001 — LangChain logs a handler's error, and the app's logging can fail
+            _contain(lambda: _suppressed("langchain.on_llm_start"), "langchain.on_llm_start")
+        return runs
+
+    setattr(on_llm_start, _STRUCT_WRAPPED, True)
+    _patched_methods.append((AsyncCallbackManager, "on_llm_start", original))
+    setattr(AsyncCallbackManager, "on_llm_start", on_llm_start)
 
 
 def _open_tool_scope() -> tuple[Optional[list[tuple[Any, str, Any]]], Any]:

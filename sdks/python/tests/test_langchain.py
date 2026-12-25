@@ -12,7 +12,10 @@ these tests don't need a live LangGraph to verify it — they just pass UUIDs.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import threading
+import time
 import types
 import uuid
 from typing import Any, Sequence
@@ -933,6 +936,223 @@ class TestChatSuppression:
         assert span.attributes.get("gen_ai.response.id") == "msg_REAL_PROVIDER_ID"
         # Keep the original run ID so the span can be matched to the LangChain run.
         assert span.attributes.get("langchain.run.id") == "run-lc-uuid-abc"
+
+
+# ---------------------------------------------------------------------------
+# The app's own callbacks
+# ---------------------------------------------------------------------------
+
+
+class TestAppsOwnCallbacks:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("how", ["invoke", "stream", "ainvoke", "astream", "agenerate"])
+    @pytest.mark.parametrize("kinds", [["sync"], ["async"], ["sync", "async"], ["sync", "inline"], ["inline"]])
+    async def test_a_text_model_runs_the_apps_callbacks_as_without_struct(
+        self, sdk: StructSDK, span_exporter: InMemorySpanExporter, kinds: list[str], how: str
+    ) -> None:
+        # AsyncCallbackManager.on_llm_start skips the ordinary handlers once there is an
+        # inline one, and Struct's is inline.
+        pytest.importorskip("langchain_core")
+        from langchain_core.language_models import FakeListLLM
+        from struct_sdk.langchain import get_langchain_handler, patch, unpatch
+
+        async def callbacks_that_run() -> list[tuple[str, str]]:
+            ran: list[tuple[str, str]] = []
+            model = FakeListLLM(responses=["ok"])
+            config: Any = {"callbacks": [_callbacks(kind, ran) for kind in kinds], "metadata": {"thread_id": "a-thread"}}
+            if how == "invoke":
+                model.invoke("hi", config)
+            elif how == "stream":
+                list(model.stream("hi", config))
+            elif how == "ainvoke":
+                await model.ainvoke("hi", config)
+            elif how == "astream":
+                async for _ in model.astream("hi", config):
+                    pass
+            else:
+                await model.agenerate(["a", "b"], **config)
+            return sorted(ran)
+
+        unpatch()
+        without_struct = await callbacks_that_run()
+        patch(sdk)
+        try:
+            assert await callbacks_that_run() == without_struct
+            assert get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+        finally:
+            unpatch()
+        sessions = [span.attributes["gen_ai.conversation.id"] for span in _find_spans(span_exporter, "chat ")]
+        assert sessions == ["a-thread"] * (2 if how == "agenerate" else 1)
+
+    @pytest.mark.asyncio
+    async def test_a_text_model_call_the_app_refuses_leaves_no_open_run(self, sdk: StructSDK) -> None:
+        pytest.importorskip("langchain_core")
+        from langchain_core.callbacks import BaseCallbackHandler
+        from langchain_core.language_models import FakeListLLM
+        from struct_sdk.langchain import get_langchain_handler, patch, unpatch
+
+        class Guard(BaseCallbackHandler):
+            raise_error = True
+
+            def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+                raise PermissionError("over budget")
+
+        unpatch()
+        patch(sdk)
+        try:
+            with pytest.raises(PermissionError):
+                await FakeListLLM(responses=["ok"]).ainvoke("hi", {"callbacks": [Guard()]})
+            assert get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+        finally:
+            unpatch()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fails", ["the model", "the caller"])
+    @pytest.mark.parametrize("how", ["agenerate", "astream"])
+    async def test_a_text_model_call_that_fails_or_is_cancelled_ends_every_run(
+        self, sdk: StructSDK, span_exporter: InMemorySpanExporter, how: str, fails: str
+    ) -> None:
+        pytest.importorskip("langchain_core")
+        from langchain_core.language_models import FakeListLLM
+        from langchain_core.outputs import GenerationChunk
+        from struct_sdk.langchain import get_langchain_handler, patch, unpatch
+
+        async def break_off() -> None:
+            if fails == "the model":
+                raise ConnectionError("cut off")
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+
+        class Model(FakeListLLM):
+            async def _acall(self, *args: Any, **kwargs: Any) -> str:
+                await break_off()
+                return "never"
+
+            async def _astream(self, *args: Any, **kwargs: Any) -> Any:
+                yield GenerationChunk(text="o")
+                await break_off()
+
+        ran: list[tuple[str, str]] = []
+        config: Any = {"callbacks": [_callbacks("sync", ran)]}
+        unpatch()
+        patch(sdk)
+        try:
+            with pytest.raises(ConnectionError if fails == "the model" else asyncio.CancelledError):
+                if how == "agenerate":
+                    await Model(responses=["ok"]).agenerate(["a", "b"], **config)
+                else:
+                    async for _ in Model(responses=["ok"]).astream("hi", config):
+                        pass
+            assert get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+        finally:
+            unpatch()
+        chats = _find_spans(span_exporter, "chat ")
+        assert len(chats) == len(ran) == (2 if how == "agenerate" else 1)
+        assert all(span.status.status_code is StatusCode.ERROR for span in chats)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("logger", ["struct_sdk", ""], ids=["struct's log", "every log"])
+    async def test_a_text_model_answers_when_struct_and_the_apps_logging_fail(
+        self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, logger: str
+    ) -> None:
+        pytest.importorskip("langchain_core")
+        from langchain_core.language_models import FakeListLLM
+        from struct_sdk.langchain import get_langchain_handler, patch, unpatch
+
+        class BrokenLog(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                raise RuntimeError("the app's log is broken")
+
+        ran: list[tuple[str, str]] = []
+        broken = BrokenLog()
+        unpatch()
+        patch(sdk)
+        monkeypatch.setattr(get_langchain_handler(), "_tracer", None)
+        monkeypatch.setattr(logging.getLogger("struct_sdk"), "level", logging.DEBUG)
+        logging.getLogger(logger).addHandler(broken)
+        try:
+            answer = await FakeListLLM(responses=["ok"]).ainvoke("hi", {"callbacks": [_callbacks("sync", ran)]})
+        finally:
+            logging.getLogger(logger).removeHandler(broken)
+            unpatch()
+        assert answer == "ok"
+        assert ran == [("sync", "on_llm_start"), ("sync", "on_llm_end")]
+
+    @pytest.mark.asyncio
+    async def test_a_text_model_call_struct_is_told_to_ignore_leaves_no_open_run(
+        self, sdk: StructSDK, span_exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("langchain_core")
+        from langchain_core.language_models import FakeListLLM
+        from struct_sdk.langchain import get_langchain_handler, patch, unpatch
+
+        ran: list[tuple[str, str]] = []
+        monkeypatch.setattr(StructCallbackHandler, "ignore_llm", True)
+        unpatch()
+        patch(sdk)
+        try:
+            await FakeListLLM(responses=["ok"]).ainvoke("hi", {"callbacks": [_callbacks("sync", ran)]})
+            assert get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+        finally:
+            unpatch()
+        assert ran == [("sync", "on_llm_start"), ("sync", "on_llm_end")]
+        assert _find_spans(span_exporter, "chat ") == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("attached_to", ["call", "model"])
+    @pytest.mark.parametrize("inline", [False, True])
+    async def test_a_text_models_span_leaves_out_the_apps_start_callbacks(
+        self, sdk: StructSDK, span_exporter: InMemorySpanExporter, inline: bool, attached_to: str
+    ) -> None:
+        pytest.importorskip("langchain_core")
+        from langchain_core.callbacks import AsyncCallbackHandler
+        from langchain_core.language_models import FakeListLLM
+        from struct_sdk.langchain import patch, unpatch
+
+        finished = []
+
+        class Slow(AsyncCallbackHandler):
+            run_inline = inline
+
+            async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+                await asyncio.sleep(0.01)
+                finished.append(time.time_ns())
+
+        handlers: Any = {attached_to: [Slow()]}
+        unpatch()
+        patch(sdk)
+        try:
+            model = FakeListLLM(responses=["ok"], callbacks=handlers.get("model"))
+            await model.agenerate(["a", "b"], callbacks=handlers.get("call"))
+        finally:
+            unpatch()
+        started = sorted(span.start_time for span in _find_spans(span_exporter, "chat "))
+        left_out = [start >= end for start, end in zip(started, sorted(finished), strict=True)]
+        # LangChain runs inline handlers one after another, and the model's come after Struct's.
+        assert left_out == [not inline or attached_to == "call"] * 2
+
+
+def _callbacks(kind: str, ran: list[tuple[str, str]]) -> Any:
+    """An app's handler that notes which of its callbacks LangChain ran."""
+    from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
+
+    class Sync(BaseCallbackHandler):
+        run_inline = kind == "inline"
+
+        def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+            ran.append((kind, "on_llm_start"))
+
+        def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            ran.append((kind, "on_llm_end"))
+
+    class Async(AsyncCallbackHandler):
+        async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+            ran.append((kind, "on_llm_start"))
+
+        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            ran.append((kind, "on_llm_end"))
+
+    return Async() if kind == "async" else Sync()
 
 
 # ---------------------------------------------------------------------------
