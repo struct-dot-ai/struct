@@ -11,7 +11,7 @@ def _contained(method: str) -> Any:
     def log(self: _OwnLogger, *args: Any, **kwargs: Any) -> None:
         # The record names the code that logged. A method of the app's own may not take this, or pass its own.
         kind = type(self._logger)
-        if kind._log is logging.Logger._log and getattr(kind, method) is getattr(logging.Logger, method):
+        if getattr(kind, "_log", None) is logging.Logger._log and getattr(kind, method) is getattr(logging.Logger, method):
             kwargs["stacklevel"] = 2
         try:
             getattr(self._logger, method)(*args, **kwargs)

@@ -7,6 +7,7 @@ import sys
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
+from unittest import mock
 
 import pytest
 
@@ -87,6 +88,13 @@ def test_a_message_of_structs_reaches_the_apps_logger(
         assert record.funcName == ("_log" if sys.version_info >= (3, 11) else "log")
     else:
         assert (record.pathname, record.funcName) == (__file__, "test_a_message_of_structs_reaches_the_apps_logger")
+
+
+def test_a_message_of_structs_reaches_a_logger_that_is_not_pythons() -> None:
+    """An app that replaces ``logging.getLogger`` can hand out its own."""
+    with mock.patch("logging.getLogger") as get_logger:
+        own_logger("struct_sdk").warning("a %s", "message")
+    get_logger.return_value.warning.assert_called_once_with("a %s", "message")
 
 
 def test_a_handler_that_looks_up_the_caller_itself_finds_own_logger() -> None:
