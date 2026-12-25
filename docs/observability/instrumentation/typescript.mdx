@@ -888,3 +888,5 @@ import { diag, DiagConsoleLogger, DiagLogLevel } from '@opentelemetry/api';
 
 diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.ERROR);
 ```
+
+Starting in `0.5.7`, an error in this logger doesn't stop Struct. Struct carries on and prints one warning: `The app's OpenTelemetry logger failed while Struct was using it`. If your app starts with `--import @struct-ai/sdk/start` or `--import @struct-ai/sdk/register`, that includes messages your app sends to `diag` itself. In `0.5.6` and earlier, a logger that throws can keep Struct from starting or make it lose telemetry.

@@ -3,7 +3,8 @@
  *
  * `OtlpSink` records each request's path, headers, body and arrival time, and answers from a
  * script: "ok" answers 200, "ok:0.7" answers 200 after 0.7 s, "400" (any three digits) answers
- * that status, "503:9" answers 503 with `Retry-After: 9`, "hang" reads the request and never answers
+ * that status, "503:9" answers 503 with `Retry-After: 9`, "partial" answers 200 with a warning
+ * (OTLP's partial success), "hang" reads the request and never answers
  * (until `close()`), "reset" destroys the socket, "trickle" answers 200 and then sends a byte
  * every second without ending (until `close()`). `hold(path)` keeps the next answer to `path`
  * until released; `delay(path, ms)` answers each request to `path` after `ms`.
@@ -22,6 +23,9 @@ export interface SinkRequest {
   answeredAt?: number;
   socketClosedAt?: number;
 }
+
+/** `partial_success { rejected_spans: 1, error_message: "late" }`. */
+const PARTIAL_SUCCESS = Buffer.from([0x0a, 8, 0x08, 1, 0x12, 4, ...Buffer.from("late")]);
 
 export class OtlpSink {
   readonly requests: SinkRequest[] = [];
@@ -143,7 +147,7 @@ export class OtlpSink {
       if (res.destroyed) return;
       request.answeredAt = performance.now() / 1000;
       res.writeHead(status, answerHeaders);
-      res.end();
+      res.end(action === "partial" ? PARTIAL_SUCCESS : undefined);
     };
     // "ok:0.7" answers 200 after 0.7 s; `delay(path, ms)` and `hold(path)` hold it too.
     const scripted = action.startsWith("ok:") ? Number(action.slice(3)) * 1000 : 0;
