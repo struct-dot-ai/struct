@@ -30,11 +30,11 @@ def register() -> None:
     if sys.version_info < (3, 13) and process is not None and process.parent_process() is not None:
         from multiprocessing import util
 
-        util.Finalize(None, _flush, exitpriority=0)
+        util.Finalize(None, _contain_logged, (_flush,), {"site": "multiprocessing.flush"}, exitpriority=0)
 
 
 def _start_flush() -> Callable[[], bool]:
-    """Whether to keep waiting for what each SDK sends: see ``StructSDK._start_flush``."""
+    """``StructSDK._start_flush`` for every SDK: whether any is still worth waiting for."""
     sending = [sdk._start_flush() for sdk in list(_sdk_instances.values())]
     return lambda: any(unfinished() for unfinished in sending)
 

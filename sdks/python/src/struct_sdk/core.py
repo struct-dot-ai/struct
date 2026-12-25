@@ -1745,10 +1745,10 @@ class StructSDK:
                 https://obs-api.struct.ai for ingest.struct.ai. Custom ingest hosts need
                 an explicit API URL. An ingest key made before signing never polls
                 configuration.
-            shutdown_timeout_seconds: Maximum time the SDK's atexit shutdown is
-                allowed to spend flushing telemetry providers. If the ingest
-                endpoint is dead or slow, shutdown returns within this budget
-                rather than hanging the user's process exit. Defaults to 5.0.
+            shutdown_timeout_seconds: Maximum time the SDK may spend sending what
+                it holds when the process exits or a signal stops its Uvicorn
+                server. If the ingest endpoint is dead or slow, both go on within
+                this budget rather than hanging. Defaults to 5.0.
             capture_content: Deprecated — use ``content_capture``. ``True``
                 means EVENT_ONLY, ``False`` means NONE.
             content_capture: Controls how LLM message content is captured: a
@@ -2550,8 +2550,8 @@ class StructSDK:
         return time.monotonic() + max(0, self._shutdown_timeout_seconds)
 
     def _start_flush(self) -> Callable[[], bool]:
-        """Send what Struct holds, on a thread of its own, and leave Struct on. Returns whether to
-        keep waiting: until it is sent or the shutdown time budget is spent."""
+        """Send what Struct holds, on a thread of its own, and leave Struct on. Returns what says
+        whether to keep waiting: until it is sent or the shutdown time budget is spent."""
         job = self._shutdown_job
         if job is None or job.pid != os.getpid() or job.requested.is_set():
             return lambda: False  # Nothing of this process's, or shutdown sends it.

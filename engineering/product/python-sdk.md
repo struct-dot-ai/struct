@@ -87,11 +87,27 @@ Verified by: [sending](../../sdks/python/tests/test_export_retry.py)
 
 Bound exit work by `shutdown_timeout_seconds` (five seconds by default), even with a hung exporter
 or a processor attached to an application provider. Repeated shutdown must finish quietly.
-Independent exit hooks would defeat the deadline.
 
-See the test `test_shutdown_with_hanging_exporter_returns_within_timeout`.
+`atexit` covers most processes. Cover two kinds that end without running it: a server on Uvicorn
+0.29 or later that a signal other than Ctrl-C stops, and a `multiprocessing` worker forked before
+Python 3.13. Once either has finished its work, send what Struct holds, within the same timeout,
+and leave Struct on, because the process may go on and record more. If shutdown starts while that
+send still waits for ingest, it gets only the time the send has left, so stopping never waits
+twice. An independent exit hook would defeat the deadline.
+
+Uvicorn offers no public hook for this. Struct wraps `Server.shutdown` and reads
+`Server._captured_signals`. A Uvicorn release without either must start, serve and stop as it does
+without Struct. Releases up to 0.40 never call `shutdown` when the signal comes before the app has
+started, so that stop still loses data.
+
+See the tests `test_shutdown_with_hanging_exporter_returns_within_timeout`,
+`test_a_signal_that_stops_uvicorn_loses_none_of_the_last_requests`,
+`test_an_ingest_that_never_answers_costs_one_timeout_and_never_blocks_the_loop` and
+`test_another_release_of_uvicorn_stops_as_it_does_without_struct`.
 
 Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
+
+Verified by: [stopping](../../sdks/python/tests/test_stop.py)
 
 ## SDK-PY-21 — A scope closed on another asyncio task skips the context detach
 
