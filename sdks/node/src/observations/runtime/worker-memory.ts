@@ -20,6 +20,7 @@ import {
   OWNER,
   PARENT,
   RING_BYTES,
+  TABLE_BYTES,
   type Threads,
 } from '../worker-threads.js';
 import type { Freshness } from './freshness.js';
@@ -28,13 +29,19 @@ import type { Freshness } from './freshness.js';
 export const COUNT_ROWS = 960;
 const RING_AT = HEADER_WORDS * 4;
 const SLOTS_AT = RING_AT + RING_BYTES;
+const TABLES_AT = SLOTS_AT + BLOCK_SLOTS * 4;
 
 /** More of a block's header words. `HEAD` and `TAIL` count bytes read and written, and wrap at 2^32. */
 const HEAD = 3;
 const TAIL = 4;
 const SLOTS = 5;
+/** The table the worker is to add measurements to, and one more than the one it is adding to right now, or 0. */
+const TABLE = 6;
+const ADDING = 7;
 /** What the worker's open calls hold, by kind. */
 const HELD = 8;
+/** How many doubles of each table are in use. */
+const USED = 12;
 const COUNTS = HEADER_WORDS - COUNT_ROWS;
 
 /** What open calls hold that all threads share limits of: the calls, their pairs, and bytes of start values and spans. */
@@ -42,6 +49,9 @@ export const CALLS = 0;
 export const PAIRS = 1;
 export const START_BYTES = 2;
 export const SPAN_BYTES = 3;
+
+/** How often the main thread looks whether a worker is done with a measurement, which takes it less than a microsecond. */
+const LOOKS = 1000;
 
 /** Contained faults before capture turns off for the process. */
 export const MAX_FAULTS = 10;
@@ -82,7 +92,7 @@ const { add, compareExchange, exchange, load, notify, store } = Atomics;
 const { waitAsync } = Atomics as { waitAsync?: (words: Int32Array, index: number, value: number) => { value: unknown } };
 const { apply } = Reflect;
 const { min } = Math;
-const Bytes = Uint8Array, Words = Int32Array, asNumber = Number;
+const Bytes = Uint8Array, Words = Int32Array, Doubles = Float64Array, asNumber = Number;
 const { set, subarray } = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
 const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get as (this: Uint8Array) => number;
 const sharedLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')!.get as (this: SharedArrayBuffer) => number;
@@ -164,6 +174,22 @@ export class Block {
     this.words[HELD + kind] = amount;
   }
 
+  /** Keeps the main thread from reading a table until `closeTable`. False when it already took that one. */
+  openTable(table: number): boolean {
+    store(this.words, ADDING, table + 1);
+    // The main thread changes tables first and looks for this second, so one of the two sees the other.
+    return this.table === table;
+  }
+
+  closeTable(): void {
+    store(this.words, ADDING, 0);
+  }
+
+  /** How many doubles of the open table are in use from now on. They are written already. */
+  use(table: number, doubles: number): void {
+    store(this.words, USED + table, doubles);
+  }
+
   // ---------------------------------------------------------------------------------------------
   // The main thread's side
 
@@ -198,6 +224,47 @@ export class Block {
   /** A row's count since the last call. */
   takeCount(row: number): number {
     return this.words[COUNTS + row] === 0 ? 0 : exchange(this.words, COUNTS + row, 0);
+  }
+
+  /**
+   * A table with measurements that the worker no longer adds to, which `clearTable` gives back.
+   * Has the worker change tables for it, unless it left one behind before. Undefined when there is
+   * nothing, or when the worker was suspended while adding to it: a later call gets that one.
+   */
+  fullTable(): number | undefined {
+    const { words } = this;
+    let table = 1 - words[TABLE];
+    if (this.used(table) === 0) {
+      table = 1 - table;
+      if (this.used(table) === 0) return undefined;
+      store(words, TABLE, 1 - table);
+    }
+    for (let i = 0; i < LOOKS; i++) if (load(words, ADDING) !== table + 1) return table;
+    return this.ended ? table : undefined;
+  }
+
+  used(table: number): number {
+    return load(this.words, USED + table);
+  }
+
+  clearTable(table: number): void {
+    store(this.words, USED + table, 0);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Both sides
+
+  /** The table the worker is to add to. */
+  get table(): number {
+    return load(this.words, TABLE);
+  }
+
+  doubles(table: number): Float64Array {
+    return new Doubles(this.shared, this.base + TABLES_AT + table * TABLE_BYTES, TABLE_BYTES / 8);
+  }
+
+  bytes(table: number): Uint8Array {
+    return new Bytes(this.shared, this.base + TABLES_AT + table * TABLE_BYTES, TABLE_BYTES);
   }
 }
 

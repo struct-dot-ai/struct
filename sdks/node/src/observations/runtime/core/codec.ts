@@ -182,7 +182,7 @@ export interface HistogramPoint {
 export class PointRecord {
   constructor(
     readonly entry: Entry,
-    readonly attributes: readonly unknown[],
+    readonly attributes: readonly unknown[] | Encoded,
     readonly time: number,
     /** Monotonic nanoseconds, or null for no start time (a gauge: Unix time 0). */
     readonly start: number | null,
@@ -608,9 +608,10 @@ export function metricEntryBytes(entry: Entry): number {
   return out.n;
 }
 
-export function metricPointBytes(signature: readonly number[], buckets: number, attributes?: readonly unknown[]): number {
+export function metricPointBytes(signature: readonly number[], buckets: number, attributes?: readonly unknown[] | Encoded): number {
   let bytes = 2 + 10 + 10 + 1 + 1 + 1 + 4;
-  for (let i = 0; i < signature.length; i++) {
+  if (attributes instanceof Encoded) bytes += attributes.count;
+  else for (let i = 0; i < signature.length; i++) {
     const value = attributes?.[i];
     bytes += value instanceof Issue ? 1 : signature[i] === INT ? 11 : signature[i] === FLOAT ? 9 : signature[i] === BOOL ? 2 :
       3 + (typeof value === 'string' ? saved.min(STRING_LIMIT, value.length * 3) : STRING_LIMIT);

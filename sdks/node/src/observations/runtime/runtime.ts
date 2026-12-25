@@ -1649,6 +1649,7 @@ export class ObservationsRuntime {
         const bound = setItems(this.bound);
         for (let i = 0; i < bound.length; i++) this.refresh(bound[i]);
       }
+      workers.readMetrics();
       return empty;
     } catch {
       this.fault();

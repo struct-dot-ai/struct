@@ -10,20 +10,23 @@ import type { Redaction } from './core/redaction.js';
 import type { Freshness } from './freshness.js';
 import { append, chain, put, saved, SavedSet, toJson } from './primordials.js';
 import type { Package } from './runtime.js';
-import { targetHash, WorkerMemory } from './worker-memory.js';
+import { type Block, targetHash, WorkerMemory } from './worker-memory.js';
+import { type Measured, type MetricTarget, readMetrics } from './worker-metrics.js';
 import { nothingDefined, readModule, RecordReader, type RecordTarget, type WorkerModule } from './worker-records.js';
 
 /** Parts of modules kept from worker threads, of up to 256 functions each. */
 const MAX_LISTINGS = 20_000;
 const encoder = new TextEncoder();
 
-export class Workers implements RecordTarget {
+export class Workers implements RecordTarget, MetricTarget {
   private readonly memory: WorkerMemory;
   /** Modules to register with the core. */
   private readonly changed = new SavedSet<string>();
   /** The block the next reading starts with, so that a full queue doesn't always favor the same workers. */
   private first = 0;
   private listings = 0;
+  /** Blocks whose worker ended, once `read` took all its messages. */
+  private emptied: Block[] = [];
   private everything = false;
   private capturing = false;
   private closed = false;
@@ -78,12 +81,10 @@ export class Workers implements RecordTarget {
   // ---------------------------------------------------------------------------------------------
   // What workers pass on
 
-  /**
-   * Takes what is there, block by block, while the queue has room, or `everything`, and frees the
-   * blocks of workers that ended. True when nothing is left.
-   */
+  /** Takes the messages there are, block by block, while the queue has room, or `everything`. True when none is left. */
   read(everything = false): boolean {
     this.everything = everything;
+    this.emptied = [];
     const { memory } = this, { readers } = this.threads;
     const size = memory.size, first = this.first;
     let empty = true;
@@ -95,12 +96,24 @@ export class Workers implements RecordTarget {
       if (!new RecordReader(block, readers[owner] ??= nothingDefined()).read(this)) {
         if (empty) this.first = at;
         empty = false;
-      } else if (ended) {
-        delete readers[owner];
-        block.free();
-      }
+      } else if (ended) append(this.emptied, block);
     }
     return empty;
+  }
+
+  /**
+   * Adds what workers measured to the core's metrics. After `register`, so the core has those of
+   * every function that measured. Then frees the blocks of workers that ended and left nothing.
+   */
+  readMetrics(): void {
+    const { memory, emptied } = this, { readers } = this.threads;
+    const size = memory.size;
+    for (let i = 0; i < size; i++) if (memory.block(i).owner !== 0) readMetrics(memory.block(i), this);
+    this.emptied = [];
+    for (let i = 0; i < emptied.length; i++) {
+      delete readers[emptied[i].owner];
+      emptied[i].free();
+    }
   }
 
   hasRoom(): boolean {
@@ -117,6 +130,10 @@ export class Workers implements RecordTarget {
 
   refuse(reason: string, count: number, id: Uint8Array | undefined): void {
     this.core.refuseWorkers(reason, count, id);
+  }
+
+  measure(measured: Measured): void {
+    this.core.measureWorkers(measured);
   }
 
   module(id: string, part: number, listing: string): void {

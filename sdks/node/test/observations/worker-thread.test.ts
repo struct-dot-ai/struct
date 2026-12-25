@@ -72,8 +72,26 @@ beforeAll(async () => {
     { observation: 'obs_commonjs', definition: { target: { module: '@acme/app/src/work.cjs', symbol: 'work' }, at: { event: 'enter' }, capture, emit: enter } },
     { observation: 'obs_return', definition: { target, at: { event: 'return' }, emit: { event: { name: 'work.return', severity: 'info', attributes: {} } } } },
     {
-      observation: 'obs_count',
-      definition: { target, at: { event: 'enter' }, emit: { metrics: [{ type: 'counter', name: 'work.calls', unit: '{call}', value: 1, attributes: {} }] } },
+      observation: 'obs_measure',
+      definition: {
+        target, at: { event: 'enter' }, capture: { ...capture, kind: { read: "args['kind']", type: 'string' } },
+        emit: {
+          metrics: [
+            { type: 'counter', name: 'work.calls', unit: '{call}', value: 1, attributes: { 'work.kind': { field: 'kind' } } },
+            { type: 'gauge', name: 'work.last', unit: '1', value: { field: 'n' }, attributes: {} },
+          ],
+        },
+      },
+    },
+    {
+      observation: 'obs_timed',
+      definition: {
+        target, start: { at: { event: 'enter' } }, end: { events: ['return', 'unwind'] },
+        on: [{
+          at: { event: 'return' }, capture: { took: { read: 'duration_s', type: 'float' } },
+          emit: { metrics: [{ type: 'histogram', name: 'work.duration', unit: 's', value: { field: 'took' }, attributes: {} }] },
+        }],
+      },
     },
     {
       observation: 'obs_held',
@@ -89,7 +107,7 @@ beforeAll(async () => {
 
   app = mkdtempSync(path.join(tmpdir(), 'struct-worker-thread-'));
   write('package.json', JSON.stringify({ name: '@acme/app', type: 'module' }));
-  write('src/work.mjs', 'export function work(n) { return n + 1; }\nexport async function held(n, gate) { await gate; return n; }\n');
+  write('src/work.mjs', 'export function work(n, kind) { return n + 1; }\nexport async function held(n, gate) { await gate; return n; }\n');
   // The app's startup module, run by `--import` in the main thread and again in each worker.
   write('init.mjs', `import { struct } from ${sdk};\nstruct.init(JSON.parse(process.env.INIT_OPTIONS));\n`);
   // Imported first by the main threads below. The runtime's own timers and requests don't keep Node
@@ -513,27 +531,47 @@ console.log(JSON.stringify(report));
     expect(captured()).toEqual([1, 1]);
   });
 
-  it('counts a metric it can\'t record yet, and says so when only workers run the function', async () => {
-    serve('obs_count', 'obs_work');
-    write('src/count-worker.mjs', "import { work } from './work.mjs';\nfor (let n = 0; n < 5; n++) work(n);\n");
+  it('adds what it measures to the main thread\'s metrics: from a frozen worker, a terminated one and one that ended', async () => {
+    serve('obs_measure', 'obs_timed');
     write(
-      'src/count.mjs',
-      `import { once } from 'node:events';
-import { runtime, start, finish } from './app.mjs';
-await once(start('./count-worker.mjs'), 'exit');
-await runtime.pollNow();
-const worker = runtime.health.has('binding:obs_count');
-const { work } = await import('./work.mjs');
-work(5);
-await runtime.pollNow();
-await finish({ worker, both: runtime.health.has('binding:obs_count') });
+      'src/measure.mjs',
+      `import { workerData } from 'node:worker_threads';
+import { work } from './work.mjs';
+const { signals, from, then } = workerData;
+for (let n = from; n < from + 100; n++) work(n, n % 2 ? 'odd' : 'even');
+Atomics.add(signals, 0, 1);
+if (then === 'freeze') Atomics.wait(signals, 1, 0);
+if (then === 'spin') for (;;);
 `
     );
-    const { report } = await run([...FLAGS, 'src/count.mjs']);
-    expect(report).toEqual({ worker: true, both: false });
-    expect(captured()).toEqual(range(0, 6));
-    expect(received().flatMap((batch) => batch.metrics)).toEqual([expect.objectContaining({ metric: 'work.calls', value: { sum: '1' } })]);
-    expect(received().flatMap((batch) => batch.counters).map(({ reason, count }) => [reason, count]).at(-1)).toEqual(['worker_thread_metric', 5]);
+    write(
+      'src/metrics.mjs',
+      `import { runtime, start, finish } from './app.mjs';
+const signals = new Int32Array(new SharedArrayBuffer(8));
+const run = (from, then) => start('./measure.mjs', { workerData: { signals, from, then } });
+const frozen = run(0, 'freeze'), spinning = run(100, 'spin'), ending = run(200);
+while (Atomics.load(signals, 0) < 3) await new Promise((resolve) => setTimeout(resolve, 10));
+await spinning.terminate();
+await runtime.pollNow();
+// Only workers have loaded the function so far.
+const healthy = !runtime.health.has('binding:obs_measure') && !runtime.health.has('binding:obs_timed');
+const { work } = await import('./work.mjs');
+work(300, 'even');
+await finish({ healthy });
+Atomics.store(signals, 1, 1);
+Atomics.notify(signals, 1);
+`
+    );
+    const { report } = await run([...FLAGS, 'src/metrics.mjs']);
+    expect(report).toEqual({ healthy: true });
+    const totals: Record<string, number> = {};
+    for (const { metric, value, attributes } of received().flatMap((batch) => batch.metrics) as any[]) {
+      const key = [metric, ...attributes.map((attribute: { string: string }) => attribute.string)].join(' ');
+      if ('gauge' in value) totals[key] = Number(value.gauge);
+      else totals[key] = (totals[key] ?? 0) + Number(value.count ?? value.sum);
+    }
+    expect(totals).toEqual({ 'work.calls even': 151, 'work.calls odd': 150, 'work.last': 300, 'work.duration': 301 });
+    expect(received().flatMap((batch) => batch.counters)).toEqual([]);
   });
 
   it('captures through the CommonJS build', async () => {
