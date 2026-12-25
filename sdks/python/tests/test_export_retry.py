@@ -9,12 +9,10 @@ path, with the production timings: at most 3 s per attempt inside the 10 s budge
 
 from __future__ import annotations
 
-import functools
 import logging
 import socket
 import threading
 import time
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Iterator, Optional
 
@@ -248,36 +246,44 @@ def test_urllib3s_records_about_an_export_stay_the_apps(
 
 
 def test_a_log_handler_that_raises_is_contained_when_the_app_has_its_own_handle_on_urllib3s_logger(
-    scripted: Callable[..., _ScriptedIngest], failing_log_handler: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    scripted: Callable[..., _ScriptedIngest], failing_log_handler: Callable[..., None],
+    own_log_handle: Callable[..., list[str]],
 ) -> None:
-    """Also when the app puts it there after an export, and adds no logger. It still gets every
-    record, inside Struct's own ``handle``, which goes on it once however often Struct looks."""
+    """Also when the app puts it there after an export and adds no logger. It gets every record once."""
     http = logging.getLogger("urllib3.connectionpool")
-    assert _export("traces", scripted("ok").endpoint)[0]  # The app wraps the one Struct has put there.
-    loggers = len(logging.Logger.manager.loggerDict)
-    answers: list[str] = []
-
-    @functools.wraps(http.handle)
-    def handle(record: logging.LogRecord) -> None:
-        if "POST" in record.getMessage():
-            answers.append(record.getMessage())
-        logging.Logger.handle(http, record)
-
-    monkeypatch.setattr(http, "handle", handle)
+    assert _export("traces", scripted("ok").endpoint)[0]
+    seen = own_log_handle(http)
     failing_log_handler(None)
     ingest = scripted("503:0", "ok")
 
     assert _export("traces", ingest.endpoint)[0]
     assert ingest.answered == [503, 200]
-    assert len(answers) == 2
-    assert len(logging.Logger.manager.loggerDict) == loggers
-
-    contained = http.handle
-    logging.getLogger(f"app.{uuid.uuid4()}")  # A new logger: the next export looks at them all again.
-    assert _export("traces", scripted("ok").endpoint)[0]
-    assert http.handle is contained
+    assert sum("POST" in message for message in seen) == 2
     with pytest.raises(RuntimeError, match="the app's log handler failed"):
         http.debug("a request of the app's own")
+
+
+@pytest.mark.parametrize("added", ["before-struct-looks", "after-struct-looks"])
+def test_a_filter_on_urllib3s_logger_that_raises_neither_fails_the_request_nor_stops_the_retry(
+    scripted: Callable[..., _ScriptedIngest], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    added: str,
+) -> None:
+    http = logging.getLogger("urllib3.connectionpool")
+    caplog.set_level(logging.DEBUG)
+
+    def needs_a_request(record: logging.LogRecord) -> bool:
+        raise RuntimeError("outside a request")
+
+    if added == "before-struct-looks":
+        monkeypatch.setattr(http, "filters", [needs_a_request])
+        monkeypatch.setattr(core, "_exporter_loggers_seen", 0)
+    else:
+        core._filter_exporter_loggers()
+        monkeypatch.setattr(http, "filters", [*http.filters, needs_a_request])
+    ingest = scripted("503:0", "ok")
+
+    assert _export("traces", ingest.endpoint)[0]
+    assert ingest.answered == [503, 200]
 
 
 def test_an_answer_that_takes_2_5_s_is_waited_for_not_retried(

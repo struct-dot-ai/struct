@@ -276,9 +276,9 @@ def test_in_owned_mode_a_failing_app_callback_logs_through_the_app(
     metrics.get_meter("host.app").create_observable_gauge("host.work", callbacks=[unavailable])
     metrics.get_meter_provider().force_flush()  # type: ignore[attr-defined]
 
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == [
-        "Callback failed for instrument host.work."
-    ]
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert record.getMessage() == "Callback failed for instrument host.work."
+    assert record.name.startswith("opentelemetry.sdk.metrics")
 
 
 def test_a_log_handler_that_raises_never_ends_owned_modes_metric_loop(

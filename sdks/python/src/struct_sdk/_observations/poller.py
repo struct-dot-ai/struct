@@ -492,7 +492,6 @@ class ObservationConfigClient:
         scope = otel_context.set_value(_SUPPRESS_HTTP_INSTRUMENTATION_KEY, True, scope)
         token = otel_context.attach(scope)
         try:
-            # urllib3 logs each request, and a host log handler that raises must not fail it.
             with core._struct_export_scope(host_records=True):
                 self._fetch_and_apply(generation)
         except _RequestFailed as failure:

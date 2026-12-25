@@ -67,11 +67,17 @@ Contain telemetry failures at the instrumentation boundary. Log diagnostics at D
 traceback on first failure at a site, so a repeated export fault cannot flood application logs.
 
 Contain ordinary exceptions from the application's log handlers and filters on every message Struct
-logs, and on what OpenTelemetry or urllib3 logs while Struct sends telemetry, collects metrics, polls
-its settings or shuts down. They must not keep Struct from starting, lose telemetry, end a Struct
-thread or fail the application's call. Elsewhere they reach the application as usual. Let control
-exceptions such as `KeyboardInterrupt` and `SystemExit` through: a handler that raises `SystemExit`
-on a Struct thread still ends that thread.
+logs, and on what OpenTelemetry or urllib3 logs while Struct starts, sends telemetry, collects
+metrics, polls its settings or shuts down. They must not keep Struct from starting, lose telemetry,
+end a Struct thread or fail the application's call. The handlers still get each of these messages.
+Elsewhere the exceptions reach the application as usual. Let control exceptions such as
+`KeyboardInterrupt` and `SystemExit` through: a handler that raises `SystemExit` on a Struct thread
+still ends that thread.
+
+Contain them on OpenTelemetry's and urllib3's loggers with a logging filter. Don't replace functions
+on loggers Struct doesn't own. An application can replace part of Python's logging itself, such as a
+logger's `handle`, the logger class or the record factory. If that code raises on its own on one of
+these loggers, Struct doesn't contain it.
 
 See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
 `test_a_log_handler_that_raises_does_not_cut_init_short` and

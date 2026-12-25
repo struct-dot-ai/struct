@@ -107,64 +107,24 @@ logger.addHandler(logging.NullHandler())
 
 
 class _OwnLogger(logging.Logger):
-    """One of Struct's own loggers. An error in the host's log handlers and filters ends at its
-    ``handle``, also in a ``handle`` the host gives it, whenever that is."""
+    """One of Struct's own loggers. Logging on it never raises an ordinary exception into Struct's
+    work: the host's log handlers, filters and record factory run inside the call."""
 
-    @property
-    def handle(self) -> Any:  # type: ignore[override]
-        host_handle = vars(self).get("handle") or super().handle
-
-        def handle(record: logging.LogRecord) -> None:
-            with contextlib.suppress(Exception):  # A report would go to the same handlers.
-                host_handle(record)
-
-        return handle
-
-    @handle.setter
-    def handle(self, handle: Callable[[logging.LogRecord], None]) -> None:
-        vars(self)["handle"] = handle
-
-    @handle.deleter
-    def handle(self) -> None:
-        vars(self).pop("handle", None)
+    def _log(self, *args: Any, stacklevel: int = 1, **kwargs: Any) -> None:
+        with contextlib.suppress(Exception):  # A report would go to the same handlers.
+            super()._log(*args, stacklevel=stacklevel + 1, **kwargs)
 
 
-def _contain_host_handlers(source: logging.Logger) -> None:
-    """Keep an error in the host's log handlers and filters from changing what Struct does.
-
-    They run inside the call that logs, so one that raises would end the work around the message:
-    a step of ``init()``, a request being sent, the metric reader's thread. Struct's own loggers
-    always contain it. OpenTelemetry's and urllib3's are the host's too, so they do only while
-    Struct exports, collects or polls. Every filter and handler still gets the record as usual,
-    through the host's own ``handle`` if it gave the logger one.
-
-    ``_filter_exporter_loggers`` finds the loggers. A module of Struct's that may log before that
-    next runs calls this on its own."""
-    if source.name.startswith("struct_sdk"):
-        if not isinstance(source, _OwnLogger):
+def _own(source: logging.Logger) -> None:
+    """Make ``source`` an ``_OwnLogger``, still of the class the host gives its loggers.
+    ``_filter_exporter_loggers`` finds Struct's loggers. A module that may log before that next runs
+    calls this on its own."""
+    if not isinstance(source, _OwnLogger):
+        with contextlib.suppress(Exception):  # A class that can't be extended stays as it is.
             source.__class__ = type(type(source).__name__, (_OwnLogger, type(source)), {})
-        return
-    if getattr(source.handle, "__struct_wrapped__", None) is source.handle:
-        return
-    host_handle = vars(source).get("handle")
-
-    def handle(record: logging.LogRecord) -> None:
-        try:
-            if host_handle is None:
-                type(source).handle(source, record)
-            else:
-                host_handle(record)
-        except Exception:  # noqa: BLE001
-            if _in_struct_export.get() is None:
-                raise
-            _suppressed("export.host_handler")
-
-    # Names itself: functools.wraps copies the mark to a wrapper the host puts around this one.
-    handle.__struct_wrapped__ = handle  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-    source.handle = handle  # type: ignore[method-assign]
 
 
-_contain_host_handlers(logger)
+_own(logger)
 
 try:
     _SDK_VERSION = _pkg_version("struct-sdk")
@@ -675,8 +635,9 @@ _EXPORT_TIMEOUT_SECONDS = 10.0
 # normally answers in milliseconds.
 _EXPORT_ATTEMPT_TIMEOUT_SECONDS = 3.0
 
-# None outside Struct's exports, collections and polls. Inside one, whether OpenTelemetry's
-# records about it move to DEBUG under struct_sdk (True) or stay in the host's logs (False).
+# None outside Struct's own work: its start, exports, collections, polls and shutdown. Inside it,
+# whether OpenTelemetry's records about it move to DEBUG under struct_sdk (True) or stay in the
+# host's logs (False).
 _in_struct_export: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
     "struct_sdk_in_struct_export", default=None
 )
@@ -688,20 +649,34 @@ class _StructExportDiagnostics(logging.Filter):
     host callback that raises while Struct's reader collects. Those faults are
     already handled, so records from Struct's own export and collection activity
     move to DEBUG under struct_sdk; records from the host's own exporters and
-    readers pass through."""
+    readers pass through.
+
+    Every other record logged during Struct's work, such as urllib3's on each request, stays in the
+    host's logs. This filter runs the host's filters and handlers for it, so an error in one ends
+    here and not the work that logged."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if not _in_struct_export.get():
+        moves = _in_struct_export.get()
+        if moves is None:
             return True
-        source = "OpenTelemetry metrics" if record.name.startswith(_METRICS_SDK_LOGGERS) else "OTLP exporter"
-        _safe(lambda: logger.debug("%s: %s", source, record.getMessage()), site="export.diagnostic")
+        name = record.name
+        token = _in_struct_export.set(None)  # The host's handlers aren't Struct's work, and get past this filter.
+        try:
+            if moves and (
+                name.startswith(("opentelemetry.exporter", _METRICS_SDK_LOGGERS)) or name in _BATCH_PROCESSOR_LOGGERS
+            ):
+                source = "OpenTelemetry metrics" if name.startswith(_METRICS_SDK_LOGGERS) else "OTLP exporter"
+                _safe(lambda: logger.debug("%s: %s", source, record.getMessage()), site="export.diagnostic")
+            else:
+                _safe(lambda: logging.Logger.handle(logging.getLogger(name), record), site="export.host_handler")
+        finally:
+            _in_struct_export.reset(token)
         return False
 
 
 _EXPORT_DIAGNOSTICS = _StructExportDiagnostics()
 _exporter_loggers_lock = threading.Lock()
 _exporter_loggers_seen = 0
-_contained_loggers: list[logging.Logger] = []
 
 
 def _reset_exporter_loggers_lock_after_fork() -> None:
@@ -729,38 +704,27 @@ _METRICS_SDK_LOGGERS = "opentelemetry.sdk.metrics"
 
 def _filter_exporter_loggers() -> None:
     # Filters on a parent logger skip records logged on its children, and the
-    # module loggers differ across OpenTelemetry releases, so filter every
-    # opentelemetry.exporter* and metrics SDK logger, rescanning only when new
-    # loggers exist. urllib3's records stay the host's, so its loggers only
-    # contain the host's handlers, as Struct's own do.
-    global _contained_loggers, _exporter_loggers_seen
+    # module loggers differ across releases, so filter every OpenTelemetry and
+    # urllib3 logger, rescanning only when new loggers exist.
+    global _exporter_loggers_seen
     loggers = logging.Logger.manager.loggerDict
     if len(loggers) == _exporter_loggers_seen:
         return
     with _exporter_loggers_lock:
         known = list(loggers.items())  # The app's threads may add more meanwhile.
-        contained = []
         for name, candidate in known:
             if not isinstance(candidate, logging.Logger):
                 continue
-            moved = (
-                name.startswith(("opentelemetry.exporter", _METRICS_SDK_LOGGERS)) or name in _BATCH_PROCESSOR_LOGGERS
-            )
-            if moved and _EXPORT_DIAGNOSTICS not in candidate.filters:
-                candidate.addFilter(_EXPORT_DIAGNOSTICS)
-            if moved or name.startswith(("urllib3", "struct_sdk")):
-                _contain_host_handlers(candidate)
-                if not isinstance(candidate, _OwnLogger):
-                    contained.append(candidate)
-        _contained_loggers = contained
+            if name.startswith("struct_sdk"):
+                _own(candidate)
+            elif name.startswith(("opentelemetry", "urllib3")) and _EXPORT_DIAGNOSTICS not in candidate.filters:
+                candidate.filters.insert(0, _EXPORT_DIAGNOSTICS)  # Before any filter of the host's.
         _exporter_loggers_seen = len(known)
 
 
 @contextlib.contextmanager
 def _struct_export_scope(*, host_records: bool = False) -> Any:
     _filter_exporter_loggers()
-    for known in _contained_loggers:  # The host may have given one another ``handle`` since.
-        _contain_host_handlers(known)
     token = _in_struct_export.set(not host_records)
     try:
         yield
@@ -1290,9 +1254,7 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
     """Queues inside the export scope, so a full queue is reported at DEBUG
     like Struct's other export faults; host processors are unaffected. This
     runs for every span the host ends, so it sets the scope's context variable
-    directly instead of through ``_struct_export_scope``'s context manager, and
-    leaves looking for a replaced ``handle`` to the exports: they start long
-    before the queue is full."""
+    directly instead of through ``_struct_export_scope``'s context manager."""
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
@@ -1547,7 +1509,10 @@ def _build_resource(
         )
         if value is not None
     }
-    resource = Resource.create(explicit)
+    # Resource.create reads these on another thread, where an error in the host's log handlers, on
+    # OpenTelemetry's warning about a wrong pair, would lose them all.
+    from_env = OTELResourceDetector().detect().attributes
+    resource = Resource.create({**from_env, **explicit})
     detected = {key: value for key, value in _detected_attributes().items() if key not in resource.attributes}
     if detected:
         resource = Resource(detected).merge(resource)
@@ -1555,7 +1520,7 @@ def _build_resource(
     defaults: dict[str, Any] = {}
     # Resource.create fills a missing name with OpenTelemetry's "unknown_service";
     # only a name nobody gave is replaced.
-    if not service_name and "service.name" not in OTELResourceDetector().detect().attributes:
+    if not service_name and "service.name" not in from_env:
         defaults["service.name"] = "default-agent"
     if "service.version" not in attributes:
         defaults["service.version"] = "0.0.0"
@@ -1920,7 +1885,9 @@ class StructSDK:
             return
         self._activation_pid = os.getpid()
         try:
-            self._activate(**self._configuration)
+            # OpenTelemetry logs what's wrong with its own settings, for the host to see.
+            with _struct_export_scope(host_records=True):
+                self._activate(**self._configuration)
         finally:
             if not self._initialized:
                 # Failed attempts keep their cleanup owner; init may retry.

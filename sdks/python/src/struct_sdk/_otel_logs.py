@@ -28,10 +28,18 @@ if TYPE_CHECKING:
         LogRecordExportResult,
     )
 else:
+    # OpenTelemetry's logs SDK detects a resource while it's imported, and warns about a wrong pair
+    # in OTEL_RESOURCE_ATTRIBUTES. An error in the host's log handlers would then fail the host's
+    # import of Struct, so that warning waits for init(), which detects the resource again.
+    _resources_logger = logging.getLogger("opentelemetry.sdk.resources")
+    _was_disabled, _resources_logger.disabled = _resources_logger.disabled, True
     try:
-        from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
-    except ImportError:
-        from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+        try:
+            from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+        except ImportError:
+            from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    finally:
+        _resources_logger.disabled = _was_disabled
 
     try:
         from opentelemetry import logs as api
