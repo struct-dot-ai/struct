@@ -52,6 +52,7 @@ import { Exponential, MAX_SIZE as HISTOGRAM_BUCKETS } from './histogram.js';
 import { MetricCut, type CutDelivery, type FundedFrame } from './metric-cut.js';
 import { compileContext, compileLinks, contributionBytes, fieldBytes, statusBytes, type ReadContext, type ReadLink } from './links.js';
 import { matchesRedaction, type Redaction } from './redaction.js';
+import { PAIRS, SPAN_BYTES, START_BYTES } from '../worker-memory.js';
 import type { Measured } from '../worker-metrics.js';
 import {
   BOOL,
@@ -135,6 +136,12 @@ export interface PassOn {
   measure(action: MetricAction, amount: number | bigint, fields: readonly unknown[], at: number): void;
   /** A refusal, of one definition when `id` (and the same in `hex`) names it. */
   refuse(reason: string, count: number, id?: Uint8Array, hex?: string): void;
+}
+
+/** Where a worker thread's core asks for room for what its open calls hold. */
+export interface Room {
+  /** Lets them hold `total` of `kind`. False when all workers together have no room for that. */
+  hold(kind: number, total: number, limit: number): boolean;
 }
 
 export interface CoreSelection {
@@ -649,9 +656,9 @@ export class Core {
   /** Calls between their enter and their exit (frames whose promise is pending aside). */
   openCalls = 0;
   openPairs = 0;
-  private startBytes = 0;
+  startBytes = 0;
   private openSpans = 0;
-  private spanBytes = 0;
+  spanBytes = 0;
   /** Records waiting for the batcher, by queue position, and their charged bytes. Never deleted from: a slot is cleared, and both start over once empty. */
   private queue = { __proto__: null } as unknown as Record<number, EventRecord | SpanRecord | undefined>;
   private queueCharges = { __proto__: null } as unknown as Record<number, number | undefined>;
@@ -660,8 +667,9 @@ export class Core {
   private queueBytes = 0;
   /** Called when a record leaves enough waiting for a batch of its own; the runtime sends it soon after. */
   onBatchReady: (() => void) | undefined;
-  /** In a worker thread, set for good before anything binds. */
+  /** In a worker thread, both are set for good before anything binds. */
   passOn: PassOn | undefined;
+  room: Room | undefined;
   /** What the last batch drained carries. */
   contents: BatchContents | undefined;
   /** Whose records were lost since `takeLosses` last asked, by reason. */
@@ -742,10 +750,12 @@ export class Core {
     return null;
   }
 
-  /** A full `struct-config/1` package: its descriptor (JSON) and gzip'd payload. The refusal's code, or null. */
-  init(descriptorBytes: Uint8Array, payload: Uint8Array): string | null {
+  /** A full `struct-config/1` package: its descriptor (JSON) and gzip'd payload. The refusal's code, or null. `preparePackage` and `publishPrepared` in one go. */
+  init(descriptorBytes: Uint8Array, payload: Uint8Array, started?: ClockSample | null): string | null {
     const header = packageHeader(descriptorBytes, payload);
     if (typeof header === 'string') return header;
+    const ready = started === undefined ? undefined : this.readyFor(header.descriptor);
+    if (typeof ready === 'string') return ready;
     let decoded: Buffer;
     try {
       decoded = saved.apply(saved.gunzipSync, undefined, [payload]) as Buffer;
@@ -753,27 +763,52 @@ export class Core {
       return 'invalid_payload';
     }
     if (byteLength(decoded) !== header.size) return 'size_mismatch';
-    const config = finishSteps(readRecords(decoded));
+    const previous = this.previousTo(ready);
+    const config = finishSteps(readRecords(decoded, previous === undefined ? undefined : this.heldObservations));
     if (typeof config === 'string') return config;
+    if (ready !== undefined) {
+      const refusal = finishSteps(ready.stage(config.overlays ?? [], previous, header.descriptor.serverNow, started ?? null, sample(this.clocks)));
+      if (refusal !== null) return refusal;
+      config.ready = ready;
+    }
     this.publishPrepared(finishSteps(this.bindingSteps(config)));
     return null;
+  }
+
+  /** The state a package's descriptor starts, or its refusal's code. */
+  private readyFor(descriptor: Record<string, unknown>): Ready | string {
+    const { scope, result, payloadSha256 } = descriptor;
+    const scopeId = isRecord(scope) ? resolveScopeId(scope) : null;
+    if (!isRecord(scope) || scopeId === null || !isRecord(result) || !counter(result.revision) || typeof payloadSha256 !== 'string' ||
+        typeof scope.service !== 'string' || typeof scope.environment !== 'string' ||
+        typeof scope.incarnation !== 'string' || scope.incarnation === '') return 'invalid_descriptor';
+    const key = toJson([scopeId, scope.service, scope.environment, scope.incarnation]);
+    return new Ready(key, result.revision, payloadSha256, this.ready?.scope === key ? this.ready : undefined);
+  }
+
+  /** What is held now, when `ready` continues it. */
+  private previousTo(ready: Ready | undefined): Ready | undefined {
+    return ready !== undefined && this.ready?.scope === ready.scope ? this.ready : undefined;
+  }
+
+  /** Forgets which package is held, so the next one isn't checked against it. */
+  forget(): void {
+    this.ready = undefined;
+    this.heldObservations = undefined;
+  }
+
+  /** What bindings compiled from now on mask. Set while nothing is bound. */
+  setRedaction(redaction: Redaction | undefined): void {
+    this.redaction = redaction;
   }
 
   async preparePackage(descriptor: Uint8Array, payload: Uint8Array, current: () => boolean, started?: ClockSample | null): Promise<PreparedPackage | string> {
     if (!current()) return SUPERSEDED;
     const header = packageHeader(descriptor, payload);
     if (typeof header === 'string') return header;
-    let ready: Ready | undefined, previous: Ready | undefined;
-    if (started !== undefined) {
-      const { scope, result, payloadSha256 } = header.descriptor;
-      const scopeId = isRecord(scope) ? resolveScopeId(scope) : null;
-      if (!isRecord(scope) || scopeId === null || !isRecord(result) || !counter(result.revision) || typeof payloadSha256 !== 'string' ||
-          typeof scope.service !== 'string' || typeof scope.environment !== 'string' ||
-          typeof scope.incarnation !== 'string' || scope.incarnation === '') return 'invalid_descriptor';
-      const key = toJson([scopeId, scope.service, scope.environment, scope.incarnation]);
-      previous = this.ready?.scope === key ? this.ready : undefined;
-      ready = new Ready(key, result.revision, payloadSha256, previous);
-    }
+    const ready = started === undefined ? undefined : this.readyFor(header.descriptor);
+    if (typeof ready === 'string') return ready;
+    const previous = this.previousTo(ready);
     const decoded = await safe(inflate(payload, header.size));
     if (!current()) return SUPERSEDED;
     if (typeof decoded === 'string') return decoded;
@@ -911,7 +946,7 @@ export class Core {
           continue;
         }
         const start = binding.start as Rule;
-        if (this.openPairs >= MAX_INVOCATIONS) {
+        if (!this.allowsPair()) {
           this.refuse('invocation_limit');
           continue;
         }
@@ -919,7 +954,7 @@ export class Core {
         const values = start.capture(inputs);
         if (values === null) continue;
         const startBytes = fieldBytes(values);
-        if (this.startBytes + startBytes > MAX_START_STORAGE) {
+        if (!this.allows(START_BYTES, this.startBytes + startBytes, MAX_START_STORAGE)) {
           this.refuse('invocation_limit');
           continue;
         }
@@ -952,9 +987,18 @@ export class Core {
     }
   }
 
+  /** Whether open calls may hold `total` of `kind`: on the main thread up to `limit`, whatever workers hold. */
+  allows(kind: number, total: number, limit: number): boolean {
+    return this.room === undefined ? total <= limit : this.room.hold(kind, total, limit);
+  }
+
+  private allowsPair(): boolean {
+    return this.allows(PAIRS, this.openPairs + 1, MAX_INVOCATIONS);
+  }
+
   /** A duration-metrics pair starts: a frame with its start time only. */
   private enterFast(site: SiteBinding, at: number): number {
-    if (this.openPairs >= MAX_INVOCATIONS) {
+    if (!this.allowsPair()) {
       this.refuse('invocation_limit');
       return 0;
     }
@@ -976,7 +1020,7 @@ export class Core {
       this.refuse('binding_stopped');
       return null;
     }
-    if (this.openPairs >= MAX_INVOCATIONS) {
+    if (!this.allowsPair()) {
       this.refuse('invocation_limit');
       return null;
     }
@@ -1265,7 +1309,7 @@ export class Core {
     }
     const charge = (bytes: number): boolean => {
       const record = span.charged + bytes;
-      if (record > MAX_SPAN_BYTES || this.spanBytes + bytes > MAX_SPAN_STORAGE) {
+      if (record > MAX_SPAN_BYTES || !this.allows(SPAN_BYTES, this.spanBytes + bytes, MAX_SPAN_STORAGE)) {
         refuse(record > MAX_SPAN_BYTES ? 'record_too_large' : 'span_storage_full');
         return false;
       }
@@ -2952,7 +2996,7 @@ export class Core {
         contribution.links = kept;
         for (let i = 0; i < kept.length; i++) bytes += kept[i].bytes;
       }
-      if (bytes > MAX_SPAN_BYTES || this.spanBytes + bytes > MAX_SPAN_STORAGE) {
+      if (bytes > MAX_SPAN_BYTES || !this.allows(SPAN_BYTES, this.spanBytes + bytes, MAX_SPAN_STORAGE)) {
         refuse(bytes > MAX_SPAN_BYTES ? 'record_too_large' : 'span_limit');
         return null;
       }
