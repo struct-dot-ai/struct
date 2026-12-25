@@ -11,9 +11,9 @@
  * functions as the plan asks, the core's `on_exit`. Every callback runs inside one try/catch: a
  * fault is counted, and after `MAX_FAULTS` of them, or a trap, capture turns off for the process.
  *
- * The core runs on the main thread only, and the event loop serializes its calls: the controller
- * tick runs on an `unref`'d timer on the same loop. It also takes in what worker threads pass on
- * (`workers.ts`). In a worker thread the runtime installs nothing, so guards there stay dormant.
+ * The event loop serializes calls into the core: the controller tick runs on an `unref`'d timer on
+ * the same loop. Only the main thread polls, sends and reports. A worker thread has a runtime of its
+ * own (`worker-runtime.ts`) that captures and hands the rest to this one (`workers.ts`).
  */
 import { isMainThread } from 'node:worker_threads';
 import { gzipSync } from 'node:zlib';
@@ -58,7 +58,7 @@ import type { Delivery, deliveryHeader } from './delivery.js';
 import { Freshness, REUSE_NS, type Clocks } from './freshness.js';
 import { Health, type HealthLogger } from './health.js';
 import type { HttpSend } from './http.js';
-import { MAX_FAULTS } from './worker-memory.js';
+import { CALLS, MAX_FAULTS } from './worker-memory.js';
 import { type Coverage, Workers } from './workers.js';
 
 export { MAX_FAULTS };
@@ -630,8 +630,8 @@ export class ObservationsRuntime {
    */
   static start(options: RuntimeOptions): ObservationsRuntime | undefined {
     try {
-      // Only the main thread captures. A worker thread starts nothing and reports nothing:
-      // `startObservations` already declined there, so this only guards a direct start.
+      // A worker thread's runtime starts by itself (`worker-link.ts`), and `startObservations` already
+      // declined there: this only guards a direct start.
       if (!isMainThread) return undefined;
       // One owner per process: a second `struct.init()` (another StructSDK, or the other copy of
       // the SDK) gets no runtime, so shutting it down can't stop the first one's Observations.
@@ -936,6 +936,16 @@ export class ObservationsRuntime {
     }
   }
 
+  /** Whether a site has a definition bound. */
+  protected planned(record: ModuleRecord, index: number): boolean {
+    return record[STATE]?.plans?.[index] !== undefined;
+  }
+
+  /** Makes this the runtime the guards call. */
+  protected activate(): void {
+    activeRuntime = this;
+  }
+
   /** Reads a module's plan references again and writes its slots. */
   protected refresh(record: ModuleRecord): void {
     const core = this.core;
@@ -1171,14 +1181,14 @@ export class ObservationsRuntime {
       return 0;
     }
     const calls = runtime.invocations;
-    if (calls.size + core.openCalls >= runtime.maxOpenCalls) {
+    if (!core.allows(CALLS, calls.size + core.openCalls + 1, runtime.maxOpenCalls)) {
       // Admission before any value is held.
       runtime.openCallsRefused++;
       return 0;
     }
     try {
       if (binding !== null) {
-        if (binding.live && core.openPairs < MAX_INVOCATIONS) {
+        if (binding.live && core.room === undefined && core.openPairs < MAX_INVOCATIONS) {
           core.openPairs++;
           binding.open++;
         } else if (core.admitTimed(planRef) === null) return 0;
@@ -1310,7 +1320,7 @@ export class ObservationsRuntime {
       this.expireIfStale();
       return 0;
     }
-    if (this.invocations.size + core.openCalls >= this.maxOpenCalls) {
+    if (!core.allows(CALLS, this.invocations.size + core.openCalls + 1, this.maxOpenCalls)) {
       // Admission before any value is held or the core is entered.
       this.openCallsRefused++;
       return 0;

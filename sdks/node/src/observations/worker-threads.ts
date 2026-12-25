@@ -1,15 +1,21 @@
 /**
- * How the main thread shares memory with its worker threads, before the app's code runs. It reserves
- * the memory and leaves it in the environment data that every worker started later inherits, a
- * worker's own workers included.
+ * How the main thread and its worker threads find each other, before the app's code runs.
+ *
+ * The main thread reserves the memory they share and leaves it in the environment data that every
+ * worker started later inherits, a worker's own workers included. A worker loads the code that uses
+ * it (`runtime/worker-link.ts`) with the first file that has guarded functions. A worker that a
+ * library starts for itself runs no such file, so it loads nothing.
  */
-import { isMainThread, setEnvironmentData, threadId } from 'node:worker_threads';
+import { getEnvironmentData, isMainThread, setEnvironmentData, threadId } from 'node:worker_threads';
 
 import { getObservationsState } from '../global-state.js';
 import { SDK_VERSION } from '../version.js';
+import { loadWorkerLink } from './load-local.js';
 import { observationsSwitchedOff } from './options.js';
 import type { Defined } from './runtime/worker-records.js';
 
+/** `Symbol.for` key of the guard registry (seam A), as the transform's header reads it. */
+const RUNTIME_SYMBOL = Symbol.for('struct.observations.runtime/1');
 /** Names the SDK's version: two versions in one app share no memory. */
 const KEY = `struct.observations.threads/${SDK_VERSION}`;
 
@@ -44,17 +50,19 @@ export interface SharedMemory {
   config: SharedArrayBuffer;
 }
 
-/** The main thread's side of that memory. */
+/** This thread's side of that memory. */
 export interface Threads extends SharedMemory {
-  /** By thread: what each worker's messages have defined so far. It outlives a runtime. */
+  /** The thread that started this one. */
+  parent: number;
+  /** On the main thread, by thread: what each worker's messages have defined so far. It outlives a runtime. */
   readers: Record<number, Defined | undefined>;
-  /** By ID and part: the listings of the modules workers loaded. They outlive those workers, and a runtime. */
+  /** On the main thread, by ID and part: the listings of the modules workers loaded. They outlive those workers, and a runtime. */
   modules: Record<string, Record<number, string> | undefined>;
-  /** Called after a worker ended, while a runtime reads what workers wrote. */
+  /** On the main thread, called after a worker ended, while a runtime reads what workers wrote. */
   onEnded?: () => void;
 }
 
-/** The main thread's side, once `connectThreads` made the memory. */
+/** This thread's side, once `connectThreads` found the memory. */
 export function peekThreads(): Threads | undefined {
   return getObservationsState().threads?.[SDK_VERSION] as Threads | undefined;
 }
@@ -63,28 +71,48 @@ export function peekThreads(): Threads | undefined {
 export function connectThreads(): void {
   try {
     const versions = (getObservationsState().threads ??= Object.create(null) as Record<string, unknown>);
-    if (!isMainThread || versions[SDK_VERSION] !== undefined || observationsSwitchedOff(process.env.STRUCT_OBSERVATIONS)) return;
-    const threads = reserve();
+    if (versions[SDK_VERSION] !== undefined || observationsSwitchedOff(process.env.STRUCT_OBSERVATIONS)) return;
+    const threads = isMainThread ? reserve() : inherited();
+    if (threads === undefined) return;
     process.on('worker', (worker) => {
       const thread = worker.threadId;
       worker.once('exit', () => ended(threads, thread));
     });
     setEnvironmentData(KEY, { shared: threads.shared, config: threads.config, thread: threadId });
     versions[SDK_VERSION] = threads;
+    if (!isMainThread) installRegistry(threads);
   } catch {
-    // Worker threads capture nothing.
+    // Guards in worker threads stay dormant.
   }
 }
 
 /** Address space only: pages take memory once written. */
 function reserve(): Threads {
   const Growable = SharedArrayBuffer as new (length: number, options: { maxByteLength: number }) => SharedArrayBuffer;
-  return {
-    shared: new Growable(CONTROL_BYTES, { maxByteLength: CONTROL_BYTES + MAX_BLOCKS * BLOCK_BYTES }),
-    config: new Growable(0, { maxByteLength: MAX_CONFIG_BYTES }),
-    readers: Object.create(null),
-    modules: Object.create(null),
-  };
+  return connected(
+    new Growable(CONTROL_BYTES, { maxByteLength: CONTROL_BYTES + MAX_BLOCKS * BLOCK_BYTES }),
+    new Growable(0, { maxByteLength: MAX_CONFIG_BYTES }),
+    0
+  );
+}
+
+function inherited(): Threads | undefined {
+  const data = getEnvironmentData(KEY) as { shared: SharedArrayBuffer; config: SharedArrayBuffer; thread: number } | undefined;
+  return data === undefined ? undefined : connected(data.shared, data.config, data.thread);
+}
+
+function connected(shared: SharedArrayBuffer, config: SharedArrayBuffer, parent: number): Threads {
+  return { shared, config, parent, readers: Object.create(null), modules: Object.create(null) };
+}
+
+/** The guard registry of a worker thread, whose first module loads the rest. */
+function installRegistry(threads: Threads): void {
+  const holder = globalThis as unknown as Record<symbol, Record<string, unknown> | undefined>;
+  const registry: Record<string, unknown> = (holder[RUNTIME_SYMBOL] ??= { v: 2, modules: [], skipped: Object.create(null) });
+  if (typeof registry.module === 'function') return;
+  let register: ((id: unknown, file: unknown, sites: unknown, skipped: unknown) => unknown) | undefined;
+  registry.module = (id: unknown, file: unknown, sites: unknown, skipped: unknown) =>
+    (register ??= loadWorkerLink().linkWorker(threads))(id, file, sites, skipped);
 }
 
 /** Marks the block of a thread that ended, and those of the workers it had started: they ended with it. */
@@ -105,7 +133,7 @@ function ended(threads: Threads, thread: number): void {
       }
     }
     if (threads.onEnded !== undefined) threads.onEnded();
-    else {
+    else if (isMainThread) {
       // No runtime reads them, so their blocks go to the next workers as they are.
       for (let b = 0; b < blocks.length; b++) {
         if (load(blocks[b], ENDED) !== 1) continue;
