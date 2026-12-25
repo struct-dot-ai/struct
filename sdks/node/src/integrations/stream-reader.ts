@@ -72,14 +72,16 @@ export function settle<T>(
     if (typeof then !== "function") return onResult(given) as any;
     // A package's promise may offer more than a plain one, and so does what this gives.
     if (types.isPromise(given) && then === Promise.prototype.then) return Reflect.apply(then, given, [onResult, onError]);
-    // Any other then() may let an error crash the app, so it gets functions that never throw.
-    let settlers: any;
-    const plain = new Promise<T>((...both) => (settlers = both));
-    Reflect.apply(then, given, settlers);
-    const settled = plain.then(onResult, onError);
+    // Any other then() may let an error crash the app, so it gets functions that never throw. If it
+    // throws after it has answered, that answer counts, as for `await`.
+    let threw = true;
+    const settled = new Promise<T>((...settlers) => {
+      Reflect.apply(then, given, settlers);
+      threw = false;
+    }).then(onResult, onError);
     // Without Struct, Node reports an error the app never awaits only if this is a promise.
-    if (!types.isPromise(given)) settled.catch(() => undefined);
-    return settled;
+    if (threw || !types.isPromise(given)) settled.catch(() => undefined);
+    return threw ? given : settled;
   } catch (err) {
     try {
       onError(err);

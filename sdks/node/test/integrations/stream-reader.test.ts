@@ -335,7 +335,7 @@ describe.each<[string, (behavior: Behavior) => unknown, { inputTokens: unknown[]
   ["in a promise, with a record whose calls aren't a Set", async (behavior) => withRecord(behavior, { calls: [{}] }), { inputTokens: [7] }],
   ["in a promise, with a record whose calls only look like a Set", async (behavior) => withRecord(behavior, { calls: Object.create(Set.prototype) }), { inputTokens: [7] }],
   ["in a promise, with a record whose Set is broken", async (behavior) => withRecord(behavior, { calls: brokenSet() }), { inputTokens: [7] }],
-  ["in a promise, with a record whose Set is broken, and opening it fails", async () => streamOver(forged(() => broken(), { calls: brokenSet() })), { inputTokens: [undefined] }],
+  ["in a promise, with a record whose Set is broken, and opening it fails", async () => streamOver(forged(() => { throw lost; }, { calls: brokenSet() })), { inputTokens: [undefined] }],
   ["in a promise, with a record whose calls can't be looked up", async (behavior) => withRecord(behavior, { get calls() { return broken(); } }), { inputTokens: [7] }],
   ["in a promise, with a record that can't open the stream", async (behavior) => withRecord(behavior, { own: {} }), { inputTokens: [7] }],
   ["in a promise, with another stream's record", async (behavior) => withRecord(behavior, { self: broken, own: broken }), { inputTokens: [7] }],
@@ -451,19 +451,20 @@ it("a call whose stream won't open ends with that error, and the others on that 
   expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual([OK, ERROR, OK]);
 });
 
-/** What a `return()` may give. The app gets an error only if it awaits that. */
-const unawaitable: [string, object][] = [
-  ["an object whose then() can't be looked up", Object.defineProperty({}, "then", { get: broken })],
-  ["a promise of its own kind whose then() fails", new (class extends Promise<never> { override then = broken })(() => undefined)],
+/** What a `return()` may give, and the error the app gets if it awaits that. */
+const oddReturns: [string, object, Error?][] = [
+  ["an object whose then() can't be looked up", Object.defineProperty({}, "then", { get: broken }), new Error("broken")],
+  ["a promise of its own kind whose then() fails", new (class extends Promise<never> { override then = broken })(() => undefined), new Error("broken")],
+  ["an object whose then() answers and then fails", { then: (use: any) => (use({ done: true }), broken()) }],
 ];
 
-it.each(unawaitable)("calls that share a stream whose return() gives %s end with that error", async (_what, returns) => {
+it.each(oddReturns)("calls that share a stream whose return() gives %s end as they do for the app", async (_what, returns, error) => {
   const { spanExporter } = await setupBoth();
   const stream = streamOver(() => newReader({ returns }));
   const contexts: Array<WeakRef<object>> = [];
   for (const [n, session] of sessions.entries()) {
     contexts.push(await callIn(session, createFrom(async () => stream), async () => {
-      if (n % 2) return void expect(await read(stream, { leaveAfter: 1 })).toEqual([events[0], new Error("broken")]);
+      if (n % 2) return void expect(await read(stream, { leaveAfter: 1 })).toEqual([events[0], ...(error ? [error] : [])]);
       const reader = stream[Symbol.asyncIterator]();
       await reader.next();
       expect(reader.return!()).toBe(returns);
@@ -471,7 +472,7 @@ it.each(unawaitable)("calls that share a stream whose return() gives %s end with
   }
   expect(left([stream], [stream.controller])).toBe(0);
   stream.controller.abort();
-  expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual(sessions.map(() => SpanStatusCode.ERROR));
+  expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual(sessions.map(() => (error ? SpanStatusCode.ERROR : SpanStatusCode.OK)));
   await expectFreed(contexts);
 });
 
@@ -715,7 +716,7 @@ const noReader: Way[] = [
   { how: "it won't open", options: { streamFrom: () => streamOver(broken) }, happens: ({ stream }) => read(stream) },
   { how: "its reader is a number", options: { streamFrom: () => readerless() }, happens: ({ stream }) => read(stream) },
 ];
-const cantAwait: Way = { how: "the app leaves early, and can't await what return() gives", behavior: { returns: unawaitable[0]![1] }, happens: ({ stream }) => read(stream, { leaveAfter: 1 }) };
+const cantAwait: Way = { how: "the app leaves early, and can't await what return() gives", behavior: { returns: oddReturns[0]![1] }, happens: ({ stream }) => read(stream, { leaveAfter: 1 }) };
 const aborted: Way = { how: "it is aborted", happens: (_shared, controllers) => controllers.forEach((controller) => controller.abort()) };
 const lateEnd: Way = {
   how: "LangChain reports the end, after the last read",
