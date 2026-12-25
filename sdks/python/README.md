@@ -560,7 +560,10 @@ the chat span comes from the LangChain layer (single span); the Anthropic
 instrumentation skips its own to avoid duplicates. A model call that your
 own code makes has its own span, also between the pieces of a streamed
 LangChain answer and in a LangChain callback. A LangChain call that is
-cancelled, for example by a timeout, is recorded as failed.
+cancelled, for example by a timeout, is recorded as failed. The LangChain
+span starts after your callbacks for the call's start and ends before those
+for its end, so their time isn't part of it. Your code between the pieces of a
+streamed answer is.
 
 #### LiteLLM
 

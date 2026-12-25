@@ -333,10 +333,12 @@ def _split_handlers(manager: Any) -> tuple[Any, list[Any]]:
 
 def _start_model_runs(ours: list[Any], runs: Any, event: str, args: tuple, kwargs: dict) -> None:
     from struct_sdk._genai_content import _contain
+    from struct_sdk.core import _OwnedCall
 
     def start() -> None:
         names = _MODEL_STARTS[event]
-        call = {**dict(zip(names, args)), **kwargs}
+        # One for all prompts: LangChain reports the first end once every request was made.
+        call: dict[str, Any] = {**dict(zip(names, args)), **kwargs, "struct_owned_call": _OwnedCall()}
         serialized, inputs, _ = (call.pop(name, None) for name in names)
         for run, run_input in zip(runs, inputs):
             run.handlers = [*ours, *run.handlers]
@@ -352,6 +354,29 @@ def _start_model_runs(ours: list[Any], runs: Any, event: str, args: tuple, kwarg
                 )
 
     _contain(start, site="langchain.start_model_runs")
+
+
+# What a model class for LangChain implements. It makes its provider requests in these.
+_MODEL_METHODS = {
+    *("_generate", "_agenerate", "_stream", "_astream", "_call", "_acall"),
+    *("_stream_chat_model_events", "_astream_chat_model_events"),
+}
+
+
+def _model_is_asking() -> bool:
+    """Whether a LangChain model makes the current call, and not the app: its callback, or
+    its code between the pieces of a streamed answer, where the model's method is suspended."""
+    try:
+        from langchain_core.language_models import BaseLanguageModel
+
+        frame: Any = sys._getframe(1)
+        while frame is not None and frame.f_globals.get("__name__") != "langchain_core.callbacks.manager":
+            if frame.f_code.co_name in _MODEL_METHODS and isinstance(frame.f_locals.get("self"), BaseLanguageModel):
+                return True
+            frame = frame.f_back
+    except Exception:  # noqa: BLE001 — never fail the host's call
+        pass
+    return False
 
 
 def _wrap_chat_runs() -> None:
@@ -1173,7 +1198,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         from struct_sdk.core import suppress_genai_token
         enrich_token = None
         try:
-            enrich_token = suppress_genai_token()
+            enrich_token = suppress_genai_token(call=kwargs.get("struct_owned_call"))
         except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
             enrich_token = None
 
@@ -1211,11 +1236,11 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         )
 
     def on_llm_new_token(self, token: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        """The provider is answering, so its request was made. The app's own code runs between
-        the pieces of a streamed answer, in this context: a model call it makes is its own."""
+        """From here on the app's own code can run in this context too: in its callbacks, and
+        between the pieces of a streamed answer. A model call it makes is its own."""
         run = self._runs.get(str(run_id))
         if run is not None and run.enrich_token is not None:
-            run.enrich_token.call.open = False
+            run.enrich_token.call.framework_is_asking = _model_is_asking
 
     def on_stream_event(self, event: Any, *, run_id: UUID, **kwargs: Any) -> None:
         self.on_llm_new_token(event, run_id=run_id)

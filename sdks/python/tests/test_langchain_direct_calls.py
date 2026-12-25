@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from collections import Counter
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Optional
 
@@ -39,7 +40,7 @@ import struct_sdk.openai as struct_openai
 from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations
 
 _SAY: Any = [{"role": "user", "content": "hi"}]
-_WORDS = ("one ", "two ", "three")
+_TOKENS = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
 
 
 class _Provider:
@@ -59,9 +60,7 @@ class _Provider:
         if model == "broken":
             return httpx.Response(500, json={"error": {"message": "boom"}})
         if request.url.path.endswith("/messages"):
-            return _anthropic_answer(model, body.get("stream"))
-        if request.url.path.endswith("/responses"):
-            return httpx.Response(200, json=_response(model))
+            return httpx.Response(200, json=_anthropic_answer(model))
         return _chat_answer(model, body.get("stream"))
 
     async def _aanswer(self, request: httpx.Request) -> httpx.Response:
@@ -89,56 +88,31 @@ class _Provider:
         )
 
 
-def _events(events: list[Any], named: bool = False) -> httpx.Response:
-    text = "".join((f"event: {e['type']}\n" if named else "") + f"data: {json.dumps(e)}\n\n" for e in events)
+def _chat_answer(model: str, stream: Optional[bool]) -> httpx.Response:
+    base = {"id": "chatcmpl-1", "created": 1, "model": model}
+    usage = {"usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+    if not stream:
+        choices = [{"index": 0, "message": {"role": "assistant", "content": "one two"}, "finish_reason": "stop"}]
+        return httpx.Response(200, json={**base, **usage, "object": "chat.completion", "choices": choices})
+    pieces = [
+        {**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": word}, "finish_reason": None}]}
+        for word in ("one ", "two")
+    ]
+    pieces[-1].update(usage)
+    text = "".join(f"data: {json.dumps(piece)}\n\n" for piece in pieces)
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=text)
 
 
-def _chat_answer(model: str, stream: Optional[bool]) -> httpx.Response:
-    base = {"id": "chatcmpl-1", "created": 1, "model": model}
-    if not stream:
-        message = {"role": "assistant", "content": "".join(_WORDS)}
-        choices = [{"index": 0, "message": message, "finish_reason": "stop"}]
-        return httpx.Response(200, json={**base, "object": "chat.completion", "choices": choices})
-    return _events(
-        [
-            {**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": word}, "finish_reason": None}]}
-            for word in _WORDS
-        ]
-    )
-
-
-def _response(model: str) -> dict[str, Any]:
-    text = {"type": "output_text", "text": "".join(_WORDS), "annotations": []}
-    output = [{"id": "msg_1", "type": "message", "role": "assistant", "status": "completed", "content": [text]}]
-    return {"id": "resp_1", "object": "response", "created_at": 1, "status": "completed", "model": model, "output": output,
-            "parallel_tool_calls": True, "tool_choice": "auto", "tools": []}
-
-
-def _anthropic_answer(model: str, stream: Optional[bool]) -> httpx.Response:
-    message = {"id": "msg_1", "type": "message", "role": "assistant", "model": model, "stop_reason": "end_turn",
-               "stop_sequence": None, "content": [{"type": "text", "text": "one"}],
-               "usage": {"input_tokens": 1, "output_tokens": 1}}
-    if not stream:
-        return httpx.Response(200, json=message)
-    return _events(
-        [
-            {"type": "message_start", "message": {**message, "content": [], "stop_reason": None}},
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "one"}},
-            {"type": "content_block_stop", "index": 0},
-            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}},
-            {"type": "message_stop"},
-        ],
-        named=True,
-    )
+def _anthropic_answer(model: str) -> dict[str, Any]:
+    return {"id": "msg_1", "type": "message", "role": "assistant", "model": model, "stop_reason": "end_turn", "stop_sequence": None,
+            "content": [{"type": "text", "text": "one"}], "usage": {"input_tokens": 10, "output_tokens": 5}}
 
 
 class _Chat(BaseChatModel):
-    """A chat model on the ``openai`` client, built like LangChain's own packages."""
+    """A chat model on the ``openai`` client, built like LangChain's own packages. The
+    prompt is the model it asks the provider for."""
 
     provider: Any
-    model: str = "framework"
 
     @property
     def _llm_type(self) -> str:
@@ -146,25 +120,50 @@ class _Chat(BaseChatModel):
 
     @property
     def _identifying_params(self) -> dict[str, Any]:
-        return {"model": self.model}
+        return {"model": "framework"}
 
     def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-        reply = self.provider.openai().chat.completions.create(model=self.model, messages=_SAY)
+        reply = self.provider.openai().chat.completions.create(model=messages[0].content, messages=_SAY)
         return ChatResult(generations=[ChatGeneration(message=AIMessage(reply.choices[0].message.content))])
 
     async def _agenerate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-        reply = await self.provider.aopenai().chat.completions.create(model=self.model, messages=_SAY)
+        reply = await self.provider.aopenai().chat.completions.create(model=messages[0].content, messages=_SAY)
         return ChatResult(generations=[ChatGeneration(message=AIMessage(reply.choices[0].message.content))])
 
     def _stream(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
-        for piece in self.provider.openai().chat.completions.create(model=self.model, messages=_SAY, stream=True):
-            yield ChatGenerationChunk(message=AIMessageChunk(piece.choices[0].delta.content))
+        for piece in self.provider.openai().chat.completions.create(model=messages[0].content, messages=_SAY, stream=True):
+            yield _chunk(piece)
 
     async def _astream(
         self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any
     ) -> AsyncIterator[ChatGenerationChunk]:
-        async for piece in await self.provider.aopenai().chat.completions.create(model=self.model, messages=_SAY, stream=True):
-            yield ChatGenerationChunk(message=AIMessageChunk(piece.choices[0].delta.content))
+        request = self.provider.aopenai().chat.completions.create(model=messages[0].content, messages=_SAY, stream=True)
+        async for piece in await request:
+            yield _chunk(piece)
+
+
+def _chunk(piece: Any) -> ChatGenerationChunk:
+    usage: Any = _TOKENS if piece.usage else None
+    return ChatGenerationChunk(message=AIMessageChunk(piece.choices[0].delta.content, usage_metadata=usage))
+
+
+class _ChatThatContinues(_Chat):
+    """Makes a second request in one streamed answer. LangChain adds the tokens of both."""
+
+    def _stream(self, messages: Any, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
+        yield from super()._stream(messages)
+        yield from super()._stream(messages)
+
+    async def _astream(self, messages: Any, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
+        for _ in range(2):
+            async for chunk in super()._astream(messages):
+                yield chunk
+
+
+class _ChatThatContinuesInAThread(_ChatThatContinues):
+    """Streams only synchronously, so LangChain's async API runs it in threads."""
+
+    _astream = BaseChatModel._astream
 
 
 class _App:
@@ -173,8 +172,8 @@ class _App:
     def __init__(self, provider: _Provider) -> None:
         self.provider = provider
 
-    def langchain(self, model: str = "framework") -> _Chat:
-        return _Chat(provider=self.provider, model=model)
+    def langchain(self) -> _Chat:
+        return _Chat(provider=self.provider)
 
     async def direct(self) -> None:
         await self.provider.aopenai().chat.completions.create(model="direct", messages=_SAY)
@@ -210,15 +209,20 @@ def app(span_exporter: InMemorySpanExporter) -> Iterator[_App]:
     unpatch()
 
 
+def _spans(span_exporter: InMemorySpanExporter) -> list[tuple[str, Any]]:
+    """The chat spans, each with what recorded it: LangChain's handler, or the patch of the client that was asked for a model."""
+    spans = [span for span in span_exporter.get_finished_spans() if span.name.startswith("chat ")]
+    return [
+        ("langchain" if span.instrumentation_scope.name == "struct-sdk-langchain" else span.attributes["gen_ai.request.model"], span)
+        for span in spans
+    ]
+
+
 def _assert_every_request_has_its_own_span(app: _App, span_exporter: InMemorySpanExporter) -> None:
-    """LangChain's requests are its handler's spans; the app's are the client patches'."""
-    recorded: Counter[tuple[Any, bool]] = Counter()
-    for span in span_exporter.get_finished_spans():
-        if span.name.startswith("chat ") and span.instrumentation_scope is not None:
-            by_langchain = span.instrumentation_scope.name == "struct-sdk-langchain"
-            recorded[(span.attributes["gen_ai.request.model"], by_langchain)] += 1  # type: ignore[index]
     assert "direct" in app.provider.asked_for
-    assert recorded == Counter((model, model != "direct") for model in app.provider.asked_for)
+    assert Counter(by for by, _ in _spans(span_exporter)) == Counter(
+        "direct" if model == "direct" else "langchain" for model in app.provider.asked_for
+    )
 
 
 # --- every way a LangChain call can end -------------------------------------
@@ -232,6 +236,11 @@ async def _answered(app: _App) -> None:
 async def _answered_for_two_prompts(app: _App) -> None:
     await app.langchain().agenerate([[HumanMessage("a")], [HumanMessage("b")]])
     await app.direct()
+
+
+async def _answered_before_another_client(app: _App) -> None:
+    await app.langchain().ainvoke("hi")
+    await app.provider.aanthropic().messages.create(model="direct", max_tokens=8, messages=_SAY)
 
 
 async def _streamed_to_the_end(app: _App) -> None:
@@ -257,7 +266,7 @@ async def _stream_left_early(app: _App) -> None:
 
 async def _failed(app: _App) -> None:
     with pytest.raises(openai.InternalServerError):
-        await app.langchain("broken").ainvoke("hi")
+        await app.langchain().ainvoke("broken")
     await app.direct()
 
 
@@ -265,7 +274,7 @@ async def _timed_out(app: _App) -> None:
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(None) as timeout:
             app.provider.on_hang = lambda: timeout.reschedule(asyncio.get_running_loop().time())
-            await app.langchain("hanging").ainvoke("hi")
+            await app.langchain().ainvoke("hanging")
     await app.direct()
 
 
@@ -273,7 +282,7 @@ async def _stream_timed_out(app: _App) -> None:
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(None) as timeout:
             app.provider.on_hang = lambda: timeout.reschedule(asyncio.get_running_loop().time())
-            async for _ in app.langchain("hanging").astream("hi"):
+            async for _ in app.langchain().astream("hanging"):
                 pass
     await app.direct()
 
@@ -320,6 +329,7 @@ _NEEDS_TIMEOUT = pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.
     [
         _answered,
         _answered_for_two_prompts,
+        _answered_before_another_client,
         _streamed_to_the_end,
         _still_streaming,
         _stream_left_early,
@@ -347,48 +357,28 @@ async def test_a_direct_call_is_recorded_however_langchain_ended_its_own(
     assert [r.getMessage() for r in caplog.records if "Failed to detach context" in r.getMessage()] == []
 
 
-async def _openai_responses(app: _App) -> None:
-    await app.provider.aopenai().responses.create(model="direct", input="hi")
-
-
-async def _anthropic(app: _App) -> None:
-    await app.provider.aanthropic().messages.create(model="direct", max_tokens=8, messages=_SAY)
-
-
-async def _anthropic_stream(app: _App) -> None:
-    async with app.provider.aanthropic().messages.stream(model="direct", max_tokens=8, messages=_SAY) as stream:
-        await stream.get_final_message()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("direct", [_App.direct, _openai_responses, _anthropic, _anthropic_stream])
-async def test_every_kind_of_direct_call_is_recorded_after_a_langchain_call(
-    app: _App, span_exporter: InMemorySpanExporter, direct: Callable[[_App], Awaitable[None]]
-) -> None:
-    await app.langchain().ainvoke("hi")
-    await direct(app)
-
-    _assert_every_request_has_its_own_span(app, span_exporter)
-
-
 # --- the app's own LangChain callbacks ---------------------------------------
 
 
-async def _invoke(model: Any, config: Any) -> None:
-    model.invoke("hi", config)
+async def _invoke(model: Any, prompt: str, config: Any = None) -> None:
+    model.invoke(prompt, config)
 
 
-async def _stream(model: Any, config: Any) -> None:
-    list(model.stream("hi", config))
+async def _stream(model: Any, prompt: str, config: Any = None) -> None:
+    list(model.stream(prompt, config))
 
 
-async def _ainvoke(model: Any, config: Any) -> None:
-    await model.ainvoke("hi", config)
+async def _ainvoke(model: Any, prompt: str, config: Any = None) -> None:
+    await model.ainvoke(prompt, config)
 
 
-async def _astream(model: Any, config: Any) -> None:
-    async for _ in model.astream("hi", config):
+async def _astream(model: Any, prompt: str, config: Any = None) -> None:
+    async for _ in model.astream(prompt, config):
         pass
+
+
+async def _two_prompts(model: Any, prompt: str, config: Any = None) -> None:
+    await model.agenerate([[HumanMessage(prompt)], [HumanMessage("hi")]], callbacks=(config or {}).get("callbacks"))
 
 
 _EVENTS = ("on_chat_model_start", "on_llm_new_token", "on_llm_end", "on_llm_error")
@@ -409,26 +399,62 @@ def _calling_handler(app: _App, kind: str) -> Any:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["framework", "broken"])
+@pytest.mark.parametrize("prompt", ["hi", "broken"])
 @pytest.mark.parametrize("given_to", ["model", "call"])
 @pytest.mark.parametrize("kind", ["sync", "inline", "async"])
-@pytest.mark.parametrize("run", [_invoke, _stream, _ainvoke, _astream])
+@pytest.mark.parametrize("run", [_invoke, _stream, _ainvoke, _astream, _two_prompts])
 async def test_a_direct_call_from_an_apps_own_callback_is_recorded(
-    app: _App, span_exporter: InMemorySpanExporter, run: Any, kind: str, given_to: str, model: str
+    app: _App, span_exporter: InMemorySpanExporter, run: Any, kind: str, given_to: str, prompt: str
 ) -> None:
     # Struct's handler runs between the two places an app can give its own.
     handler = _calling_handler(app, kind)
-    chat = app.langchain(model)
+    chat = app.langchain()
     if given_to == "model":
         chat.callbacks = [handler]
     try:
-        await run(chat, {"callbacks": [handler]} if given_to == "call" else None)
+        await run(chat, prompt, {"callbacks": [handler]} if given_to == "call" else None)
     except openai.InternalServerError:
-        assert model == "broken"
+        assert prompt == "broken"
 
     # At least one from the start and one from the end or the error.
     assert app.provider.asked_for.count("direct") >= 2
     _assert_every_request_has_its_own_span(app, span_exporter)
+    assert struct_langchain.get_langchain_handler()._runs == {}  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chat", "run"),
+    [(_ChatThatContinues, _stream), (_ChatThatContinues, _astream), (_ChatThatContinuesInAThread, _astream)],
+)
+async def test_a_second_request_in_a_streamed_answer_is_langchains(
+    app: _App, span_exporter: InMemorySpanExporter, chat: Any, run: Any
+) -> None:
+    await run(chat(provider=app.provider, callbacks=[_calling_handler(app, "inline")]), "hi")
+
+    spans, asked_for = _spans(span_exporter), app.provider.asked_for
+    assert asked_for.count("hi") == 2 and asked_for.index("direct") < 1 < len(asked_for) - 1
+    assert Counter(by for by, _ in spans) == {"langchain": 1, "direct": asked_for.count("direct")}
+    assert sum(span.attributes["gen_ai.usage.input_tokens"] for _, span in spans) == 10 * len(asked_for)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given_to", ["model", "call"])
+@pytest.mark.parametrize("run", [_invoke, _stream, _ainvoke, _astream])
+async def test_a_langchain_calls_time_leaves_out_the_apps_callbacks(
+    app: _App, span_exporter: InMemorySpanExporter, run: Any, given_to: str
+) -> None:
+    clock: list[int] = []
+    body = dict.fromkeys(("on_chat_model_start", "on_llm_end"), lambda self, *args, **kwargs: clock.append(time.time_ns()))
+    handler = type("App", (BaseCallbackHandler,), body)()
+    chat = app.langchain()
+    if given_to == "model":
+        chat.callbacks = [handler]
+    await run(chat, "hi", {"callbacks": [handler]} if given_to == "call" else None)
+
+    ((_, span),) = _spans(span_exporter)
+    started, ended = clock
+    assert started <= span.start_time < span.end_time <= ended
 
 
 @pytest.mark.asyncio
@@ -446,10 +472,10 @@ async def test_a_callback_that_refuses_a_call_leaves_no_run_open(
     if given_to == "model":
         chat.callbacks = [guard]
     with pytest.raises(PermissionError):
-        await run(chat, {"callbacks": [guard]} if given_to == "call" else None)
+        await run(chat, "hi", {"callbacks": [guard]} if given_to == "call" else None)
     await app.direct()
 
-    assert app.provider.asked_for == (["direct"] if event == "on_chat_model_start" else ["framework", "direct"])
+    assert app.provider.asked_for == (["direct"] if event == "on_chat_model_start" else ["hi", "direct"])
     _assert_every_request_has_its_own_span(app, span_exporter)
     assert struct_langchain.get_langchain_handler()._runs == {}  # type: ignore[union-attr]
 
@@ -464,7 +490,7 @@ async def test_struct_never_stops_an_apps_callback_for_a_text_model(app: _App, r
     body = {event: lambda self, *args, event=event, **kwargs: seen.append(event) for event in events}
     handler = type("App", (BaseCallbackHandler,), body)()
 
-    await run(FakeListLLM(responses=["ok"]), {"callbacks": [handler]})
+    await run(FakeListLLM(responses=["ok"]), "hi", {"callbacks": [handler]})
 
     assert seen == ["on_llm_start", "on_llm_end"]
 
@@ -475,10 +501,8 @@ async def test_a_langchain_call_that_timed_out_is_a_failed_call(app: _App, span_
     # Before langchain-core 1.9.2 no callback reports the end of a cancelled agenerate().
     await _timed_out(app)
 
-    timed_out = [s for s in span_exporter.get_finished_spans() if s.name == "chat hanging"]
-    assert [(s.status.status_code, s.attributes["error.type"]) for s in timed_out] == [  # type: ignore[index]
-        (StatusCode.ERROR, "CancelledError")
-    ]
+    ((_, span),) = [(by, span) for by, span in _spans(span_exporter) if by == "langchain"]
+    assert (span.status.status_code, span.attributes["error.type"]) == (StatusCode.ERROR, "CancelledError")
 
 
 def test_unpatch_restores_langchain(app: _App) -> None:

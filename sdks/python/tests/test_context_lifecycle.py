@@ -12,6 +12,7 @@ No network: all OTel providers are in-memory.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import threading
 from typing import Any, Sequence
@@ -191,40 +192,21 @@ async def test_suppress_genai_detach_on_foreign_task_is_clean(
 
 @pytest.mark.asyncio
 async def test_a_framework_call_stops_owning_model_calls_when_it_ends_on_any_task() -> None:
-    """Both the task that made the call and a task it started meanwhile keep the
-    context the call was made in. The call's end counts in both, and an enclosing
-    framework's own call still owns what is under it."""
+    """The task that made the call and a task it started meanwhile keep the context the
+    call was made in. The call's end counts in both, and an enclosing framework's own
+    call still owns what is under it."""
     from struct_sdk.core import is_genai_suppressed, reset_genai, suppress_genai_token
 
-    async def on_another_task(function: Any, *args: Any) -> Any:
-        async def run() -> Any:
-            return function(*args)
+    outer, inner = suppress_genai_token(), suppress_genai_token()
+    started_meanwhile = contextvars.copy_context()
 
-        return await asyncio.create_task(run())
+    async def end(call: Any) -> None:
+        reset_genai(call)
 
-    outer = suppress_genai_token()
-    inner = suppress_genai_token()
-    checks: asyncio.Queue[None] = asyncio.Queue()
-    seen: asyncio.Queue[bool] = asyncio.Queue()
-
-    async def started_meanwhile() -> None:
-        while True:
-            await checks.get()
-            seen.put_nowait(is_genai_suppressed())
-
-    async def suppressed_here_and_there() -> tuple[bool, bool]:
-        checks.put_nowait(None)
-        return is_genai_suppressed(), await seen.get()
-
-    task = asyncio.create_task(started_meanwhile())
-    try:
-        assert await suppressed_here_and_there() == (True, True)
-        await on_another_task(reset_genai, inner)
-        assert await suppressed_here_and_there() == (True, True)
-        await on_another_task(reset_genai, outer)
-        assert await suppressed_here_and_there() == (False, False)
-    finally:
-        task.cancel()
+    for call, still_owned in ((None, True), (inner, True), (outer, False)):
+        await asyncio.create_task(end(call))
+        assert is_genai_suppressed() is still_owned
+        assert started_meanwhile.run(is_genai_suppressed) is still_owned
 
 
 @pytest.mark.parametrize("oversized", [False, True])

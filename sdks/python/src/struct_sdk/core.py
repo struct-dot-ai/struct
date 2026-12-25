@@ -301,12 +301,16 @@ _PROVIDER_STAMP_OWNED_KEY = _otel_context.create_key("struct_provider_stamp_owne
 
 class _OwnedCall:
     """A model call that a framework owns until ``open`` is cleared. The contexts copied
-    meanwhile share it, so clearing it on any task or thread counts in all of them."""
+    meanwhile share it, so clearing it on any task or thread counts in all of them.
 
-    __slots__ = ("open",)
+    ``framework_is_asking`` is set once the app's own code can run in them too, such as
+    between the pieces of a streamed answer. It tells the framework's requests from the app's."""
+
+    __slots__ = ("open", "framework_is_asking")
 
     def __init__(self) -> None:
         self.open = True
+        self.framework_is_asking: Optional[Callable[[], bool]] = None
 
 
 class _AttachedCall(NamedTuple):
@@ -319,7 +323,7 @@ class _AttachedCall(NamedTuple):
 
 def _open_calls(context: _OtelContext) -> tuple[_OwnedCall, ...]:
     calls: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY, context) or ()
-    return tuple(call for call in calls if call.open)
+    return tuple(c for c in calls if c.open and (c.framework_is_asking is None or c.framework_is_asking()))
 
 
 def is_genai_suppressed() -> bool:
@@ -329,20 +333,22 @@ def is_genai_suppressed() -> bool:
     return bool(_open_calls(_otel_context.get_current()))
 
 
-def attach_owned_call(context: _OtelContext) -> _AttachedCall:
+def attach_owned_call(context: _OtelContext, call: Optional[_OwnedCall] = None) -> _AttachedCall:
     """Attach ``context`` with one more call that a framework owns."""
-    task, call = _current_task_or_none(), _OwnedCall()
+    task, call = _current_task_or_none(), call or _OwnedCall()
     context = _otel_context.set_value(_GENAI_SUPPRESS_KEY, (*_open_calls(context), call), context)
     return _AttachedCall(_otel_context.attach(context), task, call)
 
 
-def suppress_genai_token(*, owns_provider_stamp: bool = False) -> _AttachedCall:
+def suppress_genai_token(
+    *, owns_provider_stamp: bool = False, call: Optional[_OwnedCall] = None
+) -> _AttachedCall:
     """Attach the suppression key to the current OTel context. The result MUST be
     passed to ``reset_genai()`` when the framework's call ends."""
     context = _otel_context.get_current()
     if owns_provider_stamp:
         context = _otel_context.set_value(_PROVIDER_STAMP_OWNED_KEY, True, context)
-    return attach_owned_call(context)
+    return attach_owned_call(context, call)
 
 
 def reset_genai(attached: Optional[_AttachedCall]) -> None:

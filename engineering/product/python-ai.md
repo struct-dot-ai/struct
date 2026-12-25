@@ -73,9 +73,15 @@ Verified by: [test_provider_detection.py](../../sdks/python/tests/test_provider_
 Prefer the enclosing manual agent, then LangChain, then direct provider instrumentation. Attach
 children to the existing owner so a single invocation yields one span at each level.
 
+A LangChain model's span covers every provider request the model makes, and leaves out the time of
+the application's callbacks at its start and end. A request the application makes meanwhile, from a
+callback or between the pieces of a streamed answer, has its own span.
+
 See the tests `test_struct_agent_wrap_yields_single_invoke_agent`,
-`test_a_direct_call_is_recorded_however_langchain_ended_its_own` and
-`test_a_direct_call_from_an_apps_own_callback_is_recorded`.
+`test_a_direct_call_is_recorded_however_langchain_ended_its_own`,
+`test_a_direct_call_from_an_apps_own_callback_is_recorded`,
+`test_a_second_request_in_a_streamed_answer_is_langchains` and
+`test_a_langchain_calls_time_leaves_out_the_apps_callbacks`.
 
 Verified by: [test_langchain.py](../../sdks/python/tests/test_langchain.py)
 

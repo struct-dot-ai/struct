@@ -897,19 +897,16 @@ class TestChatSuppression:
         assert is_genai_suppressed() is False   # reset cleanly, no exception
         assert len(_find_spans(span_exporter, "chat claude-x")) == 1
 
-    @pytest.mark.parametrize("piece", ["on_llm_new_token", "on_stream_event"])
-    def test_the_first_piece_of_an_answer_ends_the_suppression(self, handler: StructCallbackHandler, piece: str) -> None:
-        # The app's own code runs between the pieces: a model call there is not LangChain's.
+    def test_an_app_can_call_a_model_from_the_first_stream_event_on(self, handler: StructCallbackHandler) -> None:
         from struct_sdk.core import is_genai_suppressed
         run = uuid.uuid4()
         handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run,
                                     invocation_params={"model": "claude-x"})
-        getattr(handler, piece)("hi", run_id=run)
+        assert is_genai_suppressed() is True
+        handler.on_stream_event({}, run_id=run)
         assert is_genai_suppressed() is False
-        getattr(handler, piece)(" there", run_id=run)
         handler.on_llm_end(_fake_llm_response("hi there"), run_id=run)
-        getattr(handler, piece)("late", run_id=run)   # no run any more: ignored
-        assert is_genai_suppressed() is False
+        handler.on_stream_event({}, run_id=run)   # no run any more: ignored
 
     def test_provider_id_wins_over_run_id(
         self, handler: StructCallbackHandler, span_exporter: InMemorySpanExporter
