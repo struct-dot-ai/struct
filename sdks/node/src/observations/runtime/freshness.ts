@@ -62,16 +62,11 @@ export class Freshness {
     }
   }
 
-  /** A poll succeeded on another thread, at these milliseconds of the same clocks, which wrap at 2^32. */
+  /** A poll succeeded on another thread at these times of the same clocks. Both are checked at once: that may be long ago. */
   renewAt(wallAt: number, monotonicAt: number): void {
-    try {
-      const wall = this.clocks.wall(), monotonic = this.clocks.monotonic();
-      this.wallAt = this.wallSeen = wall - (((wall | 0) - wallAt) | 0);
-      // Without the fraction of a millisecond that the poll's time lost too: never later than it was.
-      this.monotonicAt = saved.floor(monotonic) - (((monotonic | 0) - monotonicAt) | 0);
-    } catch {
-      this.wallAt = undefined;
-    }
+    this.wallAt = this.wallSeen = wallAt;
+    this.monotonicAt = monotonicAt;
+    this.fresh();
   }
 
   expire(): void {

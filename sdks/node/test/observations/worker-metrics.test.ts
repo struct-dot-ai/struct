@@ -13,7 +13,7 @@ import { FLOAT, INT, STRING } from '../../src/observations/runtime/core/values.j
 import { type Block, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
 import { type Measured, MetricWriter, readMetrics } from '../../src/observations/runtime/worker-metrics.js';
 import { type Defined, nothingDefined, RecordReader, RecordWriter } from '../../src/observations/runtime/worker-records.js';
-import { BLOCK_BYTES, CONTROL_BYTES, MAX_BLOCKS } from '../../src/observations/worker-threads.js';
+import { BLOCK_BYTES, CONTROL_BYTES, ENDED, MAX_BLOCKS } from '../../src/observations/worker-threads.js';
 import { cleanupHarness, compile, configPackage, decodeAll, workerCode } from './runtime-harness.js';
 
 afterAll(cleanupHarness);
@@ -107,7 +107,7 @@ function worker(memory: WorkerMemory, thread: number, redaction?: string[]) {
 }
 function take(main: Core, block: Block): void {
   const target = {
-    hasRoom: () => true, offer: () => undefined, module: () => undefined,
+    hasRoom: () => true, knows: () => true, offer: () => undefined, module: () => undefined,
     lose: (entry: Entry | undefined, reason: string, count: number) => main.loseWorkers(entry, reason, count),
     refuse: (reason: string, count: number, id: Uint8Array | undefined) => main.refuseWorkers(reason, count, id),
     measure: (measured: Measured) => main.measureWorkers(measured),
@@ -173,6 +173,14 @@ describe('metrics from worker threads', () => {
     threads[0].call([2n ** 62n + 1n, 0, '', true], 8000, 0);
     take(main.core, threads[0].block);
     expect(latest(9000)).toEqual({ gauge: '4611686018427387905' });
+    // Values from before that one don't count as series of the next interval.
+    for (let i = 0; i < 2000; i++) {
+      threads[1].call([6, 0, '', true], 7000, 0);
+      take(main.core, threads[1].block);
+      if (i === 0) expect(latest(9500)).toEqual({ gauge: '4611686018427387905' });
+    }
+    main.call([7, 0, '', true], 10_000, 0);
+    expect(latest(11_000)).toEqual({ gauge: '7' });
   });
 
   it('add integers exactly, and as one thread does once they leave 64 bits', () => {
@@ -239,6 +247,29 @@ describe('metrics from worker threads', () => {
     expect(main.health().refused).toEqual({ metric_unregistered: 3 * 10 });
   });
 
+  it('are never added twice when an error ends the reading', () => {
+    const block = new WorkerMemory(buffers()).claim(1)!, writer = new MetricWriter(block), read: string[] = [];
+    for (const job of ['a', 'b', 'c']) writer.add(action(0, [STRING], false), 1, [job], 1000);
+    const target = { knows: () => true, measure: ({ key }: Measured) => { if (read.push(key) === 2) throw new Error('out of stack'); }, refuse: () => undefined };
+    expect(() => readMetrics(block, target)).toThrow('out of stack');
+    readMetrics(block, target);
+    expect(read).toEqual(['s1:a', 's1:b']);
+  });
+
+  it('wait until the main thread knows them, also those that the worker adds as that looks', () => {
+    const block = new WorkerMemory(buffers()).claim(1)!, writer = new MetricWriter(block), read: string[] = [];
+    let known = 0, jobs = 0;
+    const next = () => writer.add(action(0, [STRING], false), 1, ['job ' + ++jobs], 1000);
+    // Whenever the main thread knows all, the worker adds the next one.
+    const knows = (_: Block, measured: readonly Measured[]) => measured.every(({ key }) => Number(key.at(-1)) <= known) && next();
+    const target = { knows, measure: ({ key }: Measured) => read.push(key), refuse: () => undefined };
+    next();
+    for (; known <= 3; known++) {
+      readMetrics(block, target);
+      expect(read).toEqual(['s5:job 1', 's5:job 2', 's5:job 3'].slice(0, known));
+    }
+  });
+
   it('stay whole when the app runs out of stack in the middle of a measurement', () => {
     const block = new WorkerMemory(buffers()).claim(1)!, writer = new MetricWriter(block);
     const calls = action(0, [STRING], false);
@@ -253,7 +284,7 @@ describe('metrics from worker threads', () => {
     dive();
     expect(added).toBeLessThan(tried);
     const keys = new Set<string>();
-    readMetrics(block, { measure: ({ key, value }) => { keys.add(key); counted += value as number; }, refuse: (reason) => { throw new Error(reason); } });
+    readMetrics(block, { knows: () => true, measure: ({ key, value }) => { keys.add(key); counted += value as number; }, refuse: (reason) => { throw new Error(reason); } });
     expect(counted).toBeGreaterThanOrEqual(added);
     expect(keys.size).toBe(counted);
   });
@@ -283,6 +314,7 @@ describe('metrics from worker threads', () => {
       if (shared.size === 0) return;
       reads++;
       readMetrics(shared.block(0), {
+        knows: () => true,
         measure({ count, first, last, value, histogram, key }: Measured) {
           expect(first).toBeLessThanOrEqual(last);
           keys.add(key);
@@ -302,7 +334,7 @@ describe('metrics from worker threads', () => {
     }
     await thread.terminate();
     const block = shared.block(0);
-    Atomics.store(new Int32Array(both.shared, CONTROL_BYTES, 3), 2, 1);
+    Atomics.store(new Int32Array(both.shared, CONTROL_BYTES), ENDED, 1);
     expect(block.ended).toBe(true);
     read();
     const last = Atomics.load(done, 0);

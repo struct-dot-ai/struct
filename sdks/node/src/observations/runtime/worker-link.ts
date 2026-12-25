@@ -23,7 +23,7 @@ const LOAD_ATTEMPTS = 10;
 // Saved here for the reason `worker-memory.ts` gives.
 const { apply } = Reflect;
 const { isArray } = Array;
-const { ceil, max } = Math;
+const { max } = Math;
 /** Only ever given a string, so no `toJSON` runs. */
 const quote = JSON.stringify as (text: string) => string;
 const { encode } = TextEncoder.prototype;
@@ -32,6 +32,12 @@ const { set } = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
 const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get as (this: Uint8Array) => number;
 const Bytes = Uint8Array;
 
+/** A module's functions that one message names: those from `from` on. */
+interface Part {
+  record: ModuleRecord;
+  from: number;
+}
+
 export class WorkerLink {
   readonly memory: WorkerMemory;
   /** The capture code, from the first call that needs it until it failed. */
@@ -39,16 +45,19 @@ export class WorkerLink {
   /** Held from the first guarded module on. Undefined for good when no block was free then. */
   private block: Block | undefined;
   private claimed = false;
-  /** The modules that registered, in order, and how far the main thread was told of them. */
+  /** The modules that registered, in order. */
   private readonly records = { __proto__: null } as unknown as Record<number, ModuleRecord>;
   private count = 0;
-  private told = 0;
-  private part = 0;
+  /** What the main thread is yet to be told of, from `next` to `end`. */
+  private readonly untold = { __proto__: null } as unknown as Record<number, Part>;
+  private next = 0;
+  private end = 0;
   private readonly byId = { __proto__: null } as unknown as Record<string, ModuleRecord | undefined>;
   private failures = 0;
 
   constructor(readonly threads: Threads, private readonly thread: number = threadId) {
     this.memory = new WorkerMemory(threads);
+    threads.wake = () => this.block?.wake();
   }
 
   /** A transformed module registers (its header's call). Undefined leaves its guards dormant. */
@@ -76,7 +85,9 @@ export class WorkerLink {
       };
       this.byId[id] = record;
       this.records[this.count++] = record;
-      block.announce(max(1, ceil(max(module.sites.length, module.skipped.length) / MODULE_PART)));
+      const functions = max(1, module.sites.length, module.skipped.length), before = this.end;
+      for (let from = 0; from < functions; from += MODULE_PART) this.untold[this.end++] = { record, from };
+      block.announce(this.end - before);
       this.tell();
       this.runtime?.add(record);
       return record;
@@ -92,7 +103,7 @@ export class WorkerLink {
 
   private enter(record: ModuleRecord, slots: Int32Array, index: number, self: unknown, args: unknown[]): number {
     try {
-      this.tell();
+      this.tell(record, index);
       const { memory, threads } = this;
       if (this.runtime === undefined) {
         const version = memory.version();
@@ -121,21 +132,31 @@ export class WorkerLink {
     }
   }
 
-  /** Tells the main thread of the modules it doesn't know of yet, as far as there is room. */
-  private tell(): void {
-    const block = this.block as Block;
-    for (; this.told < this.count; this.told++, this.part = 0) {
-      // This worker's struct.init() turned Observations off: what it loads isn't captured.
-      if (this.threads.own?.off === true) return;
-      const record = this.records[this.told];
-      do {
-        if (block.pending() > RING_BYTES / 2) return this.memory.callMain();
-        const message = moduleMessage(record, this.part), size = apply(viewLength, message, []);
-        // One that never fits is left out.
-        if (size > RING_BYTES - SPARE_BYTES) block.announce(-1);
-        else if (!block.write(message, size, SPARE_BYTES)) return this.memory.callMain();
-        this.part += MODULE_PART;
-      } while (this.part < record.sites.length || this.part < record.skipped.length);
+  /**
+   * Tells the main thread of the functions it doesn't know yet, as far as there is room. The one that is
+   * called goes first, with its part of the file: what it measures waits for that, and a worker with a
+   * short job may never call another.
+   */
+  private tell(called?: ModuleRecord, index = 0): void {
+    const { memory, threads, untold } = this, block = this.block as Block;
+    // This worker's struct.init() turned Observations off: what it loads isn't captured.
+    if (threads.own?.off === true) return;
+    let most = RING_BYTES / 2;
+    for (let i = this.next; called !== undefined && i < this.end; i++) {
+      const part = untold[i];
+      if (part.record !== called || part.from !== index - (index % MODULE_PART)) continue;
+      untold[i] = untold[this.next];
+      untold[this.next] = part;
+      most = (RING_BYTES / 4) * 3;
+      break;
+    }
+    for (; this.next < this.end; most = RING_BYTES / 2) {
+      if (block.pending() > most) return memory.callMain();
+      const message = moduleMessage(untold[this.next]), size = apply(viewLength, message, []);
+      // One that never fits is left out.
+      if (size > RING_BYTES - SPARE_BYTES) block.announce(-1);
+      else if (!block.write(message, size, SPARE_BYTES)) return memory.callMain();
+      delete untold[this.next++];
     }
   }
 }
@@ -162,9 +183,9 @@ function listing(module: Pick<ModuleRecord, 'file' | 'sites' | 'skipped'>, from:
 }
 
 /** The part's number, the length of the module's ID, the ID and the listing. */
-function moduleMessage(record: ModuleRecord, part: number): Uint8Array {
+function moduleMessage({ record, from }: Part): Uint8Array {
   const id = apply(encode, encoder, [record.id]) as Uint8Array;
-  const text = apply(encode, encoder, [listing(record, part, part + MODULE_PART)]) as Uint8Array;
+  const text = apply(encode, encoder, [listing(record, from, from + MODULE_PART)]) as Uint8Array;
   const idLength = apply(viewLength, id, []), head = MESSAGE_HEAD_BYTES + 8;
   const size = head + idLength + apply(viewLength, text, []);
   const out = new Bytes(size);
@@ -173,7 +194,7 @@ function moduleMessage(record: ModuleRecord, part: number): Uint8Array {
   };
   out[0] = MODULE;
   u32(1, size);
-  u32(MESSAGE_HEAD_BYTES, part / MODULE_PART);
+  u32(MESSAGE_HEAD_BYTES, from / MODULE_PART);
   u32(MESSAGE_HEAD_BYTES + 4, idLength);
   apply(set, out, [id, head]);
   apply(set, out, [text, head + idLength]);

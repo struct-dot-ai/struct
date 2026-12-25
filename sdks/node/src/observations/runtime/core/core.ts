@@ -857,6 +857,10 @@ export class Core {
     return reference;
   }
 
+  hasMetric(id: string): boolean {
+    return this.instruments[id] !== undefined;
+  }
+
   /** Registers modules that worker threads loaded, unless this thread did too. */
   registerWorkerModules(modules: readonly { id: string; file: string; sites: unknown[]; unguarded: unknown[] }[]): void {
     let added = false;
@@ -1584,8 +1588,15 @@ export class Core {
       return;
     }
     const series = this.seriesFor(instrument, metric, measured.key, measured.attributes, EMPTY as number[], first, count);
-    // Another thread measured the gauge later.
-    if (instrument.kind === GAUGE && last < series.last) return;
+    if (instrument.kind === GAUGE && last < series.last) {
+      // Another thread measured the gauge later. If that was in an interval already sent, it is this one's value too.
+      if (!series.touched) {
+        series.touched = true;
+        series.value = series.total;
+        series.float = series.totalFloat;
+      }
+      return;
+    }
     if (!series.touched || first < series.first) series.first = first;
     if (!series.sent && first < series.start) series.start = first;
     series.touched = true;

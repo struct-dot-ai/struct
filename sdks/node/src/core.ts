@@ -52,6 +52,7 @@ import {
   buildLogExporter,
   buildSpanExporter,
   normalizeExportIdentity,
+  sendAllAtShutdown,
 } from "./exporters.js";
 import {
   DEFAULT_FLUSH_TIMEOUT_MS,
@@ -79,12 +80,13 @@ import { SDK_VERSION } from "./version.js";
 
 /**
  * Saved at load for shutdown and Observations registration: an app that replaces the timer
- * functions or `Object.defineProperty` later can't make `shutdown()` reject or leave the
- * Observations runtime registered.
+ * functions, the clock or `Object.defineProperty` later can't make `shutdown()` reject, skip its
+ * last flush or leave the Observations runtime registered.
  */
 const savedApply = Reflect.apply;
 const savedSetTimeout = setTimeout;
 const savedClearTimeout = clearTimeout;
+const savedNow = performance.now.bind(performance);
 const savedDefineProperty = Object.defineProperty;
 
 export const DEFAULT_ENDPOINT = "https://ingest.struct.ai";
@@ -788,7 +790,10 @@ export class StructSDK {
         const spanExporter = buildSpanExporter(target, this._internalLogger);
         const startup = peekNodeStart();
         if (startup?.sdk === this) startup.exporters.push(spanExporter);
-        const spanProcessor = new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS });
+        const spanProcessor = sendAllAtShutdown(
+          new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS }),
+          spanExporter
+        );
 
         this._spanFanout = new FanoutSpanProcessor();
         this._tracerProvider = new NodeTracerProvider({
@@ -1011,8 +1016,9 @@ export class StructSDK {
     const logExporter = buildLogExporter(target, this._internalLogger);
     const startup = peekNodeStart();
     if (startup?.sdk === this) startup.exporters.push(logExporter);
-    const logProcessor = new GatedLogRecordProcessor(
-      new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS })
+    const logProcessor = sendAllAtShutdown(
+      new GatedLogRecordProcessor(new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS })),
+      logExporter
     );
     const logFanout = new FanoutLogRecordProcessor();
     this._logFanout = logFanout;
@@ -1146,8 +1152,11 @@ export class StructSDK {
     // Order matches the previous behavior (logger first, tracer second) so
     // any consumer that depended on relative ordering keeps working.
     const flushAll = async (): Promise<void> => {
-      const until = performance.now() + timeout;
-      const flushHealth = () => this._healthLogs?.processor.flushWithin(Math.max(0, until - performance.now()));
+      const until = savedNow() + timeout;
+      const flushHealth = () => {
+        const left = until - savedNow();
+        return this._healthLogs?.processor.flushWithin(left > 0 ? left : 0);
+      };
       const report = () => {
         const unsent = observations?.reportUnsent();
         void flushHealth();

@@ -12,7 +12,7 @@ import {
 } from '../../src/observations/runtime/core/codec.js';
 import { BOOL, FLOAT, INT, LongText, MISSING, REDACTED, STRING } from '../../src/observations/runtime/core/values.js';
 import { WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
-import { RecordReader, type RecordTarget, RecordWriter } from '../../src/observations/runtime/worker-records.js';
+import { nothingDefined, RecordReader, type RecordTarget, RecordWriter } from '../../src/observations/runtime/worker-records.js';
 import { BLOCK_BYTES, CONTROL_BYTES, MAX_BLOCKS, RING_BYTES } from '../../src/observations/worker-threads.js';
 
 const TRACE = '0123456789abcdef0123456789abcdef';
@@ -92,12 +92,16 @@ describe('records from a worker thread', () => {
   });
 
   it('are counted by Observation and reason when they no longer fit, and fit again once read', () => {
+    let called = 0;
     const block = memory().claim(1)!;
-    const writer = new RecordWriter(block), reader = new RecordReader(block);
+    const writer = new RecordWriter(block, () => called++), reader = new RecordReader(block);
     const first = entry('first', [STRING]), late = entry('late', [STRING]);
     const text = 'x'.repeat(1000), total = 800;
     // Large records, then small ones, so that no space is left but what is kept for counts.
-    for (let i = 0; i < total; i++) writer.write(new EventRecord(first, i, null, null, 0, [i < 400 ? text : '']));
+    for (let i = 0; i < total; i++) {
+      writer.write(new EventRecord(first, i, null, null, 0, [i < 400 ? text : '']));
+      expect(called > 0).toBe(block.pending() > RING_BYTES / 2);
+    }
     // Seen for the first time with the block full: still named.
     writer.write(new EventRecord(late, 0, null, null, 0, [text]));
     writer.write(new EventRecord(entry('huge', Array(80).fill(STRING)), 0, null, null, 0, Array(80).fill('x'.repeat(4096))));
@@ -129,6 +133,18 @@ describe('records from a worker thread', () => {
     expect([...few.records, ...rest.records].map((record) => (record as EventRecord).time)).toEqual([...Array(10).keys()]);
   });
 
+  it('name the right Observation after a worker used up its 4,096 numbers and started over', () => {
+    const block = memory().claim(1)!, defined = nothingDefined(), kept = new Kept();
+    const writer = new RecordWriter(block), reader = new RecordReader(block, defined);
+    const names = [...Array(5000).keys(), 0, 4999].map((i) => `work ${i}`);
+    for (const name of names) {
+      writer.write(new EventRecord(entry(name, [INT]), 1, null, null, 0, [1]));
+      reader.read(kept);
+    }
+    expect(kept.records.map((record) => (record as EventRecord).entry.key)).toEqual(names);
+    expect(Object.keys(defined.entries)).toHaveLength(4096);
+  });
+
   it('are counted when they can\'t be read, and the rest still arrive', () => {
     const block = memory().claim(1)!;
     const writer = new RecordWriter(block), reader = new RecordReader(block);
@@ -152,14 +168,17 @@ describe('records from a worker thread', () => {
     expect(kept.lost).toEqual({ '? decode_failed': 8 });
   });
 
-  it('still say how many were lost when there is no room to say whose', () => {
-    const block = memory().claim(1)!;
-    const filler = new Uint8Array(RING_BYTES);
-    expect(block.write(filler, RING_BYTES)).toBe(true);
-    new RecordWriter(block).write(new EventRecord(entry('work', [INT]), 1, null, null, 0, [1]));
+  it('still say how many were lost or refused when there is no room to say whose, or why', () => {
+    const block = memory().claim(1)!, writer = new RecordWriter(block), work = entry('work', [INT]), kept = new Kept();
+    expect(block.write(new Uint8Array(RING_BYTES), RING_BYTES)).toBe(true);
+    writer.write(new EventRecord(work, 1, null, null, 0, [1]));
+    writer.refuse('invocation_limit', 2);
+    writer.refuse('no_open_span', 3, work.id, 'work');
     block.release(RING_BYTES);
-    const kept = new Kept();
+    writer.refuse('invocation_limit', 4);
+    writer.write(new EventRecord(work, 2, null, null, 0, [2]));
     new RecordReader(block).read(kept);
-    expect(kept.lost).toEqual({ '? queue_full': 1 });
+    expect([kept.lost, kept.refused]).toEqual([{ '? queue_full': 6 }, { '- invocation_limit': 4 }]);
+    expect(kept.records.map((record) => (record as EventRecord).time)).toEqual([2]);
   });
 });

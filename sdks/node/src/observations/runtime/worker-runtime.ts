@@ -19,14 +19,16 @@ import { RecordWriter } from './worker-records.js';
 /** Tries at copying a publication the main thread keeps replacing. */
 const COPY_ATTEMPTS = 10;
 const NO_CORE = { noCore: true };
+const NOT_TAKEN = { notTaken: true };
 /** Where every copy of `@opentelemetry/api` in the thread keeps what the app registered with it. */
 const OTEL_API = Symbol.for('opentelemetry.js.api.1');
 
 export class WorkerRuntime extends ObservationsRuntime {
   private readonly records: RecordWriter;
-  /** The publication this captures by, and what `struct.init()` in this worker had asked for then. */
+  /** The publication this captures by, what `struct.init()` in this worker had asked for then, and whether later ones couldn't be taken. */
   private version = 0;
   private own: OwnOptions | undefined;
+  private failed = false;
   /** What the core masks, as JSON. */
   private masks = '';
   /** The active span's context. There is none until the app registers with OpenTelemetry, so its API loads only then. */
@@ -95,9 +97,14 @@ export class WorkerRuntime extends ObservationsRuntime {
   private look(): void {
     try {
       const { memory, threads } = this.link;
-      if (memory.version() !== this.version || threads.own !== this.own) this.update();
-      if (memory.renew(this.freshness)) this.renewed();
+      const polled = memory.renew(this.freshness);
+      if ((memory.version() !== this.version || threads.own !== this.own) && (polled || !this.failed)) this.update();
+      if (polled) this.renewed();
     } catch {
+      // What is bound may be what was just turned off. So this captures nothing, as with stale
+      // configuration, until the next poll. Then it tries again.
+      this.failed = true;
+      this.freshness.expire();
       this.fault();
     }
   }
@@ -111,32 +118,34 @@ export class WorkerRuntime extends ObservationsRuntime {
       version = memory.version();
       next = memory.published(version);
     }
-    if (next === undefined) return;
-    this.version = version;
-    this.own = own;
+    if (next === undefined) throw NOT_TAKEN;
     this.readTrace = own?.traceContext === undefined ? this.readActive : loadTraceContext().hostTraceContext(own.traceContext);
     if (viewLength(next.payload) === 0 || own?.off === true) {
       this.capturing = false;
       this.configApplied = false;
       this.lastPackage = undefined;
       this.unbindAll();
-      return;
+    } else {
+      const extras = saved.parseJson(utf8(next.extras)) as { started: ClockSample | null; redaction?: Redaction };
+      const redaction = joined(extras.redaction, own?.redaction);
+      const masks = redaction === undefined ? '' : toJson(redaction);
+      if (masks !== this.masks) {
+        // Bindings keep what they were compiled with, so all of them go first.
+        if (!this.unbindAll()) throw NOT_TAKEN;
+        this.core?.setRedaction(redaction);
+        this.masks = masks;
+      }
+      this.install({ descriptor: next.descriptor, payload: next.payload, requestStarted: extras.started });
     }
-    const extras = saved.parseJson(utf8(next.extras)) as { started: ClockSample | null; redaction?: Redaction };
-    const redaction = joined(extras.redaction, own?.redaction);
-    const masks = redaction === undefined ? '' : toJson(redaction);
-    if (masks !== this.masks) {
-      // Bindings keep what they were compiled with, so all of them go first.
-      this.unbindAll();
-      this.core?.setRedaction(redaction);
-      this.masks = masks;
-    }
-    this.install({ descriptor: next.descriptor, payload: next.payload, requestStarted: extras.started });
+    this.version = version;
+    this.own = own;
+    this.failed = false;
   }
 
   private install(pkg: Package): void {
     const core = this.core;
     if (core === undefined) return;
+    this.lastPackage = pkg;
     this.inCore = true;
     let refusal: string | null;
     try {
@@ -155,11 +164,10 @@ export class WorkerRuntime extends ObservationsRuntime {
       return;
     }
     this.configApplied = true;
-    this.expired = false;
-    this.lastPackage = pkg;
     this.incarnation = incarnationOf(pkg.descriptor);
     this.keepEmptyPackage();
     for (let i = 0; i < this.modules.length; i++) this.refresh(this.modules[i]);
+    this.expired = false;
     this.setCapturing(true);
   }
 

@@ -145,6 +145,7 @@ function joinMainThread(options: StartObservationsOptions): NotStarted {
       redaction: snapshotRedaction(options.observationRedactAttributes),
       traceContext: options.readObservationTraceContext,
     };
+    threads.wake?.();
   }
   return 'worker_thread';
 }

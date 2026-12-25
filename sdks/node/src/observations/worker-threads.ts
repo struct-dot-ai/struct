@@ -34,7 +34,7 @@ export const BLOCK_BYTES = HEADER_WORDS * 4 + RING_BYTES + BLOCK_SLOTS * 4 + 2 *
 /** What the main thread publishes for workers, twice: they may still read the last one. */
 const MAX_CONFIG_BYTES = 64 * 1024 * 1024;
 
-/** Header words of a block: the thread that holds it, the one that started that thread, and whether it ended. */
+/** A block's first header words: the thread that holds it, or 0, the one that started that thread, and whether it has ended. */
 export const OWNER = 0;
 export const PARENT = 1;
 export const ENDED = 2;
@@ -42,6 +42,7 @@ export const ENDED = 2;
 const { load, store } = Atomics;
 const { apply } = Reflect;
 const { fill } = Int32Array.prototype;
+const Words = Int32Array, Longs = BigInt64Array;
 
 /** What `struct.init()` in a worker thread asks for there. */
 export interface OwnOptions {
@@ -65,10 +66,12 @@ export interface Threads extends SharedMemory {
   /** The thread that started this one. */
   parent: number;
   own?: OwnOptions;
+  /** In a worker, has each function look at `own` with its next call. */
+  wake?: () => void;
   /** On the main thread, by thread: what each worker's messages have defined so far. It outlives a runtime. */
   readers: Record<number, Defined | undefined>;
-  /** On the main thread, by ID: the listings of the modules workers loaded. They outlive those workers, and a runtime. */
-  modules: Record<string, string[] | undefined>;
+  /** On the main thread, by ID and part: the listings of the modules workers loaded. They outlive those workers, and a runtime. */
+  modules: Record<string, Record<number, string> | undefined>;
   /** On the main thread, called after a worker ended, while a runtime reads what workers wrote. */
   onEnded?: () => void;
 }
@@ -132,7 +135,7 @@ function ended(threads: Threads, thread: number): void {
     const { shared, readers } = threads;
     const blocks: Int32Array[] = [];
     for (let at = CONTROL_BYTES; at + BLOCK_BYTES <= shared.byteLength; at += BLOCK_BYTES) {
-      blocks[blocks.length] = new Int32Array(shared, at, HEADER_WORDS);
+      blocks[blocks.length] = new Words(shared, at, HEADER_WORDS);
     }
     const gone = [thread];
     for (let g = 0; g < gone.length; g++) {
@@ -149,7 +152,7 @@ function ended(threads: Threads, thread: number): void {
       for (let b = 0; b < blocks.length; b++) {
         if (load(blocks[b], ENDED) !== 1) continue;
         delete readers[load(blocks[b], OWNER)];
-        freeBlock(blocks[b]);
+        freeBlock(shared, CONTROL_BYTES + b * BLOCK_BYTES);
       }
     }
   } catch {
@@ -158,7 +161,8 @@ function ended(threads: Threads, thread: number): void {
 }
 
 /** Clears a block's header for its next owner. Only once its worker has ended, on the main thread. */
-export function freeBlock(block: Int32Array): void {
-  apply(fill, block, [0, OWNER + 1]);
-  store(block, OWNER, 0);
+export function freeBlock(shared: SharedArrayBuffer, at: number): void {
+  apply(fill, new Words(shared, at, HEADER_WORDS), [0, PARENT + 1]);
+  // The first two last, and at once, as the next owner writes them.
+  store(new Longs(shared, at, 1), 0, 0n);
 }

@@ -45,8 +45,8 @@ const IN_SPAN = 2;
 /** A count's row: what it counts, records of an entry or refusals of a definition. */
 const LOST = 0;
 const REFUSED = 1;
-/** The first row needs no definition: records lost when there was no room to say whose. */
-const LOST_UNNAMED = 0;
+/** The first row needs no definition: what was lost or refused when there was no room to say whose, or why. */
+const UNNAMED = 0;
 
 export class RecordWriter implements PassOn {
   private readonly metrics: MetricWriter;
@@ -55,7 +55,7 @@ export class RecordWriter implements PassOn {
   private entries = { __proto__: null } as unknown as Record<string, number | undefined>;
   private entryCount = 0;
   private readonly rows = { __proto__: null } as unknown as Record<string, number | undefined>;
-  private rowCount = LOST_UNNAMED + 1;
+  private rowCount = UNNAMED + 1;
 
   /** `onFull`: called with each record while more than half of the block waits to be read. */
   constructor(private readonly block: Block, private readonly onFull?: () => void) {
@@ -93,7 +93,7 @@ export class RecordWriter implements PassOn {
       if (id !== undefined) out.raw(id, 32);
       out.text(reason);
     });
-    if (row !== undefined) this.block.count(row, count);
+    this.block.count(row ?? UNNAMED, count);
   }
 
   private lose(entry: Entry, reason: string): void {
@@ -108,7 +108,7 @@ export class RecordWriter implements PassOn {
     } catch {
       // No room to name it.
     }
-    this.block.count(row ?? LOST_UNNAMED, 1);
+    this.block.count(row ?? UNNAMED, 1);
   }
 
   private row(key: string, define: (out: Writer) => void): number | undefined {
@@ -346,11 +346,11 @@ export class RecordReader {
   }
 }
 
-/** The module whose functions `worker-link.ts` listed in these parts. */
-export function readModule(listings: readonly string[]): WorkerModule {
-  const module: WorkerModule = { file: '', sites: [], unguarded: [] };
-  for (let l = 0; l < listings.length; l++) {
-    const listing = saved.parseJson(listings[l]) as ModuleText;
+/** The module whose functions `worker-link.ts` listed in these parts, of which some may be missing yet. */
+export function readModule(listings: Record<number, string>): WorkerModule {
+  const module: WorkerModule = { file: '', sites: [], unguarded: [] }, parts = saved.keys(listings);
+  for (let l = 0; l < parts.length; l++) {
+    const listing = saved.parseJson(listings[+parts[l]]) as ModuleText;
     const sites = listing[1], skipped = listing[2];
     module.file = listing[0];
     for (let i = 0; i < sites.length; i++) {

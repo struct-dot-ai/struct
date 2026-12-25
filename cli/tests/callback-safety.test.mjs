@@ -3,6 +3,9 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { mock, test } from 'node:test';
 import { startLoopbackLogin } from '../dist/auth/oauth-flow.js';
+import { API_CONFIG } from '../dist/constants.js';
+
+API_CONFIG.BASE_URL = 'http://127.0.0.1:1';
 
 test('callback binds an ephemeral IPv4 loopback port and escapes attacker-controlled error HTML', async () => {
   let handler;

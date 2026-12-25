@@ -12,15 +12,24 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import * as esbuild from 'esbuild';
 import { rollup } from 'rollup';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { structObservations as esbuildPlugin } from '../../src/observations/esbuild.js';
 import { supportsLoadTimeTransform } from '../../src/observations/load-hook.js';
+import type { EventRecord } from '../../src/observations/runtime/core/codec.js';
+import { Core } from '../../src/observations/runtime/core/core.js';
+import { Freshness } from '../../src/observations/runtime/freshness.js';
 import { observationsNodeSupported } from '../../src/observations/runtime/index.js';
+import { WorkerLink } from '../../src/observations/runtime/worker-link.js';
+import { WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
+import { RecordReader } from '../../src/observations/runtime/worker-records.js';
+import { startWorkerRuntime } from '../../src/observations/runtime/worker-runtime.js';
 import { structObservations as rollupPlugin } from '../../src/observations/vite.js';
+import { connectThreads, peekThreads } from '../../src/observations/worker-threads.js';
 import {
   cleanupHarness,
   compile,
+  configPackage,
   decodeAll,
   ENVIRONMENT,
   fakeApi,
@@ -336,6 +345,11 @@ import { struct } from ${sdk};
 import { work } from './work.mjs';
 if (workerData.init) struct.init({ ...JSON.parse(process.env.INIT_OPTIONS), ...workerData.init });
 work(workerData.n);
+if (workerData.second) {
+  // The app's second copy of the SDK, for \`require\`.
+  process.getBuiltinModule('module').createRequire(import.meta.url)(${JSON.stringify(built('commonjs/index.js'))}).struct.init(JSON.parse(process.env.INIT_OPTIONS));
+  work(workerData.n);
+}
 parentPort.postMessage('done');
 `
     );
@@ -350,7 +364,7 @@ await finish();
 `
     );
     const masked = { state: 'redacted' };
-    const fields = async (init: object, ...workers: { n: number; init?: object }[]) => {
+    const fields = async (init: object, ...workers: { n: number; init?: object; second?: boolean }[]) => {
       api.batches.length = 0;
       await run([...HOOK, 'src/options.mjs'], { WORKERS: JSON.stringify(workers) }, init);
       return received().flatMap((batch) => batch.events).map(({ fields }) => fields['work.n']);
@@ -360,6 +374,8 @@ await finish();
     const naming = (service: string) => api.batches.filter((batch) => Buffer.from(batch).includes(service)).length;
     expect([naming(SERVICE), naming('other-service')]).toEqual([api.batches.length, 0]);
     expect(await fields({ observationRedactAttributes: ['work.*'] }, { n: 5 }, { n: 6, init: { observationRedactAttributes: ['other'] } })).toEqual([masked, masked]);
+    // As on the main thread, a second copy of the SDK that wants Observations gets them, also for functions that already ran.
+    expect(await fields({}, { n: 7, init: { observations: false }, second: true })).toEqual([{ int: '7' }]);
   });
 
   it('links what it captures to the active span of its own OpenTelemetry, or to the context its struct.init() reads', async () => {
@@ -411,12 +427,20 @@ await Promise.all(calls);
 parentPort.postMessage('done');
 `
     );
+    // Its worker ends with it.
+    write(
+      'src/outer-worker.mjs',
+      `import { parentPort, workerData } from 'node:worker_threads';
+import { start } from './app.mjs';
+start('./held-worker.mjs', { workerData }).on('message', (message) => parentPort.postMessage(message));
+`
+    );
     write(
       'src/held.mjs',
       `import { start, message, finish } from './app.mjs';
 import { held } from './work.mjs';
 const hold = (from, count) => Promise.all(Array.from({ length: count }, (_, n) => held(from + n, new Promise(setImmediate))));
-const first = start('./held-worker.mjs', { workerData: 0 });
+const first = start('./outer-worker.mjs', { workerData: 0 });
 await message(first);
 const second = start('./held-worker.mjs', { workerData: 1000 });
 await message(second);
@@ -642,4 +666,57 @@ for (let n = 5; n < 10; n++) work(n);
     expect(healthSent()).toBe(false);
     expect(stderr).toBe('');
   });
+});
+
+it('tells the main thread of the function that is called first, though its file has more than there is room for', () => {
+  connectThreads();
+  const threads = peekThreads()!, link = new WorkerLink(threads, 2), main = new WorkerMemory(threads), told: number[] = [], ignore = () => undefined;
+  const sites = range(0, 10_000).map((line) => ({ symbol: 'work' + line, line, params: ['n', 'kind'], async: false, kind: 'function' }));
+  const large = link.module('@acme/app/src/large.mjs', '', sites, [])!, block = main.block(main.size - 1), reader = new RecordReader(block);
+  const read = () => reader.read({ hasRoom: () => true, offer: ignore, lose: ignore, refuse: ignore, module: (_, part) => told.push(part) });
+  large.enter(9_999, undefined, []);
+  read();
+  expect(told.length).toBeLessThan(20);
+  expect(told.at(-1)).toBe(39);
+  for (let i = 0; i < 10; i++) {
+    large.enter(i, undefined, []);
+    read();
+  }
+  expect(told.sort((a, b) => a - b)).toEqual(range(0, block.modules));
+});
+
+it('stops capturing when it can\'t take new Observations, and tries again after the next poll', () => {
+  connectThreads();
+  // A worker's runtime, run in this thread.
+  const threads = peekThreads()!, link = new WorkerLink(threads, 1), main = new WorkerMemory(threads), freshness = new Freshness();
+  const work = link.module('@acme/app/src/work.mjs', '', [{ symbol: 'work', line: 1, params: ['n'], async: false, kind: 'function' }], [])!;
+  link.runtime = startWorkerRuntime(link, main.block(0));
+  const publish = (id: string) => {
+    const used = records.filter(({ observation }) => observation === id);
+    const { payload, ...size } = configPackage(used, [{ id, definitions: [used[0].record.artifact.definition_id] }]);
+    const descriptor = Buffer.from(JSON.stringify({ format: 'struct-config/1', kind: 'full', scope: { incarnation: 'r' }, ...size }));
+    main.publish({ descriptor, payload, extras: Buffer.from('{}') }, []);
+  };
+  const poll = () => (freshness.renew(), main.polled(freshness));
+  const enter = () => work.enter(0, undefined, [1]), exit = (token: number) => token === 0 || work.exit(token, 0, 2);
+  const ids: string[] = [], ignore = () => undefined, reader = new RecordReader(main.block(0));
+  const recorded = () => {
+    reader.read({ hasRoom: () => true, offer: (record) => ids.push((record as EventRecord).entry.observationId), lose: ignore, refuse: ignore, module: ignore });
+    return ids.splice(0);
+  };
+  publish('obs_return');
+  poll();
+  exit(enter());
+  expect(recorded()).toEqual(['obs_return']);
+  const open = enter();
+  publish('obs_work');
+  vi.spyOn(Core.prototype, 'init').mockImplementationOnce(() => { throw new RangeError('Maximum call stack size exceeded'); });
+  exit(enter());
+  exit(open);
+  exit(enter());
+  expect(recorded()).toEqual([]);
+  poll();
+  exit(enter());
+  expect(recorded()).toEqual(['obs_work']);
+  expect(main.faults()).toBe(1);
 });

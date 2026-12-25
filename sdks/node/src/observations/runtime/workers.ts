@@ -8,7 +8,7 @@ import type { Drained, Entry, EventRecord, SpanRecord } from './core/codec.js';
 import type { Core } from './core/core.js';
 import type { Redaction } from './core/redaction.js';
 import type { Freshness } from './freshness.js';
-import { append, chain, put, removeAt, saved, SavedSet, toJson } from './primordials.js';
+import { append, chain, removeAt, saved, SavedSet, toJson } from './primordials.js';
 import type { Package } from './runtime.js';
 import { type Block, targetHash, WorkerMemory } from './worker-memory.js';
 import { type Measured, type MetricTarget, readMetrics } from './worker-metrics.js';
@@ -48,7 +48,7 @@ export class Workers implements RecordTarget, MetricTarget {
     const ids = saved.keys(threads.modules);
     for (let i = 0; i < ids.length; i++) {
       this.changed.add(ids[i]);
-      this.listings += threads.modules[ids[i]]!.length;
+      this.listings += saved.keys(threads.modules[ids[i]]!).length;
     }
     threads.onEnded = onCall;
     this.listen();
@@ -139,22 +139,31 @@ export class Workers implements RecordTarget, MetricTarget {
 
   /**
    * Adds what workers measured to the core's metrics: `all` of it, or only from those that ended or
-   * have little room left. What a worker measured waits until the core knows every module it loaded.
+   * have little room left. What a worker measured waits until the core has those metrics.
    * Then frees the blocks of workers that ended and left nothing.
    */
   readMetrics(all: boolean): void {
     const { memory, emptied } = this, { readers } = this.threads;
     const size = memory.size;
     for (let i = 0; i < size; i++) {
-      const block = memory.block(i), known = readers[block.owner];
-      if (known === undefined || !(all || block.ended || block.filling)) continue;
-      if (known.modules >= block.modules || (block.ended && block.pending() === 0)) readMetrics(block, this);
+      const block = memory.block(i);
+      if (readers[block.owner] !== undefined && (all || block.ended || block.filling)) readMetrics(block, this);
     }
     this.emptied = [];
     for (let i = 0; i < emptied.length; i++) {
       delete readers[emptied[i].owner];
       emptied[i].free();
     }
+  }
+
+  /**
+   * Whether the core has every metric in `measured`, or won't hear of more functions from this worker: it
+   * has none left to tell of, or ended before it got to that, or this is the last reading before the app stops.
+   */
+  knows(block: Block, measured: readonly Measured[]): boolean {
+    if (this.everything || this.threads.readers[block.owner]!.modules >= block.modules || (block.ended && block.pending() === 0)) return true;
+    for (let i = 0; i < measured.length; i++) if (!this.core.hasMetric(measured[i].metric)) return false;
+    return true;
   }
 
   hasRoom(): boolean {
@@ -178,13 +187,9 @@ export class Workers implements RecordTarget, MetricTarget {
   }
 
   module(id: string, part: number, listing: string): void {
-    const { modules } = this.threads;
-    const known = modules[id] ?? [];
-    // A worker sends a module's parts in order.
-    if (part > known.length || (part < known.length && known[part] === listing)) return;
-    if (part === known.length && ++this.listings > MAX_LISTINGS) return;
-    put(known, part, listing);
-    modules[id] = known;
+    const known = (this.threads.modules[id] ??= { __proto__: null } as unknown as Record<number, string>);
+    if (known[part] === listing || (known[part] === undefined && ++this.listings > MAX_LISTINGS)) return;
+    known[part] = listing;
     this.changed.add(id);
   }
 
