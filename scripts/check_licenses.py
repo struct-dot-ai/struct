@@ -148,13 +148,15 @@ def node_notice(apache):
         == "sha512-6Ko+0bgNP6V4G/RsmNBSk5lO1B/lo9z6tvLpFY3ykPPevXNzFmOW3C9hEmTt0zKCvHovyrol3TYlg4HVb5gwjg==",
         "Review the bundled OpenTelemetry metric exporter and its license",
     )
-    trace_packages = {
+    otel_packages = {
+        "sdk-logs": ("0.222.0", "sha512-+19YHODIjaUCArxleaJtuufFZVpz/xvvK+VllQqE+W8hHolxdoRwHfK/s667zezwh1hkx6FFF+oYzetYgqK+Bg=="),
+        "sdk-metrics": ("2.12.1", "sha512-HeSblYhpds4QWliBE7ANCfoa2p3QH83uUxX4vO2qtk6BhIcqP7qDYYT36z3LOXftEBpdfbDStZxv+Cw5mqKX5g=="),
         "sdk-trace-node": ("2.12.1", "sha512-nRe0mimXZHknAEW2PKN9VbmML+93il5okotyDIUMhgYJ0QPM999fsh7djH6HDheyAbXO/C24t/B4fOQbNap8Vw=="),
         "sdk-trace-base": ("2.12.1", "sha512-CMrcqFxTikYmYQCuHToBO4kQvWIseRk2ztzWidTd7VutIxj1rljvJZCZnFPJEGNOS7FvaSmRL21Jeuu3/wrCAQ=="),
         "sdk-trace-base/node_modules/@opentelemetry/sdk-trace": ("2.12.1", "sha512-vANdmCYnn+Ka/alBKxwICMl4Koa+aQBlRC9zAZy+Ig1Obbo3RZt2oiyv+8/gET5rrBBYrO3YniPcXfwZrN01rg=="),
         "semantic-conventions": ("1.45.0", "sha512-aOP45mbcOKbQVvFWfQmgoOPT8R2iwbbbgl83k4CujGV9BrJhFr3qG55MFpwFs4YLabpuW3HhzUY9eQxPlDqaZw=="),
     }
-    for path, (version, integrity) in trace_packages.items():
+    for path, (version, integrity) in otel_packages.items():
         package = packages["node_modules/@opentelemetry/" + path]
         require(
             package["version"] == version
@@ -162,6 +164,11 @@ def node_notice(apache):
             and package["integrity"] == integrity,
             f"Review bundled {path} and its license",
         )
+    startup_list = "\n".join(
+        f"  @opentelemetry/{path.split('/')[-1]} {version}"
+        for path, (version, _) in otel_packages.items()
+        if path != "sdk-trace-node"
+    )
     esbuild = packages["node_modules/esbuild"]
     require(
         esbuild["version"] == "0.28.2"
@@ -175,6 +182,8 @@ def node_notice(apache):
         "b40ec5baec7bb34fa5b1c09521fa3cd52d5fad7adafed74932a2010d3612a681",
     )
     bundler = (NODE / "scripts/bundle-otlp-serializers.mjs").read_text()
+    startup_note = "Modified by Struct to unref timeouts in automatic startup processors."
+    require(startup_note in bundler, "Missing startup modification notice")
     modification = "Modified by Struct to bundle only the OTLP trace and log serializers."
     metric_modification = "Modified by Struct to bundle the OTLP metric serializer and exporter base."
     trace_modification = "Modified by Struct to isolate the private trace provider from module load hooks."
@@ -189,7 +198,12 @@ def node_notice(apache):
         and "esbuild/LICENSE.md" in bundler,
         "Review serializer bundling and license banners",
     )
-    return f"""The ESM and CommonJS otlp-serializers.js bundles include the trace and
+    return f"""The ESM and CommonJS preload-batches.js bundles include code from:
+{startup_list}
+{startup_note}
+Both include the esbuild runtime helpers licensed below.
+
+The ESM and CommonJS otlp-serializers.js bundles include the trace and
 log serializers from {name} {dep["version"]}.
 {modification}
 The otel-bindings.cjs bundles include the metric serializer from
@@ -197,8 +211,8 @@ The otel-bindings.cjs bundles include the metric serializer from
 temporality preference from {exporter_name} {exporter["version"]}.
 {metric_modification}
 The private-trace.cjs bundles include @opentelemetry/sdk-trace-node,
-@opentelemetry/sdk-trace-base and @opentelemetry/sdk-trace {trace_packages["sdk-trace-node"][0]},
-and @opentelemetry/semantic-conventions {trace_packages["semantic-conventions"][0]}.
+@opentelemetry/sdk-trace-base and @opentelemetry/sdk-trace {otel_packages["sdk-trace-node"][0]},
+and @opentelemetry/semantic-conventions {otel_packages["semantic-conventions"][0]}.
 {trace_modification}
 Copyright The OpenTelemetry Authors. Licensed under Apache-2.0.
 https://github.com/open-telemetry/opentelemetry-js

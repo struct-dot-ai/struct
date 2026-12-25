@@ -3,8 +3,10 @@ covers:
   - sdks/node/src/global-state.ts
   - sdks/node/src/index.ts
   - sdks/node/src/start.ts
+  - sdks/node/src/preload-batches.ts
   - sdks/node/src/context.ts
   - sdks/node/src/core.ts
+  - sdks/node/src/console-logs.ts
   - sdks/node/src/health-logs.ts
   - sdks/node/src/exporters.ts
   - sdks/node/src/integrations/**
@@ -17,6 +19,7 @@ covers:
   - sdks/node/src/private-trace.cjs
   - sdks/node/scripts/bundle-otlp-serializers.mjs
   - sdks/node/scripts/dev.mjs
+  - sdks/node/scripts/startup-timeouts.mjs
   - sdks/node/package.json
 ---
 
@@ -27,30 +30,46 @@ CommonJS and ESM can load different copies of the SDK into one process. Guard ow
 ## NODE-BUILD-1 — Keep metric bindings consistent across module formats
 
 Bundle the metric protobuf serializer and exporter base for both module formats.
-Load the metrics SDK on demand. The installed OpenTelemetry API, core, metrics SDK
-and transport remain external so the host and SDK use the same runtime dependencies.
+Load the installed metrics SDK on demand for app-managed readers. Keep the installed
+OpenTelemetry API, core, resources and transport external. The serializer and exporter
+bindings continue to share their dependencies with the host.
+
+Only the automatic preloads use `preload-batches.js`, a separate bundle in each format.
+It includes the span and log batch processors and the metrics provider and reader.
+Bind their timeouts to unreferenced Node timers at build time, without replacing a
+global timer or changing the deadline. A callback supplied by the app still uses its
+own timers. The ordinary SDK entry and app-managed factories do not load this bundle.
 
 Bundle the private trace provider separately from the metric bindings. A tracer can
 replace a provider constructor at module load without registering a global provider.
 Keep the OpenTelemetry API external so the private provider sees the app's context.
 
-On POSIX, the development wrapper watches the serializers, metric bindings and
-private provider in each module format. When the compiler replaces an output, run
-the bundler synchronously to restore all six files. A bundling failure must stop the compiler
+On POSIX, the development wrapper watches the serializers, metric bindings, startup
+processors and private provider in each module format. When the compiler replaces an
+output, run the bundler synchronously to restore all eight files. A bundling failure must stop the compiler
 and exit with an error. Stopping the wrapper must also stop the compiler.
 
 Verified by: [development rebuild and shutdown probe](../../sdks/node/scripts/dev-smoke.mjs)
 
 Verified by: [load-hook.test.ts](../../sdks/node/test/observations/load-hook.test.ts)
 
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
 ## NODE-RUNTIME-1 — Share state across entry points
 
 Coordinate SDK copies through a shared symbol. Preserve the separate guard runtime and load-hook
 symbols because independently packaged transforms may already refer to them.
+Track opted-in loggers separately from installed console methods. Use one shared
+asynchronous context for all Struct export work. Retiring a hook must not discard
+that context while an earlier batch is still in flight.
 
 See the test `preserves external cross-bundle Observations runtime and load-hook symbols`.
 
 Verified by: [global-state.test.ts](../../sdks/node/test/global-state.test.ts)
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+Verified by: [console-logs.test.ts](../../sdks/node/test/console-logs.test.ts)
 
 ## NODE-RUNTIME-2 — Contain hostile global access
 
@@ -140,11 +159,17 @@ When the combined preload runs first, ESM and CommonJS imports of the same SDK v
 must reach the same instance. Register one poller and drain both telemetry pipelines
 within a shared two-second budget on natural exit. Cancel retries in the module format
 that created each transport. Keep ordinary imports and explicit constructors independent.
+Use the startup batch processors for the combined entry's own spans and logs too.
+Mark the preload's export sockets as background work on creation, asynchronous
+connection completion and reuse. Retry waits are background work as well. Keep
+the shared drain timer referenced until work completes or the budget expires.
 
 See the tests `shares one preload SDK and stops polling on application shutdown in %s`
 and `drains preload-owned spans at natural exit with $response ingest`.
 
 Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+Verified by: [preload-agent.test.ts](../../sdks/node/test/preload-agent.test.ts)
 
 ## NODE-HEALTH-1 — Retry Observation health independently
 

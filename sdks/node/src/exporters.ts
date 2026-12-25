@@ -12,6 +12,7 @@
  *
  * This module imports nothing from `core.ts`, so `core.ts` can use it without an import cycle.
  */
+import type { Agent } from "node:http";
 import { Socket } from "node:net";
 
 import { context, type Attributes, type Link, type SpanContext } from "@opentelemetry/api";
@@ -50,6 +51,7 @@ const METRIC_ITEMS: IExporterMetricsHelper<ResourceMetrics> = {
 export interface StructTarget {
   endpoint: string;
   ingestKey: string;
+  preload?: boolean;
 }
 
 export type StructSignal = "traces" | "logs" | "metrics";
@@ -86,7 +88,11 @@ function httpConfiguration(target: StructTarget, signal: StructSignal, connectio
       "Content-Type": "application/x-protobuf",
       "x-struct-ingest-key": target.ingestKey,
     }),
-    agentFactory: (protocol: string) => connections.create(() => agentFor(protocol)),
+    agentFactory: (protocol: string) => connections.create(async () => {
+      const agent = await agentFor(protocol);
+      if (target.preload) backgroundAgent(agent);
+      return agent;
+    }),
     compression: "none" as const,
     timeoutMillis: EXPORT_TIMEOUT_MS,
     concurrencyLimit: 30,
@@ -97,6 +103,32 @@ function httpConfiguration(target: StructTarget, signal: StructSignal, connectio
 export const EXPORT_CONNECTIONS = Symbol.for("struct.exportConnections");
 
 let agentSetupGate: Promise<void> | undefined;
+
+function background(socket: unknown): void {
+  try {
+    if (socket instanceof Socket) socket.unref();
+  } catch {}
+}
+
+export function backgroundAgent(agent: Agent): void {
+  const { createConnection, reuseSocket } = agent;
+  agent.createConnection = function (...args) {
+    const done = args[1];
+    if (typeof done === "function") {
+      args[1] = function (this: unknown, ...result) {
+        if (result[0] == null) background(result[1]);
+        return done.apply(this, result);
+      };
+    }
+    const connection = createConnection.apply(this, args);
+    background(connection);
+    return connection;
+  };
+  agent.reuseSocket = function (socket, request) {
+    reuseSocket.call(this, socket, request);
+    background(socket);
+  };
+}
 
 /**
  * Tests only: every exporter's HTTP transport waits for `gate` before it creates its agent (its
@@ -188,8 +220,8 @@ function withConnections<E extends object>(build: (connections: ExportConnection
 }
 
 /** Each export attempt waits at most 3 s inside the export's budget. */
-function capAttempts<T extends object>(exporter: T, logger: DebugLogger): T {
-  if (!limitExportAttempts(exporter, (message) => logger.debug(message))) {
+function capAttempts<T extends object>(exporter: T, logger: DebugLogger, target: StructTarget): T {
+  if (!limitExportAttempts(exporter, (message) => logger.debug(message), target.preload)) {
     logger.debug(
       "Export attempts keep OpenTelemetry's timing: the exporter's HTTP transport was not found"
     );
@@ -892,7 +924,7 @@ export function buildSpanExporter(
           undefined
         )
       ),
-      logger
+      logger, target
     )
   );
   limitConcurrentExports(exporter, (spans) => traceSerializer.serializeRequest(spans));
@@ -923,7 +955,7 @@ export function buildLogExporter(
           undefined
         )
       ),
-      logger
+      logger, target
     )
   );
   limitConcurrentExports(exporter, (records) => logSerializer.serializeRequest(records));
@@ -974,7 +1006,7 @@ export function buildMetricExporter(
         // An explicit preference, so OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE is never read.
         { temporalityPreference }
       ),
-      logger
+      logger, target
     )
   );
 }

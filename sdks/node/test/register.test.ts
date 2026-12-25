@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { decodeLogs, decodeMetrics, decodeTraces, itemsOf, OtlpSink } from './helpers/otlp-sink.js';
+import { correlatedLogs, decodeLogs, decodeMetrics, decodeTraces, itemsOf, OtlpSink } from './helpers/otlp-sink.js';
 
 const exec = promisify(execFile);
 const packageDir = fileURLToPath(new URL('..', import.meta.url));
@@ -125,6 +125,157 @@ it('isolates a throwing startup owner field during ordinary imports', async () =
 });
 
 const start = '@struct-ai/sdk/start';
+const localScope = {
+  STRUCT_OBSERVATIONS: 'off',
+  OTEL_RESOURCE_ATTRIBUTES: 'deployment.environment.name=local',
+};
+
+describe.skipIf(!supported)('console opt-in', () => {
+  it.each([
+    ['--import', register],
+    ['--require', start],
+    ['--require', register, '--import', start],
+  ])('sends one record per method without changing the terminal: %j', async (...preloads) => {
+    const script = `
+      const { trace } = require('@opentelemetry/api');
+      Error.stackTraceLimit = 1;
+      let calls = 0;
+      const value = {
+        [Symbol.for('nodejs.util.inspect.custom')]() { calls++; return "printed"; },
+        toJSON() { throw Error('must not serialize'); },
+      };
+      trace.getTracer('cart').startActiveSpan('checkout', async span => {
+        await new Promise(resolve => setImmediate(resolve));
+        console.info("request %s", "extra-value");
+        console.error(new Error("local error"));
+        console.debug(value);
+        console.log("x".repeat(1025));
+        console.warn("ready", value);
+        require('node:assert/strict').equal(calls, 2);
+        span.end();
+      });
+    `;
+    const from = sink.to('/v1/logs').length;
+    const args = [...preloads, '-e', script];
+    const baseline = await run(args, localScope);
+    expect(sink.to('/v1/logs')).toHaveLength(from);
+    const begin = sink.to('/v1/traces').length;
+    const captured = await run(args, { ...localScope, STRUCT_CONSOLE_CAPTURE: 'true' });
+    expect(captured).toEqual(baseline);
+    const span = spansSince(begin).find(s => s.name === 'checkout')!;
+    const sent = sink.to('/v1/logs').slice(from);
+    const logs = sent.flatMap(req => itemsOf(correlatedLogs(req.body)));
+    expect(logs.map(l => [l.attributes['struct.console.method'], l.level, l.body])).toEqual([
+      ['info', 9, 'request %s'], ['error', 17, undefined], ['debug', 5, undefined],
+      ['log', 9, '[console message omitted: too long]'], ['warn', 13, 'ready'],
+    ]);
+    expect(logs.every(l => l.trace === span.traceId && l.span === span.spanId && l.time! > 0)).toBe(true);
+    expect(Buffer.concat(sent.map(r => r.body)).toString()).not.toMatch(/extra-value|local error|printed/);
+  });
+
+  it.each([
+    ['--import', 'false'], ['--require', 'false'], ['--import', 'true'], ['--require', 'true'],
+  ])('keeps in-flight diagnostics local on %s with initial capture %s', async (flag, enabled) => {
+    const old = await OtlpSink.start({ actions: ['400', '400', '400'] });
+    old.delay('/v1/logs', 120);
+    old.delay('/v1/traces', 120);
+    const first = sink.to('/v1/logs').length;
+    try {
+      const result = await run([flag, register, '-e', `
+        const api = require('@opentelemetry/api');
+        const { struct, structLogRecordProcessor } = require('@struct-ai/sdk');
+        const { LoggerProvider } = require('@opentelemetry/sdk-logs');
+        const failures = Promise.withResolvers();
+        let remaining = 3;
+        api.diag.setLogger({
+          error() {
+            console.error("delivery failed");
+            if (--remaining === 0) failures.resolve();
+          },
+          debug(){}, info(){}, verbose(){}, warn(){}
+        }, api.DiagLogLevel.ERROR);
+        const tracer = api.trace.getTracer("cart");
+        const original = require('@opentelemetry/api-logs').logs.getLogger("cart");
+        for (let i = 0; i < 100; i++) {
+          tracer.startSpan("old trace").end();
+          original.emit({ body: "old log" });
+        }
+        const exportLogs = structLogRecordProcessor({ endpoint: process.env.FILTERED_URL });
+        const provider = new LoggerProvider({ processors: [{
+          onEmit(log, ctx) {
+            log.body = log.body.replace(/cart=[^ ]+/, "cart=hidden");
+            exportLogs.onEmit(log, ctx);
+          },
+          shutdown: () => exportLogs.shutdown(), forceFlush: () => exportLogs.forceFlush(),
+        }] });
+        struct.init({ ingestKey: process.env.STRUCT_INGEST_KEY, consoleCapture: true,
+          loggerProvider: provider, instrumentations: false, observations: false });
+        const gauge = api.metrics.getMeter('cart').createObservableGauge('in.cart');
+        const report = point => { point.observe(2); console.info("callback cart=123"); };
+        gauge.addCallback(report);
+        const timer = setTimeout(() => { throw Error('no diagnostics'); }, 5000);
+        Promise.all([api.metrics.getMeterProvider().forceFlush(), failures.promise]).then(async () => {
+          clearTimeout(timer);
+          gauge.removeCallback(report);
+          console.log('cart=456');
+          await struct.shutdown();
+          await provider.shutdown();
+        });
+      `], { STRUCT_INGEST_URL: old.endpoint, FILTERED_URL: sink.endpoint, STRUCT_CONSOLE_CAPTURE: enabled });
+      expect(result.stderr).toBe('delivery failed\n'.repeat(3));
+      expect(result.stdout).toBe('callback cart=123\ncart=456\n');
+      const bodies = (receiver: OtlpSink, index = 0) => receiver.to('/v1/logs').slice(index)
+        .flatMap(r => itemsOf(decodeLogs(r.body)).map(l => l.body));
+      expect(bodies(old)).toEqual(Array(100).fill('old log'));
+      expect(bodies(sink, first)).toEqual(['callback cart=hidden', 'cart=hidden']);
+    } finally {
+      await old.close();
+    }
+  });
+
+  it.each(['hang', '503:8'])('starts the shared drain with full batches still waiting on %s', async response => {
+    const receiver = await OtlpSink.start({ then: response });
+    try {
+      const result = await run(['--require', register, '--import', start, '-e', `
+        const { trace, metrics } = require('@opentelemetry/api');
+        const { struct } = require('@struct-ai/sdk');
+        const tracer = trace.getTracer('shop');
+        const privateLog = struct.getLogger('shop');
+        for (let i = 0; i < 100; i++) {
+          console.info("line");
+          privateLog.emit({ body: "manual" });
+          tracer.startSpan("work").end();
+          struct.agent({name:"order"}, () => i);
+        }
+        metrics.getMeter('shop').createCounter('items').add(1);
+        void metrics.getMeterProvider().forceFlush();
+        let idle;
+        setTimeout(() => { idle = Date.now(); }, 250);
+        process.once('beforeExit', () => process.stderr.write(String(Date.now() - idle)));
+      `], { ...localScope, STRUCT_CONSOLE_CAPTURE: 'true', STRUCT_INGEST_URL: receiver.endpoint });
+      expect(Number(result.stderr)).toBeLessThan(1200);
+      expect(receiver.to('/v1/traces')).toHaveLength(2);
+      expect(receiver.to('/v1/logs')).toHaveLength(2);
+      expect(receiver.to('/v1/metrics')).toHaveLength(1);
+    } finally {
+      await receiver.close();
+    }
+  }, 10000);
+
+  it('keeps app timers, not the collection timeout, alive during an observable callback', async () => {
+    const result = await run(['--require', register, '-e', `
+      const { metrics } = require('@opentelemetry/api');
+      const gauge = metrics.getMeter('shop').createObservableGauge('pending');
+      gauge.addCallback(() => {
+        setTimeout(() => process.stdout.write("app "), 150);
+        return new Promise(() => {});
+      });
+      void metrics.getMeterProvider().forceFlush();
+      process.once('beforeExit', () => process.stdout.write('drain'));
+    `]);
+    expect(result.stdout).toBe('app drain');
+  }, 10000);
+});
 const poll = '/api/observations/runtime/config';
 const hook = 'globalThis[Symbol.for("struct.observations.load-hook/1")]';
 const loadSupported =
@@ -262,6 +413,27 @@ describe.skipIf(!loadSupported)('combined Node startup', () => {
       }
     }
   );
+
+  it.each(['--require', '--import'])('lets an idle app drain while a health retry waits with %s', async (flag) => {
+    const receiver = await OtlpSink.start({ then: '503:45' });
+    const app = run([flag, start, '-e', `
+      let idle;
+      process.stdin.once('end', () => { idle = Date.now(); }).resume();
+      process.once('beforeExit', () => process.stdout.write(String(Date.now() - idle)));
+    `], { ...localScope, STRUCT_OBSERVATIONS: 'on', STRUCT_API_URL: receiver.endpoint,
+      STRUCT_INGEST_URL: receiver.endpoint, STRUCT_INGEST_KEY: 'sk-v1.synthetic.test' });
+    try {
+      const [post] = await receiver.waitFor('/v1/logs');
+      expect(itemsOf(decodeLogs(post!.body))[0]?.eventName).toBe('struct.observations.health');
+      app.child.stdin?.end();
+      const ended = performance.now();
+      expect(Number((await app).stdout)).toBeLessThan(1200);
+      expect(performance.now() - ended).toBeLessThan(4000);
+      expect(receiver.to('/v1/logs')).toHaveLength(1);
+    } finally {
+      await receiver.close();
+    }
+  });
 
   it.each([
     { key: 'sk-v1.synthetic.test', message: 'STRUCT_API_URL' },
