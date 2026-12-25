@@ -18,6 +18,8 @@ WORKFLOW_JOBS = {
     # No suite runs this workflow. The scope job lints it and runs its release tests;
     # a manual Release dispatch rehearses the candidate.
     ".github/workflows/release.yml": set(),
+    # Runs itself on a pull request that changes it.
+    ".github/workflows/python-newest-packages.yml": set(),
 }
 
 

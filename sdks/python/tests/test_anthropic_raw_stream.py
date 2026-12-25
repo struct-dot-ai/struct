@@ -23,7 +23,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import anthropic
-import httpx
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -33,6 +32,14 @@ from opentelemetry.trace import SpanKind, StatusCode
 from struct_sdk import anthropic as struct_anthropic
 from struct_sdk import core as struct_core
 from struct_sdk.core import ContentCaptureMode, StructSDK, _PendingToolCallQueue, _patched_integrations, _pending_tool_calls
+
+# anthropic builds its clients on httpx, and newer releases on httpx2.
+httpx: Any = getattr(anthropic._base_client, "httpx2", None) or anthropic._base_client.httpx
+
+
+def _dropped(error: type[Exception]) -> type[Exception]:
+    """What an app gets when ``error`` breaks a response's body: newer releases raise their own error."""
+    return anthropic.APIConnectionError if hasattr(anthropic._streaming, "BaseResponseBody") else error
 
 
 class _Exporter(InMemorySpanExporter):
@@ -276,11 +283,11 @@ async def test_async_with_block_exit_ends_once(sdk: StructSDK, exporter: _Export
 
 def test_error_mid_stream_is_recorded_and_reraised_unchanged(sdk: StructSDK, exporter: _Exporter) -> None:
     stream = _sync_create(sdk, _text_events(), fail_after=3)(**_KWARGS)
-    with pytest.raises(httpx.ReadError, match="stream dropped"):
+    with pytest.raises(_dropped(httpx.ReadError), match="stream dropped"):
         list(stream)
     span = _only(exporter)
     assert span.status.status_code == StatusCode.ERROR
-    assert (span.attributes or {})["error.type"] == "ReadError"
+    assert (span.attributes or {})["error.type"] == _dropped(httpx.ReadError).__name__
     # What arrived before the drop is still recorded.
     assert (span.attributes or {})["gen_ai.response.id"] == "msg_stream_1"
 
@@ -288,7 +295,7 @@ def test_error_mid_stream_is_recorded_and_reraised_unchanged(sdk: StructSDK, exp
 @pytest.mark.asyncio
 async def test_async_error_mid_stream_is_recorded_and_reraised(sdk: StructSDK, exporter: _Exporter) -> None:
     stream = await _async_create(sdk, _text_events(), fail_after=3)(**_KWARGS)
-    with pytest.raises(httpx.ReadError):
+    with pytest.raises(_dropped(httpx.ReadError)):
         async for _ in stream:
             pass
     assert _only(exporter).status.status_code == StatusCode.ERROR
@@ -1029,8 +1036,8 @@ def test_a_host_error_with_a_raising_traceback_getter_propagates_from_a_pull(
         list(stream)
     except BaseException as e:  # noqa: BLE001 — the exact host error must arrive
         caught = e
-    assert type(caught) is _HostileReadError
-    assert (_only(exporter).attributes or {})["error.type"] == "_HostileReadError"
+    assert type(caught) is _dropped(_HostileReadError)
+    assert (_only(exporter).attributes or {})["error.type"] == _dropped(_HostileReadError).__name__
 
 
 @pytest.mark.asyncio
@@ -1044,7 +1051,7 @@ async def test_a_host_error_with_a_raising_traceback_getter_propagates_from_an_a
             pass
     except BaseException as e:  # noqa: BLE001
         caught = e
-    assert type(caught) is _HostileReadError
+    assert type(caught) is _dropped(_HostileReadError)
     assert len(exporter.chat()) == 1
 
 
