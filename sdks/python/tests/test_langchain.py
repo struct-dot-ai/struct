@@ -1099,8 +1099,10 @@ class TestAppsOwnCallbacks:
         assert _find_spans(span_exporter, "chat ") == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("attached_to", ["call", "model"])
+    @pytest.mark.parametrize("inline", [False, True])
     async def test_a_text_models_span_leaves_out_the_apps_start_callbacks(
-        self, sdk: StructSDK, span_exporter: InMemorySpanExporter
+        self, sdk: StructSDK, span_exporter: InMemorySpanExporter, inline: bool, attached_to: str
     ) -> None:
         pytest.importorskip("langchain_core")
         from langchain_core.callbacks import AsyncCallbackHandler
@@ -1110,19 +1112,24 @@ class TestAppsOwnCallbacks:
         finished = []
 
         class Slow(AsyncCallbackHandler):
+            run_inline = inline
+
             async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
                 await asyncio.sleep(0.01)
                 finished.append(time.time_ns())
 
+        handlers: Any = {attached_to: [Slow()]}
         unpatch()
         patch(sdk)
         try:
-            await FakeListLLM(responses=["ok"]).agenerate(["a", "b"], callbacks=[Slow()])
+            model = FakeListLLM(responses=["ok"], callbacks=handlers.get("model"))
+            await model.agenerate(["a", "b"], callbacks=handlers.get("call"))
         finally:
             unpatch()
-        started = [span.start_time for span in _find_spans(span_exporter, "chat ")]
-        assert len(started) == len(finished) == 2
-        assert min(started) >= max(finished)
+        started = sorted(span.start_time for span in _find_spans(span_exporter, "chat "))
+        left_out = [start >= end for start, end in zip(started, sorted(finished), strict=True)]
+        # LangChain runs inline handlers one after another, and the model's come after Struct's.
+        assert left_out == [not inline or attached_to == "call"] * 2
 
 
 def _callbacks(kind: str, ran: list[tuple[str, str]]) -> Any:
