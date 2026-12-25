@@ -70,6 +70,8 @@ For AWS, Azure, Google Cloud, Kubernetes and Snowflake, `struct connect <provide
 | `struct connections rotate <id>`                                  | Replace credentials using the provider's supported secret input (`--stdin`, env var, file flag) or Snowflake key-pair flow (`--print-commands` / `--key-pair`) |
 | `struct connections remove <id> --yes`                            | Remove a connection; refused with `connection_in_use` while an SSH tunnel uses an AWS role. Confirm its effect before running in a setup script               |
 
+Removing an Azure, Google Cloud or Kubernetes connection also deletes the credential Struct stored for it. The credential stays in two cases: another connection still uses it, or the connection you removed is an older one that was never linked to it (`credentialId` is `null` in `struct connections show <id> --json`). The command's message says whether the credential was deleted. Removal does not revoke access at the provider. To do that, delete the client secret in Microsoft Entra ID, the service account key in Google Cloud, or Struct's ServiceAccount token Secret in the cluster. For a kubeconfig, revoke its credentials.
+
 ## Cloud metric polling
 
 CLI **6.0.0 or newer**. Struct can pull infrastructure metrics from connected AWS, Azure and Google Cloud accounts using each connection's read-only credentials and store them as workspace metrics. Your cloud provider bills those API reads to your cloud account.
