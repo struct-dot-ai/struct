@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import logging
 import os
 import sys
 import threading
@@ -373,7 +372,7 @@ def _check_uwsgi(health: ObservationHealth) -> None:
             "uwsgi:fork", code="uwsgi_fork_unrepaired", reason="incompatible"
         )
     if missing:
-        logging.getLogger("struct_sdk").warning(
+        core.logger.warning(
             "Struct: uWSGI workers capture no Observations: they need %s", " and ".join(missing)
         )
 

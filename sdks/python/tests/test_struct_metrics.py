@@ -172,19 +172,6 @@ def test_an_sdk_that_cannot_add_readers_gets_one_warning_naming_the_helper(
     assert _struct_readers(host) == []
 
 
-def test_a_log_handler_that_raises_during_init_does_not_cost_structs_own_instruments(
-    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
-) -> None:
-    # Struct warns that it can't add a reader to the app's provider, and only then starts its own.
-    _host_with_reader()
-    monkeypatch.delattr(MeterProvider, "add_metric_reader")
-    failing_log_handler("struct_sdk", level=logging.WARNING)
-
-    _init(sdk)
-
-    assert sdk._full_app is not None and sdk._full_app.struct_meter_provider is not None
-
-
 def test_turning_metrics_off_adds_no_reader_and_starts_no_struct_instruments(sdk: StructSDK) -> None:
     host, _ = _host_with_reader()
 

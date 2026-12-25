@@ -95,7 +95,6 @@ from __future__ import annotations
 import contextvars
 import functools
 import json
-import logging
 import time
 from typing import TYPE_CHECKING, Any, Callable, Generator, NamedTuple, Optional
 
@@ -123,12 +122,13 @@ from struct_sdk._genai_content import (
     span_error_description,
     truncate_and_serialize,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import record_content
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.openai")
+logger = own_logger("struct_sdk.openai")
 
 # Exact client class names (sync, async, shared base — the base covers
 # customer subclasses via the MRO without substring matching) and Azure

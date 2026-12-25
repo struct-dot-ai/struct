@@ -3371,17 +3371,31 @@ def test_copy_ddtrace_otel_sends_struct_a_copy_and_the_argument_wins(
     assert _copied(captured) == (copies, copies)
 
 
-def test_a_log_handler_that_raises_during_init_does_not_cost_the_apps_logs(
-    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
+def test_a_library_is_instrumented_although_a_log_handler_raises_on_its_instrumentors_warning(
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
 ) -> None:
-    # Struct notes at INFO that it copies no ddtrace metrics, and only then reaches the app's logs.
-    host_lp, _ = _ddtrace_set_up_otel(monkeypatch, logs=False, metrics_=True)
-    failing_log_handler("struct_sdk", level=logging.INFO)
+    """The instrumentor's module makes its logger while Struct loads it, during init()."""
+    on: list[bool] = []
 
-    _init(sdk)
-    _app_logs_and_counts(sdk, host_lp)
+    class Instrumentor:
+        is_instrumented_by_opentelemetry = False
 
-    assert _copied(captured) == (True, False)
+        def instrument(self, **kwargs: Any) -> None:
+            self.logger.warning("an old release of the library")
+            on.append(True)
+
+    def load() -> type[Instrumentor]:
+        Instrumentor.logger = logging.getLogger(f"opentelemetry.instrumentation.{uuid.uuid4()}")
+        return Instrumentor
+
+    entry_point = types.SimpleNamespace(name="requests", dist=None, load=load)
+    monkeypatch.setattr(_auto, "_instrumentor_entry_points", lambda: [entry_point])
+    monkeypatch.setattr("opentelemetry.instrumentation.dependencies.get_dist_dependency_conflicts", lambda dist: None)
+    failing_log_handler(None, level=logging.WARNING)
+
+    _init(sdk, auto_instrument=True)
+
+    assert on == [True]
 
 
 def test_copy_ddtrace_otel_is_kept_until_a_deferred_start(

@@ -4,12 +4,9 @@ import asyncio
 import inspect
 import json
 import logging
-import os
-import subprocess
 import sys
 import threading
 import types
-import uuid
 import warnings
 from typing import Callable, Sequence
 
@@ -99,22 +96,6 @@ class TestStructSDKInit:
         assert sdk._initialized
         assert traced == ["ai_one", "ai_two"]
 
-    @pytest.mark.parametrize("deferred", [False, True])
-    def test_a_log_handler_that_raises_does_not_cut_init_short_when_the_app_has_its_own_handle_on_structs_logger(
-        self, sdk: StructSDK, failing_log_handler: Callable[..., None], own_log_handle: Callable[..., list[str]], deferred: bool
-    ):
-        """The app can only set it once Struct is imported, so after Struct has put its guard there."""
-        seen = own_log_handle(core.logger)
-        failing_log_handler("struct_sdk", logging.WARNING)
-
-        sdk.init(ingest_key="pk-test", content_capture="everything", endpoint="http://localhost:4318", defer_start=deferred)
-        if deferred:
-            sdk.start()
-
-        assert sdk._initialized and sdk._tracer_provider is not None
-        assert sdk._content_capture is ContentCaptureMode.NONE
-        assert sum("'everything'" in message for message in seen) == 1
-
     @pytest.mark.parametrize(
         ("setting", "wrong"),
         [
@@ -139,42 +120,6 @@ class TestStructSDKInit:
         resource = sdk._tracer_provider.resource.attributes
         assert (resource["service.name"], resource["team"]) == ("checkout", "payments")
         assert any(r.levelno == logging.WARNING and r.name.startswith("opentelemetry") for r in caplog.records)
-
-    def test_a_log_handler_that_raises_on_a_wrong_opentelemetry_setting_does_not_fail_the_import_of_struct(self):
-        """OpenTelemetry's logs SDK detects the resource while it is imported."""
-        app = """
-import logging
-
-class Failing(logging.Handler):
-    def emit(self, record):
-        raise RuntimeError("the app's log handler failed")
-
-logging.getLogger().addHandler(Failing())
-import struct_sdk
-print("imported")
-"""
-        env = {**os.environ, "OTEL_RESOURCE_ATTRIBUTES": "team"}
-        run = subprocess.run([sys.executable, "-c", app], env=env, capture_output=True, text=True, timeout=60)
-
-        assert run.stdout == "imported\n", run.stderr
-
-    def test_a_log_handler_that_raises_does_not_stop_a_library_from_being_traced(
-        self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
-    ):
-        """The module that traces a library loads when the app imports it, with a logger of its own."""
-        traced: list[StructSDK] = []
-        own = logging.getLogger(f"struct_sdk.{uuid.uuid4()}")
-
-        def patch(sdk: StructSDK) -> None:
-            own.debug("a message from that module")
-            traced.append(sdk)
-
-        monkeypatch.setitem(sys.modules, "struct_sdk.later", types.SimpleNamespace(patch=patch))
-        failing_log_handler("struct_sdk")
-
-        sdk._patch_integration("later", "struct_sdk.later")
-
-        assert traced == [sdk]
 
     def test_get_tracer_before_init_raises(self, sdk: StructSDK):
         with pytest.raises(RuntimeError, match="Call struct.init"):

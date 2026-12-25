@@ -131,24 +131,6 @@ def failing_log_handler(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..
         target.setLevel(level)
 
 
-@pytest.fixture()
-def own_log_handle(monkeypatch: pytest.MonkeyPatch) -> Callable[[logging.Logger], list[str]]:
-    """Call it to give a logger a ``handle`` of the app's own, which passes every record on. The
-    list it returns gets each message."""
-
-    def give(source: logging.Logger) -> list[str]:
-        seen: list[str] = []
-
-        def handle(record: logging.LogRecord) -> None:
-            seen.append(record.getMessage())
-            logging.Logger.handle(source, record)
-
-        monkeypatch.setattr(source, "handle", handle)
-        return seen
-
-    return give
-
-
 @pytest.fixture(autouse=True)
 def _stub_observation_runtime_transport(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Public init gets the same network isolation as the ordinary OTLP exporters.

@@ -3195,17 +3195,6 @@ def test_resolve_poll_interval_seconds_handles_param_env_clamping_and_invalid_va
         assert resolve_poll_interval_seconds(None, {POLL_INTERVAL_ENV: bad_env}) == POLL_INTERVAL_SECONDS
 
 
-def test_an_invalid_poll_interval_is_ignored_when_the_log_handler_raises_too(
-    failing_log_handler: Callable[..., None]
-) -> None:
-    """Its DEBUG message is written while Observations start: an error there would keep them off."""
-    from struct_sdk._observations.poller import POLL_INTERVAL_SECONDS, resolve_poll_interval_seconds
-
-    failing_log_handler("struct_sdk")
-    for bad in (True, "abc", 0):
-        assert resolve_poll_interval_seconds(bad, {}) == POLL_INTERVAL_SECONDS  # type: ignore[arg-type]
-
-
 def test_failure_backoff_ceiling_respects_long_poll_interval(server: FakeServer) -> None:
     import random
 

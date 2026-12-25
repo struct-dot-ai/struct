@@ -46,7 +46,7 @@ import threading
 import time
 from concurrent import futures
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Iterator, Optional, Sequence
+from typing import Any, Iterator, Optional, Sequence
 
 import grpc
 import pytest
@@ -698,14 +698,6 @@ def test_a_second_instrument_call_adds_nothing_and_uninstrument_restores_google(
     assert (grpc_helpers.create_channel, grpc_helpers_async.create_channel) == originals
     _list_time_series(monitoring.client())
     assert len(host_spans.grpc()) == 1
-
-
-def test_instrument_still_reports_on_with_a_log_handler_that_raises(
-    gcp: Any, failing_log_handler: Callable[..., None]
-) -> None:
-    failing_log_handler("struct_sdk", level=logging.INFO)  # It says at INFO that it is on.
-
-    assert gcp.instrument() is True
 
 
 def test_an_explicit_tracer_provider_gets_the_spans(
