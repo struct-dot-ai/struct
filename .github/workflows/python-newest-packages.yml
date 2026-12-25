@@ -33,65 +33,21 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
-          # Rehearsal: the first attempt fails here.
-          version: ${{ github.run_attempt == 1 && '0.0.0' || '0.12.19' }}
-          enable-cache: false
-      - id: test
-        run: |
-          # Rehearsal: which packages run depends on the attempt.
-          case ${{ github.run_attempt }} in
-            3 | 4)
-              sed -i '/^KNOWN = {$/,/^}$/c KNOWN = {}' sdks/python/scripts/newest_packages.py
-              python3 sdks/python/scripts/newest_packages.py mcp ;;
-            5) python3 .github/rehearse_limits.py hangs ;;
-            *) python3 sdks/python/scripts/newest_packages.py langgraph ;;
-          esac
-
-  limits:
-    name: Rehearsal, packages that hang and fail
-    if: github.run_attempt == 1
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-        with:
           version: '0.12.19'
           enable-cache: false
-      - run: |
-          grep PRETTY_NAME /etc/os-release && python3 --version && uv --version
-          python3 .github/rehearse_limits.py
+      - id: test
+        run: python3 sdks/python/scripts/newest_packages.py
 
   # The only job that can write to the repository. It runs nothing from the packages tested above.
   alert:
     name: Tell a person
     needs: test
-    if: ${{ always() }} # Rehearsal: also on this pull request
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Rehearsal: it can't write issues, and gh is replaced by a file that keeps them.
     permissions:
-      contents: read
+      issues: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: rehearsal/issues.json
-          key: rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: rehearsal-${{ github.run_id }}-
-      - name: Rehearsal, put the stand-in for gh first
-        run: |
-          mkdir -p rehearsal/bin
-          [ -s rehearsal/issues.json ] || echo '[{"number": 1, "title": "Daily Python SDK tests on the newest AI packages need attention", "body": "", "open": true, "by": "a-stranger", "comments": []}]' > rehearsal/issues.json
-          { echo '#!/usr/bin/env python3'; cat .github/rehearse_alert.py; } > rehearsal/bin/gh
-          chmod +x rehearsal/bin/gh
-          echo nothing > rehearsal/done
-          echo "$PWD/rehearsal/bin" >> "$GITHUB_PATH"
-          { echo "ISSUES=$PWD/rehearsal/issues.json"; echo "DONE=$PWD/rehearsal/done"; } >> "$GITHUB_ENV"
       - name: Open, update or close the issue
         env:
           ASSIGNEE: nimeshmc
@@ -121,12 +77,3 @@ jobs:
           if ! grep -qF -- "$(tail -n 1 <<< "$MESSAGE")" <<< "$posted"; then
             gh issue comment "$issue" --body "$body"
           fi
-      - name: Rehearsal, what the step above did
-        if: always()
-        run: |
-          echo "The step above: $(cat rehearsal/done)"
-          jq -r '.[1:][] | "\n===== #\(.number), \(if .open then "open" else "closed" end), assigned to \(.assignee)\n\(.title)\n\n\(.body)", (.comments[] | "\n--- comment\n\(.body)")' rehearsal/issues.json
-      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: rehearsal/issues.json
-          key: rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
