@@ -703,14 +703,20 @@ class _ModelCall:
                 call.before = other.before
 
     def __call__(self) -> bool:
-        running = _langchain_code(sys._getframe(1))
-        if running:
-            return running == "model"
+        running, manager = _langchain_code(sys._getframe(1))
+        if running == "callback":
+            return False
+        # This key can be from an earlier call: LangChain reports an async text model's start
+        # on another task, and a call whose span couldn't be made sets no key. So the model's
+        # own run decides if the stack shows it.
+        run = self.runs.get(str(getattr(manager, "run_id", None)))
+        if run is not None and run.span is not None:
+            return True
         # The stack doesn't show who started this task or thread, so its request counts as
         # the model's while a LangChain call that began on another one is open. LangChain's
         # OpenAI and Anthropic packages open async streams with ``asyncio.wait_for``, which
         # starts a task before Python 3.12.
-        here = _task_or_thread()
+        here = None if running else _task_or_thread()
         call: Optional[_ModelCall] = self
         while call is not None:
             if call.started_on != here and call.key in call.runs:
@@ -719,15 +725,15 @@ class _ModelCall:
         return False
 
 
-def _langchain_code(frame: Any) -> Optional[str]:
-    """What the closest LangChain code on the stack runs: a ``"model"``, or an app's
-    ``"callback"``."""
+def _langchain_code(frame: Any) -> tuple[Optional[str], Any]:
+    """What the closest LangChain code on the stack runs: a ``"model"``, with its run
+    manager, or an app's ``"callback"``."""
     while frame is not None:
         module, name = str(frame.f_globals.get("__name__")), frame.f_code.co_name
         if module.startswith("langchain_core.language_models."):
-            return "model"
+            return "model", frame.f_locals.get("run_manager")
         if module == "langchain_core.callbacks.manager":
-            return "callback"
+            return "callback", None
         # LangChain runs sync callbacks, and models without async methods, on threads
         # of their own.
         if name.startswith("on_") or name in ("_generate", "_stream", "_call"):
@@ -735,11 +741,11 @@ def _langchain_code(frame: Any) -> Optional[str]:
 
             owner = frame.f_locals.get("self")
             if isinstance(owner, BaseLanguageModel):
-                return "model"
+                return "model", frame.f_locals.get("run_manager")
             if isinstance(owner, BaseCallbackHandler):
-                return "callback"
+                return "callback", None
         frame = frame.f_back
-    return None
+    return None, None
 
 
 def _task_or_thread() -> int:

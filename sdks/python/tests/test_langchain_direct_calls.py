@@ -25,6 +25,7 @@ import httpx
 import openai
 import pytest
 from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
+from langchain_core.language_models import FakeListLLM
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
@@ -202,6 +203,16 @@ class _ChatThatContinuesInAThread(_ChatThatContinues):
     _astream = BaseChatModel._astream
 
 
+class _Text(FakeListLLM):
+    """A text-only model on the ``openai`` client."""
+
+    provider: Any
+    responses: list[str] = []
+
+    async def _acall(self, prompt: str, *args: Any, **kwargs: Any) -> str:
+        return (await self.provider.aask(prompt)).choices[0].message.content
+
+
 class _Worker:
     """A background task that makes every request it is asked for, until it is cancelled."""
 
@@ -296,6 +307,14 @@ async def _answered_for_two_prompts(app: _App, call: Any) -> None:
     await call(app)
 
 
+async def _answered_by_a_text_model(app: _App, call: Any) -> None:
+    # LangChain reports a text-only model's start on another task, so its request is made
+    # with the key of the call before it.
+    await app.langchain().ainvoke("hi")
+    await app.langchain(_Text).ainvoke("hi")
+    await call(app)
+
+
 async def _streamed_to_the_end(app: _App, call: Any) -> None:
     async for _ in app.langchain().astream("hi"):
         pass
@@ -371,6 +390,7 @@ async def _on_a_thread(app: _App) -> None:
 _ENDED = [
     _answered,
     _answered_for_two_prompts,
+    _answered_by_a_text_model,
     _streamed_to_the_end,
     _stream_left_early,
     _failed,
@@ -659,6 +679,24 @@ def test_a_streamed_answer_can_end_where_it_did_not_start(
 
     assert _recorded(span_exporter) == {"langchain": 2}
     assert [r.getMessage() for r in caplog.records if "Failed to detach context" in r.getMessage()] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [_invoke, _ainvoke, _stream, _astream])
+async def test_a_request_keeps_its_own_span_when_langchains_cannot_be_made(
+    app: _App, span_exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch, run: Any
+) -> None:
+    handler: Any = struct_langchain.get_langchain_handler()
+    await run(app.langchain(), "hi")
+    with monkeypatch.context() as broken:
+        broken.setattr(handler, "_tracer", None)
+        await run(app.langchain(), "unrecorded")
+    await run(app.langchain(), "hi")
+
+    assert app.provider.asked_for == ["hi", "unrecorded", "hi"]
+    assert _recorded(span_exporter) == {"langchain": 2, "unrecorded": 1}
+    assert span_exporter.get_finished_spans()[1].attributes["gen_ai.usage.input_tokens"] == 10
+    assert handler._runs == {}
 
 
 # --- a task that outlives the call it was started in -------------------------

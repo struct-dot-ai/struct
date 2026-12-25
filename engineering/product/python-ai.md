@@ -73,12 +73,20 @@ Verified by: [test_provider_detection.py](../../sdks/python/tests/test_provider_
 Prefer the enclosing manual agent, then LangChain, then direct provider instrumentation. Attach
 children to the existing owner so a single invocation yields one span at each level.
 
-A LangChain model's span covers every provider request the model makes. A request the application
-makes itself has its own span: from a callback, between the pieces of a streamed answer or after the
-call. The call stack tells the two apart. It doesn't show who started a task or thread, so a request
-with no LangChain code on its stack counts as the model's there until the LangChain call ends. The
-exception is a custom model that sends from a background task it keeps between calls: its requests
-have spans of their own once the call that started the task has ended, and tokens can count twice.
+A LangChain chat model's span covers the provider requests the model makes. A request the
+application makes itself has its own span: from a callback, between the pieces of a streamed answer
+or after the call. The call stack tells the two apart. It doesn't show who started a task or thread,
+so a request with no LangChain code on its stack counts as the model's there until the LangChain call
+ends. An async call to a text-only model can also have a provider span, the only one with its tokens.
+
+Two kinds of custom model are exceptions. Some of their requests have spans of their own, and tokens
+can count twice:
+
+- A model that sends from a background task it keeps between calls, once the call that started the
+  task has ended.
+- A model that makes several requests for one streamed answer, when the application reads the pieces
+  in separate contexts, such as on different threads, or finishes the answer after a span of its own
+  that was open at the start has ended.
 
 See the tests `test_struct_agent_wrap_yields_single_invoke_agent`,
 `test_an_apps_own_call_is_recorded_next_to_langchains`,

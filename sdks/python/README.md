@@ -567,8 +567,13 @@ make through `asyncio.gather` or, before Python 3.12, `asyncio.wait_for`, in a
 callback or between the pieces of a streamed answer. A LangChain call never ends
 if a callback refuses it or, before `langchain-core` 1.9.2, if it is cancelled.
 
-A custom LangChain model that sends its requests from a background task it keeps
-between calls can have two spans for one call, and its tokens can count twice.
+Two kinds of custom LangChain model can have more than one span for a call, and
+their tokens can count twice:
+
+- A model that sends its requests from a background task it keeps between calls.
+- A model that makes several requests for one streamed answer, if your app reads
+  the pieces on different threads, or starts the stream inside one of its own
+  spans and finishes it after that span has ended.
 
 #### LiteLLM
 
