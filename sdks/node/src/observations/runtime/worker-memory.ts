@@ -79,7 +79,7 @@ const PUBLISHED_WORDS = 5;
 
 /** A message starts with its kind and its whole length. The kinds of a record's messages are in `worker-records.ts`. */
 export const MESSAGE_HEAD_BYTES = 5;
-/** The message with some of a module's functions. */
+/** The message with some of a module's functions, from `worker-link.ts`. */
 export const MODULE = 4;
 /** Kept free of records and modules, so what a count means can still be written once they no longer fit. */
 export const SPARE_BYTES = 16 * 1024;

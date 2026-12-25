@@ -5,7 +5,7 @@
  *
  * What the worker can't pass on it counts, by reason and definition, in the block itself. So the
  * main thread learns of every lost record even when the block is full or the worker is terminated.
- * The modules a worker loads arrive in the same order.
+ * The modules a worker loads (`worker-link.ts`) arrive in the same order.
  */
 import { append, saved, utf8, viewLength } from './primordials.js';
 import { drawRandom, type MetricAction, type PassOn } from './core/core.js';
@@ -346,7 +346,7 @@ export class RecordReader {
   }
 }
 
-/** The module whose functions are listed in these parts, of which some may be missing yet. */
+/** The module whose functions `worker-link.ts` listed in these parts, of which some may be missing yet. */
 export function readModule(listings: Record<number, string>): WorkerModule {
   const module: WorkerModule = { file: '', sites: [], unguarded: [] }, parts = saved.keys(listings);
   for (let l = 0; l < parts.length; l++) {

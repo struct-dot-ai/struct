@@ -178,6 +178,13 @@ poll number before writing the two times and again afterwards. A worker takes th
 number is even, and still the same once it has read both. Otherwise it leaves them to its next call. So
 no poll is taken over twice, which could start configuration again that had expired since.
 
+A worker that can't take new configuration, say because the app is out of stack, captures nothing until
+the next poll and then tries again. What it captured until then may be what was just turned off.
+
+A worker tells the main thread which functions it loaded, as far as half of its room for messages goes.
+A function that is called goes first, with its part of the file. The main thread needs that to take in
+what the function measures, and a worker with a short job may never call another one.
+
 A worker adds up metrics in one of its block's two tables. To read one, the main thread first names
 the other. The worker marks that it is adding before it looks which table is named, so the main
 thread sees that mark, or nothing changes any more in the table it reads. If the worker stopped in
@@ -213,11 +220,15 @@ had`, `hands a worker whole publications only, however often the main thread rep
 `lets configuration go stale in a worker when it does on the main thread, by either clock`,
 `takes each poll over once and whole, wherever the next comes in between, so none starts expired
 configuration again`, `misses no call of a worker, when the main thread first asks for one and then
-looks` and `miss nothing while the worker measures, and are whole when it is terminated`.
+looks`, `miss nothing while the worker measures, and are whole when it is terminated`,
+`tells the main thread of the function that is called first, though its file has more than there is room
+for` and `stops capturing when it can't take new Observations, and tries again after the next poll`.
 
 Verified by: [worker-memory.test.ts](../../sdks/node/test/observations/worker-memory.test.ts)
 
 Verified by: [worker-metrics.test.ts](../../sdks/node/test/observations/worker-metrics.test.ts)
+
+Verified by: [worker-capture.test.ts](../../sdks/node/test/observations/worker-capture.test.ts)
 
 ## NODE-HEALTH-1 — Retry Observation health independently
 
