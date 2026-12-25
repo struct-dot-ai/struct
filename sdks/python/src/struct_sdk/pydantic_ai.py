@@ -37,7 +37,8 @@ Owner per span: the Anthropic/OpenAI patches stand down only for the provider
 call pydantic-ai itself makes under its ``chat`` span. Struct wraps the
 ``request`` / ``request_stream`` of pydantic-ai's provider models whose SDKs it
 patches (``OpenAIResponsesModel``, ``OpenAIChatModel``, ``AnthropicModel``,
-``GoogleModel``): while one runs, or while a stream opens, under a recording
+``GoogleModel``) or whose package is traced otherwise
+(``BedrockConverseModel``): while one runs, or while a stream opens, under a recording
 pydantic-ai ``chat`` span, ``struct.suppress_genai`` is set. pydantic-ai keeps
 its ``chat`` span current in the caller's task while a stream is consumed, so
 holding the key for the whole span would also silence the caller's own model
@@ -97,12 +98,14 @@ logger = logging.getLogger("struct_sdk.pydantic_ai")
 _SCOPE = "pydantic-ai"
 _MESSAGE_FORMAT_VERSION = 6
 
-# pydantic-ai models that call an SDK Struct patches. Their provider call is
-# the boundary where the provider patch must stand down.
+# pydantic-ai models that call an SDK Struct patches, or one that makes spans of
+# its own. Their provider call is the boundary where the provider patch must stand
+# down, and where the package's span is for the chat span.
 _PROVIDER_MODELS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("pydantic_ai.models.openai", ("OpenAIResponsesModel", "OpenAIChatModel")),
     ("pydantic_ai.models.anthropic", ("AnthropicModel",)),
     ("pydantic_ai.models.google", ("GoogleModel",)),
+    ("pydantic_ai.models.bedrock", ("BedrockConverseModel",)),
 )
 
 # InstrumentationSettings methods that only build telemetry, and what each

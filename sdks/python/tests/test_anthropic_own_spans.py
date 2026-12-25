@@ -35,9 +35,9 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.sdk.trace.sampling import Decision, StaticSampler
 from opentelemetry.trace import StatusCode
 
-from struct_sdk import _anthropic_spans, core
+from struct_sdk import _package_spans, core
 from struct_sdk import anthropic as struct_anthropic
-from struct_sdk._anthropic_spans import _scope
+from struct_sdk._package_spans import _scope
 from struct_sdk._genai_content import AG2_SCOPE
 from struct_sdk.pydantic_ai import _GuardedTracer
 
@@ -214,7 +214,7 @@ def test_every_form_of_call_counts_once(backends: _Backends, form: str) -> None:
     assert record["gen_ai.conversation.id"] == "s-1"
     assert record["gen_ai.provider.name"] == ("gcp.vertex_ai" if form == "platform client" else "anthropic")
     assert len(_calls(backends.host())) == 2 - ("never" in form)  # both, as they were made
-    assert not _anthropic_spans._open  # nothing is kept
+    assert not _package_spans._open  # nothing is kept
     assert b"struct_sdk" not in pickle.dumps([span.context for span in backends.host()])  # for a process without Struct
 
 
@@ -256,10 +256,10 @@ def test_a_stream_that_fails_partway_is_one_failed_call(backends: _Backends, ans
 
 
 def test_ag2s_current_chat_span_covers_the_call(backends: _Backends) -> None:
-    """AG2's own tracing says nothing to Struct, and names the model once it has answered."""
+    """AG2's own tracing says nothing to Struct, and names the model only once it has answered."""
     with trace.get_tracer(AG2_SCOPE).start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
         _client().messages.parse(**CALL, output_format=int)
-    backends.one_counted(AG2_SCOPE)
+    assert (backends.one_counted(AG2_SCOPE).attributes or {})["gen_ai.request.model"] == MODEL
 
 
 def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Backends) -> None:
@@ -424,7 +424,7 @@ def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> 
             other.join()
         return at_line
 
-    sys.settrace(lambda frame, event, arg: at_line if frame.f_globals.get("__name__") in ("struct_sdk._anthropic_spans", "opentelemetry.sdk._shared_internal") else None)
+    sys.settrace(lambda frame, event, arg: at_line if frame.f_globals.get("__name__") in ("struct_sdk._package_spans", "opentelemetry.sdk._shared_internal") else None)
     try:
         act()
     finally:
@@ -435,8 +435,8 @@ def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> 
 # For a call's two spans: if the other one has ended, what then happens to this one, and what another thread does meanwhile.
 RACES: dict[str, _Do] = {
     "the other ends": lambda provider, span, other: (False, span.end, other.end),
-    "the other is dropped": lambda provider, span, other: (False, span.end, lambda: (_anthropic_spans._dropped(other.context.span_id), provider.force_flush())),
-    "it is dropped, then a finalizer ends it": lambda provider, span, other: (True, lambda: (_anthropic_spans._dropped(span.context.span_id), provider.force_flush()), span.end),
+    "the other is dropped": lambda provider, span, other: (False, span.end, lambda: (_package_spans._dropped(other.context.span_id), provider.force_flush())),
+    "it is dropped, then a finalizer ends it": lambda provider, span, other: (True, lambda: (_package_spans._dropped(span.context.span_id), provider.force_flush()), span.end),
     "a shutdown before the other ends": lambda provider, span, other: (False, span.end, provider.shutdown),
     "a shutdown after the other ended": lambda provider, span, other: (True, span.end, provider.shutdown),
     "it ends during a shutdown": lambda provider, span, other: (True, provider.shutdown, span.end),
@@ -538,8 +538,8 @@ def test_a_fault_in_the_pairing_costs_only_that_calls_tokens(backends: _Backends
     provider, package, chat = _open_call()
     _, other_package, other_chat = _open_call(provider=provider)
     package.end(), other_package.end()
-    fails_once = mock.Mock(wraps=_anthropic_spans._with, side_effect=[TypeError("once"), *[mock.DEFAULT] * 9])
-    monkeypatch.setattr(_anthropic_spans, "_with", fails_once)
+    fails_once = mock.Mock(wraps=_package_spans._with, side_effect=[TypeError("once"), *[mock.DEFAULT] * 9])
+    monkeypatch.setattr(_package_spans, "_with", fails_once)
     monkeypatch.setattr(core.logger, "debug", mock.Mock(side_effect=OSError("the app's log handler")))
     if at_shutdown:
         provider.shutdown()

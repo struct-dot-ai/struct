@@ -5,7 +5,7 @@ serializers, SigV4 signer, retry handler and response parsers all run exactly
 as they do against AWS. Only the server side is fake: each protocol family the
 application uses has one minimal responder (rest-xml S3, JSON Secrets Manager /
 DynamoDB / SQS / CloudWatch Logs, query STS / CloudWatch / SNS, rest-json
-Bedrock Runtime Converse and Lambda Invoke).
+Bedrock Runtime and Lambda Invoke).
 
 Faults are scripted per operation: ``fail("GetObject", 500, 500)`` makes the
 next two GetObject calls answer 500 before the real response. ``hold`` keeps
@@ -18,10 +18,13 @@ keep it standard-library only.
 
 from __future__ import annotations
 
+import base64
 import json
+import struct
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
@@ -44,6 +47,22 @@ SENSITIVE_VALUES = (
     "sample-object-body-never-exported",
     "sample-message-body-never-exported",
 )
+
+
+_BEDROCK = {
+    "converse": "Converse", "converse-stream": "ConverseStream",
+    "invoke": "InvokeModel", "invoke-with-response-stream": "InvokeModelWithResponseStream",
+}
+
+
+def _event_frame(kind: str, payload: dict[str, Any]) -> bytes:
+    """One event as AWS sends it: lengths, headers, JSON and two checksums."""
+    values = {":event-type": kind, ":content-type": "application/json", ":message-type": "event"}
+    headers = b"".join(bytes([len(k)]) + k.encode() + b"\x07" + struct.pack(">H", len(v)) + v.encode() for k, v in values.items())
+    body = json.dumps(payload).encode()
+    prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+    message = prelude + struct.pack(">I", zlib.crc32(prelude)) + headers + body
+    return message + struct.pack(">I", zlib.crc32(message))
 
 
 @dataclass
@@ -140,8 +159,8 @@ class FakeAws:
             operation = parse_qs(body.decode())["Action"][0]
             responder = self._query
         elif urlsplit(handler.path).path.startswith("/model/"):
-            operation = "Converse"
-            responder = self._converse
+            operation = _BEDROCK[urlsplit(handler.path).path.rpartition("/")[2]]
+            responder = self._bedrock
         elif urlsplit(handler.path).path.startswith("/2015-03-31/functions/"):
             operation = "Invoke"
             responder = self._invoke
@@ -173,7 +192,7 @@ class FakeAws:
             handler.wfile.write(payload)
 
     def _error(self, responder: Any, fault: _Fault, request_id: str) -> tuple[int, dict[str, str], bytes]:
-        if responder in (self._json, self._converse):
+        if responder in (self._json, self._bedrock):
             payload = json.dumps({"__type": fault.code, "message": f"fixture {fault.code}"}).encode()
             return fault.status, {"Content-Type": "application/x-amz-json-1.1", "x-amzn-RequestId": request_id}, payload
         if responder == self._query:
@@ -207,14 +226,32 @@ class FakeAws:
             return 200, {**headers, "Content-Type": "application/xml"}, payload
         return 200, headers, b""
 
-    def _converse(self, operation: str, handler: BaseHTTPRequestHandler, body: bytes, request_id: str) -> tuple[int, dict[str, str], bytes]:
-        result = {
-            "output": {"message": {"role": "assistant", "content": [{"text": COMPLETION}]}},
-            "stopReason": "end_turn",
-            "usage": {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10},
-            "metrics": {"latencyMs": 12},
+    def _bedrock(self, operation: str, handler: BaseHTTPRequestHandler, body: bytes, request_id: str) -> tuple[int, dict[str, str], bytes]:
+        usage = {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10}
+        llama = {"generation": COMPLETION, "prompt_token_count": 7, "generation_token_count": 3, "stop_reason": "stop"}
+        titan = {"inputTextTokenCount": 7, "results": [{"tokenCount": 3, "outputText": COMPLETION, "completionReason": "FINISH"}]}
+        other = {"outputs": [{"text": COMPLETION, "stop_reason": "stop"}]}
+        result: dict[str, Any] = {
+            "Converse": {
+                "output": {"message": {"role": "assistant", "content": [{"text": COMPLETION}]}},
+                "stopReason": "end_turn", "usage": usage, "metrics": {"latencyMs": 12},
+            },
+            "InvokeModel": llama if "llama" in handler.path else titan if "titan" in handler.path else other,
         }
-        return 200, {"Content-Type": "application/json", "x-amzn-RequestId": request_id}, json.dumps(result).encode()
+        if operation in result:
+            return 200, {"Content-Type": "application/json", "x-amzn-RequestId": request_id}, json.dumps(result[operation]).encode()
+        events: dict[str, list[tuple[str, dict[str, Any]]]] = {
+            "ConverseStream": [
+                ("messageStart", {"role": "assistant"}),
+                ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": COMPLETION}}),
+                ("contentBlockStop", {"contentBlockIndex": 0}),
+                ("messageStop", {"stopReason": "end_turn"}),
+                ("metadata", {"usage": usage, "metrics": {"latencyMs": 12}}),
+            ],
+            "InvokeModelWithResponseStream": [("chunk", {"bytes": base64.b64encode(json.dumps(llama).encode()).decode()})],
+        }
+        payload = b"".join(_event_frame(*event) for event in events[operation])
+        return 200, {"Content-Type": "application/vnd.amazon.eventstream", "x-amzn-RequestId": request_id}, payload
 
     def _invoke(self, operation: str, handler: BaseHTTPRequestHandler, body: bytes, request_id: str) -> tuple[int, dict[str, str], bytes]:
         headers = {"Content-Type": "application/json", "x-amzn-RequestId": request_id,

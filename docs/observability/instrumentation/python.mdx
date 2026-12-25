@@ -184,11 +184,24 @@ struct.init(
 
 **Up to `struct-sdk` 0.5.35, Anthropic calls count twice with `anthropic` 1.14.0 or later.** The package now records each call itself, next to Struct's record, so calls and their input, output and cache-read tokens show double. Apps that pass `auto_instrument=False` to `struct.init()` aren't affected.
 
-**From the release after 0.5.35, these calls normally count once.** Google ADK and Strands Agents record each call themselves too, so calls through them still count twice. So do calls through a custom LangChain model that doesn't tell LangChain which model it calls, as `model` or `model_name` in its `_identifying_params`. If a custom LangChain model returns before your app has read all of a streamed answer, LangChain's record is already sent. Tokens it doesn't have yet then count as a second call. If it lacks only the number of cached tokens, or the answer breaks off after it, Struct's counts don't show that. If your app is killed when only one record of a call is finished, such as in a `with client.messages.stream(...)` block after the answer, or shuts down just as the second one finishes, that call may not count at all.
+**From the release after 0.5.35, these calls normally count once.** Google ADK and Strands Agents record each call themselves too, so calls through them still count twice. So do calls through a custom LangChain model that has no `model` or `model_name`, neither as an attribute nor in its `_identifying_params`. If a custom LangChain model returns before your app has read all of a streamed answer, LangChain's record is already sent. Tokens it doesn't have yet then count as a second call. If it lacks only the number of cached tokens, or the answer breaks off after it, Struct's counts don't show that. If your app is killed when only one record of a call is finished, such as in a `with client.messages.stream(...)` block after the answer, or shuts down just as the second one finishes, that call may not count at all.
 
 Until you upgrade, add `span.name != 'anthropic.messages.create'` to correct a query. That also leaves out calls that Struct doesn't trace, such as `messages.parse()`. **Remove the filter after you upgrade.** Both records still arrive then. Normally only one of them has the model and token fields, and for some calls that is the package's. If a framework's record has only some of the tokens, both have these fields, and the package's record has the missing tokens. To find model calls, filter on `gen_ai.operation.name = 'chat'`.
 
 **Don't use this filter where Datadog traces Anthropic, or where Struct's AI tracing is [turned off](#disable-genai-auto-instrumentation).** Struct then gets at most the package's record of each call, so the filter would hide every Anthropic call.
+
+## Bedrock calls that count twice
+
+**Up to `struct-sdk` 0.5.35, an Amazon Bedrock call counts twice when a framework makes it through `boto3`:** LangChain, LangGraph, LlamaIndex, Pydantic AI, Strands Agents, CrewAI or AG2. Struct gets the framework's record of the call and a second one from OpenTelemetry's AWS instrumentation. Calls that your own code makes with `boto3` aren't affected.
+
+**From the release after 0.5.35, these calls normally count once.** Both records still arrive, and normally only one of them has the model and token fields. The other one loses `gen_ai.system` too, so find model calls by `gen_ai.operation.name = 'chat'`. What the section above says about custom LangChain models holds here too. A call that is finishing just as your app is killed or shuts down may not count.
+
+Until you upgrade, add a filter to correct a query:
+
+- **Most frameworks:** `scope.name != 'opentelemetry.instrumentation.botocore.bedrock-runtime'` keeps the framework's record, which has no token counts for LangChain's `BedrockLLM`. It also hides calls that have only the second one, such as those that your own code makes with `boto3`.
+- **CrewAI:** `scope.name != 'struct-sdk-crewai'` keeps the second record, because CrewAI's has no token counts. It also hides CrewAI's asynchronous calls, which have only CrewAI's record.
+
+**Remove the filter after you upgrade.** It would then hide calls that count.
 
 ## Running next to Datadog (ddtrace)
 

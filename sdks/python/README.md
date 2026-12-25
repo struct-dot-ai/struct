@@ -867,6 +867,12 @@ header AWS services propagate. When your OpenTelemetry setup owns traces, Struct
 turns on no trace instrumentor, so AWS operation spans reach Struct only if your
 setup instruments botocore itself.
 
+When a framework calls a Bedrock model through boto3, Struct gets the framework's `chat` span and
+the AWS span, and normally counts the call once: only one of the two keeps the operation, provider,
+model and token fields. That is the `chat` span, unless it ends before the token counts are known.
+The other one keeps the rest, such as the AWS request ID. Your other OpenTelemetry exporters receive
+both as they were made.
+
 Each instrumentor activates only when its library is installed.
 `instrumentation_options` disables or configures one by name; other keys are
 passed to that instrumentor:

@@ -42,12 +42,14 @@ mode. Contracts covered here:
 from __future__ import annotations
 
 import asyncio
+import functools
+import gc
 import json
 import logging
 import os
 import threading
 import types
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 from urllib.parse import parse_qs
 
 import boto3
@@ -55,6 +57,9 @@ import pytest
 from aiobotocore.session import get_session
 from botocore.config import Config
 from botocore.exceptions import ClientError, EndpointConnectionError
+from langchain_core.language_models import LLM, BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from opentelemetry import trace
 from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
 from opentelemetry.instrumentation.botocore import AiobotocoreInstrumentor, BotocoreInstrumentor
@@ -62,8 +67,12 @@ from opentelemetry.instrumentation.urllib3 import URLLib3Instrumentor
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.trace import SpanKind, StatusCode
+from pydantic_ai import Agent
+from pydantic_ai.models.bedrock import BedrockConverseModel
+from pydantic_ai.providers.bedrock import BedrockProvider
 
 from struct_sdk import core
+from struct_sdk import pydantic_ai as struct_pai
 from struct_sdk._otel_logs import LogRecordExportResult
 from struct_sdk.core import StructSDK, _patched_integrations
 
@@ -83,6 +92,7 @@ def _no_real_aws(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    struct_pai.unpatch()
     _patched_integrations.clear()
 
 
@@ -718,6 +728,217 @@ def test_bedrock_content_follows_contribs_flag_not_struct_redaction(
     assert bodies["gen_ai.user.message"] == {"content": [{"text": fake_aws.PROMPT}]}
     assert bodies["gen_ai.choice"]["message"]["content"] == [{"text": fake_aws.COMPLETION}]
     assert {dict(r.attributes or {})["gen_ai.system"] for r in captured.logs} == {"[REDACTED]"}
+
+
+# ---------------------------------------------------------------------------
+# A framework's Bedrock call: its chat span and botocore's span are one call
+# ---------------------------------------------------------------------------
+
+_CLAUDE, _LLAMA, _TITAN, _MISTRAL = "anthropic.claude-fixture", "meta.llama-fixture", "amazon.titan-fixture", "mistral.mistral-fixture"
+_PROFILE = "arn:aws:bedrock:us-west-2:000000000000:application-inference-profile/fixture"
+_BOTOCORE = "opentelemetry.instrumentation.botocore.bedrock-runtime"
+_TOKENS = (7, 3)
+_LABELS = {"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.system", "gen_ai.request.model", "gen_ai.response.model"}
+
+_Do = Callable[..., Any]
+
+
+def _ask(model: str) -> dict[str, Any]:
+    return {"modelId": model, "messages": [{"role": "user", "content": [{"text": fake_aws.PROMPT}]}]}
+
+
+def _body(model: str) -> dict[str, Any]:
+    return {"modelId": model, "body": json.dumps(dict.fromkeys(("prompt", "message", "inputText"), fake_aws.PROMPT))}
+
+
+# What a framework does with a client, the model it calls, and the scope of the span that counts the call.
+_BEDROCK_CALLS: dict[str, tuple[_Do, Optional[str], str]] = {
+    "ordinary": (lambda client: client.converse(**_ask(_CLAUDE)), _CLAUDE, "framework"),
+    "streamed": (lambda client: list(client.converse_stream(**_ask(_CLAUDE))["stream"]), _CLAUDE, "framework"),
+    "stream that is dropped": (lambda client: next(iter(client.converse_stream(**_ask(_CLAUDE))["stream"])), _CLAUDE, _BOTOCORE),
+    "stream whose span nothing ends": (lambda client: list(client.invoke_model_with_response_stream(**_body(_LLAMA))["body"]), _LLAMA, _BOTOCORE),
+    "a model's own format": (lambda client: client.invoke_model(**_body(_LLAMA))["body"].read(), _LLAMA, "framework"),
+    "text completion": (lambda client: client.invoke_model(**_body(_TITAN))["body"].read(), _TITAN, "framework"),
+    "tokens that botocore guesses otherwise": (lambda client: client.converse(**_ask(_MISTRAL)), _MISTRAL, "framework"),
+    "inference profile": (lambda client: client.converse(**_ask(_PROFILE)), _CLAUDE, "framework"),
+    "framework that names no model": (lambda client: client.converse(**_ask(_CLAUDE)), None, "framework"),
+}
+
+
+def _in_module(name: str, call: _Do) -> Any:
+    """``call()`` from a function of the module ``name``."""
+    return eval("lambda call: call()", {"__name__": name})(call)
+
+
+def _in_a_window(call: _Do) -> None:
+    """As CrewAI, LlamaIndex and AG2 make their calls."""
+    window = core.suppress_genai_token()
+    try:
+        call()
+    finally:
+        core.reset_genai(window)
+
+
+def _counted(spans: Sequence[ReadableSpan]) -> list[tuple[str, Any, Any]]:
+    """The scope and the tokens of each span that Struct counts as a model call. The others have none of the labels."""
+    found = []
+    for span in spans:
+        attributes, scope = span.attributes or {}, span.instrumentation_scope
+        if attributes.get("gen_ai.operation.name") in ("chat", "text_completion"):
+            tokens = [attributes.get(f"gen_ai.usage.{kind}_tokens") for kind in ("input", "output")]
+            found.append((scope.name if scope else "", *tokens))
+        elif attributes.get("gen_ai.operation.name") is None:
+            assert not [key for key in attributes if key in _LABELS or key.startswith("gen_ai.usage.")]
+    return found
+
+
+@pytest.mark.parametrize("make", [
+    _in_a_window,
+    functools.partial(_in_module, "strands.models.bedrock"),
+    functools.partial(_in_module, "strands.event_loop.streaming"),  # an app's own model class
+], ids=["a window", "Strands Agents", "Strands Agents, the app's model"])
+@pytest.mark.parametrize(("call", "model", "counted_by"), _BEDROCK_CALLS.values(), ids=_BEDROCK_CALLS)
+def test_a_frameworks_bedrock_call_counts_once(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, call: _Do, model: Optional[str], counted_by: str, make: _Do
+) -> None:
+    _init(sdk)
+    client = _client("bedrock-runtime", aws.endpoint)
+    chat = {"gen_ai.operation.name": "chat", "gen_ai.provider.name": "aws.bedrock", **({"gen_ai.request.model": model} if model else {})}
+    with trace.get_tracer("framework").start_as_current_span("chat", attributes=chat):
+        make(lambda: call(client))
+    gc.collect()
+    _flush(sdk)
+
+    tokens = (None, None) if counted_by == _BOTOCORE else _TOKENS  # its span has none of an answer that wasn't read to its end
+    assert _counted(captured.spans) == [(counted_by, *tokens)]
+    assert [labels["gen_ai.request.model"] for span in captured.spans if "gen_ai.request.model" in (labels := span.attributes or {})] == [model or _CLAUDE]
+    assert len(captured.spans) == 2 and len(captured.aws_spans()) == 1
+
+
+def test_a_bedrock_stream_that_the_app_stops_is_one_failed_call(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:
+    """Nothing ends botocore's span then, and only the framework's shows the failure."""
+    _init(sdk)
+    client = _client("bedrock-runtime", aws.endpoint)
+    chat = {"gen_ai.operation.name": "chat", "error.type": "blocked"}
+    with pytest.raises(ValueError), trace.get_tracer("framework").start_as_current_span("chat", attributes=chat):
+        _in_a_window(lambda: next(iter(client.converse_stream(**_ask(_CLAUDE))["stream"])))
+        raise ValueError("the app blocks the answer")
+    gc.collect()
+    _flush(sdk)
+
+    assert _counted(captured.spans) == [(_BOTOCORE, None, None)]
+    [record] = [span for span in captured.spans if "gen_ai.operation.name" in (span.attributes or {})]
+    assert record.status.status_code is StatusCode.ERROR and (record.attributes or {})["error.type"] == "blocked"
+
+
+def test_an_apps_bedrock_call_inside_a_strands_agent_counts_by_itself(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk)
+    client = _client("bedrock-runtime", aws.endpoint)
+    with trace.get_tracer("strands.telemetry.tracer").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat", "gen_ai.request.model": _CLAUDE}):
+        _in_module("strands.models.bedrock", lambda: client.converse(**_ask(_CLAUDE)))
+        _in_module("strands.event_loop.streaming", lambda: _in_module("strands.hooks.registry", lambda: client.converse(**_ask(_CLAUDE))))
+    _flush(sdk)
+
+    assert sorted(_counted(captured.spans)) == [(_BOTOCORE, *_TOKENS), ("strands.telemetry.tracer", *_TOKENS)]
+
+
+@pytest.mark.parametrize("model", [_MISTRAL, "cohere.command-r-fixture", "cohere.command-fixture"])
+def test_botocores_guess_of_the_tokens_does_not_replace_a_frameworks_count(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, model: str
+) -> None:
+    _init(sdk)
+    client = _client("bedrock-runtime", aws.endpoint)
+    counts = {"gen_ai.usage.input_tokens": 1, "gen_ai.usage.output_tokens": 2}
+    with trace.get_tracer("framework").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat", "gen_ai.request.model": model}) as chat:
+        _in_a_window(lambda: client.invoke_model(**_body(model))["body"].read())
+        chat.set_attributes(counts)
+    _flush(sdk)
+
+    assert _counted(captured.spans) == [("framework", 1, 2)]
+
+
+def test_pydantic_ais_bedrock_call_counts_once_and_a_tools_own_by_itself(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk)
+    client = _client("bedrock-runtime", aws.endpoint)
+    agent = Agent(BedrockConverseModel(_CLAUDE, provider=BedrockProvider(bedrock_client=client)))
+
+    async def streamed() -> None:
+        async with agent.run_stream("hi") as result:
+            assert await result.get_output() == fake_aws.COMPLETION
+            client.converse(**_ask(_CLAUDE))  # the app's own, while pydantic-ai's chat span is the current one
+
+    assert agent.run_sync("hi").output == fake_aws.COMPLETION
+    asyncio.run(streamed())
+    _flush(sdk)
+
+    assert sorted(_counted(captured.spans)) == [(_BOTOCORE, *_TOKENS), ("pydantic-ai", *_TOKENS), ("pydantic-ai", *_TOKENS)]
+
+
+class _Bedrock(BaseChatModel):
+    """As langchain-aws calls Bedrock. LangChain's metadata names the model, or another one if the parameters do."""
+
+    client: Any
+    model: str = _CLAUDE
+    named: bool = True
+
+    @property
+    def _llm_type(self) -> str:
+        return "bedrock"
+
+    @property
+    def _identifying_params(self) -> dict[str, Any]:
+        return {"model": self.model} if self.named else {}
+
+    def _get_ls_params(self, *args: Any, **kwargs: Any) -> Any:
+        return {**super()._get_ls_params(*args, **kwargs), **({"ls_model_name": "base model"} if self.named else {})}
+
+    def _generate(self, messages: Any, *args: Any, **kwargs: Any) -> ChatResult:
+        answer = self.client.converse(**_ask(self.model))["output"]["message"]["content"][0]["text"]
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(answer))])
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["names its model", "in metadata only"])
+def test_langchains_bedrock_call_counts_once(sdk: StructSDK, captured: _Captured, aws: FakeAws, named: bool) -> None:
+    _init(sdk)
+    model = _Bedrock(client=_client("bedrock-runtime", aws.endpoint), named=named)
+
+    assert [answer.content for answer in (model.invoke("hi"), asyncio.run(model.ainvoke("hi")))] == [fake_aws.COMPLETION] * 2
+    model.client.converse(**_ask(_CLAUDE))  # the app's own
+    _flush(sdk)
+
+    assert sorted(_counted(captured.spans)) == [(_BOTOCORE, *_TOKENS), ("struct-sdk-langchain", *_TOKENS), ("struct-sdk-langchain", *_TOKENS)]
+
+
+class BedrockLLM(LLM):
+    """As langchain-aws's class of this name. The name is all that tells Struct the provider."""
+
+    client: Any
+    model: str = _TITAN
+
+    @property
+    def _llm_type(self) -> str:
+        return "bedrock"
+
+    @property
+    def _identifying_params(self) -> dict[str, Any]:
+        return {"model": self.model}
+
+    def _call(self, *args: Any, **kwargs: Any) -> str:
+        return json.loads(self.client.invoke_model(**_body(self.model))["body"].read())["results"][0]["outputText"]
+
+
+def test_langchains_bedrock_text_model_counts_once_under_bedrock(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:
+    _init(sdk)
+
+    assert BedrockLLM(client=_client("bedrock-runtime", aws.endpoint)).invoke("hi") == fake_aws.COMPLETION
+    _flush(sdk)
+
+    assert _counted(captured.spans) == [("struct-sdk-langchain", *_TOKENS)]
+    assert [span.attributes["gen_ai.provider.name"] for span in captured.spans if span.name.startswith("chat ") and "gen_ai.provider.name" in span.attributes] == ["aws.bedrock"]
 
 
 # ---------------------------------------------------------------------------
