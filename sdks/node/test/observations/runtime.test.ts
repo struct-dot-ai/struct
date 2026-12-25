@@ -2044,18 +2044,29 @@ describe('Observations runtime: lazy registry', () => {
 describe('Observations runtime: shutdown', () => {
   it('stops capture and polling before waiting for delivery, and ends the runtime at the deadline', async () => {
     const { StructSDK } = await import('../../src/core.js');
+    serve(['obs_fetch_return']);
     const sdk = new StructSDK();
     sdk.init({ ingestKey: 'sk-runtime-test', endpoint: api.url, apiUrl: api.url, serviceName: SERVICE, environment: ENVIRONMENT });
     const started = (sdk as unknown as { _observations?: ObservationsRuntime })._observations!;
     runtime = started;
     await started.ready;
-    // A delivery that never finishes.
-    started.forceFlush = () => new Promise<void>(() => undefined);
+    const { fetchPlan } = loadPlanner();
+    await started.pollNow();
+    await fetchPlan('plain', 1);
+    // Its capture request never gets an answer.
+    const { delivery } = started as any;
+    let signal: AbortSignal | undefined;
+    delivery.options.send = (request: { signal: AbortSignal }) => new Promise(() => (signal = request.signal));
+    const before = performance.now();
     const shutdown = sdk.shutdown(100);
     expect(started.quiescedNow).toBe(true);
     expect(started.capturingNow).toBe(false);
     await shutdown;
+    expect(performance.now() - before).toBeGreaterThan(95);
+    expect(performance.now() - before).toBeLessThan(1_000);
     expect(started.stoppedNow).toBe(true);
+    expect(signal?.aborted).toBe(true);
+    expect([delivery.queued, delivery.flushersNow]).toEqual([{ batches: 0, bytes: 0 }, 0]);
   });
 });
 

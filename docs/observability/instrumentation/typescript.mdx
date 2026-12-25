@@ -862,6 +862,26 @@ struct.init({
 - **What is not masked:** non-matching attribute aliases, count-only preview counters, and ordinary OpenTelemetry signals are not masked by this option. Do not emit sensitive values under non-matching keys (use OTel processor scrubbing above for ordinary OpenTelemetry telemetry).
 - **Fail-closed refusal:** if the pattern list is invalid, or if a pattern matches an attribute the SDK cannot mask — static event, span, or metric attributes, span links, reserved capture/event/span metadata, or a span's name field — the SDK reports `redaction_unenforceable` and refuses that offered version (refusing all outputs in that offer, including metric outputs). An eligible later offer can still bind.
 
+### When captured events are lost
+
+Capturing an event never waits for the network. Starting in `0.5.7`, the SDK sends a batch as soon as 512 events are waiting and sends the rest once a second. If Struct is slow or can't be reached, events wait in memory and go in larger batches once it answers. That memory is limited: up to 8 MiB of events that are not packed yet, and up to 64 packed batches or 32 MiB.
+
+When an event can't be kept or delivered, the SDK drops it and counts it. `struct observations verify` then shows the Observation as `unhealthy` with the reason `capacity_rejected`, and the code says why. In a running app, this clears five minutes after the last loss. Once the app has stopped, it stays for as long as `--since` reaches back to the loss. Two kinds of loss don't show. An app that stops while Struct can't be reached can't send this report either. One that is killed or calls `process.exit()` sends nothing at all: see [Stop your app without losing data](#stop-your-app-without-losing-data).
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `queue_full` | Events came faster than they could leave. Usually one loop captured thousands of them without a pause, and Node can't send until the loop ends | Pause inside the loop, for example with `await setImmediate()` from `node:timers/promises` every few hundred items. Or capture less, with a `when` condition or fewer fields |
+| `retry_budget` | The SDK retried a batch for up to 60 seconds, but Struct could not be reached or kept answering with an error. Or Struct asked for a longer wait than the time left | Check the network path and the ingest endpoint |
+| `rejected` | Struct refused the batch | Check the key and the ingest endpoint |
+| `encode_failed` | The SDK could not pack a batch, which should not happen | [Open an issue](https://github.com/struct-dot-ai/struct/issues) with your SDK version |
+| `shutdown_abandoned` | The app stopped with events still unsent. Its time ran out (5 seconds for `struct.shutdown()`, 2 at natural exit) or the last request failed | Give it more time, for example `await struct.shutdown(10_000)`, and check the network path and the ingest endpoint |
+
+To see how many were lost, read the SDK's own count. It is each process's running total, by the same codes. It arrives with the next batch, so it leaves out what an app loses as it shuts down:
+
+```bash
+struct telemetry query --json --document '{"kind": "query", "range": {"last": "1h"}, "result": "table", "queries": [{"name": "lost", "signal": "metrics", "metric": {"metric": "struct.observation.sdk.refused", "time": "latest", "space": "sum"}, "filter": "service.name = '\''checkout-api'\''", "groupBy": ["struct.observation.refusal_reason"]}]}'
+```
+
 ## Troubleshooting
 
 ### Enable SDK debug logs (`STRUCT_SDK_LOG=1`)
