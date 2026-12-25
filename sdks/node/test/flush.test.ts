@@ -1,7 +1,7 @@
 /**
- * struct.flush() and the per-request flush on Vercel.
+ * struct.flush(), the per-request flush on Vercel, and the send as a web server closes elsewhere.
  *
- * Both call forceFlush() on Struct's own components only — the private providers of
+ * All call forceFlush() on Struct's own components only — the private providers of
  * struct.init() and whatever Struct registers inside the app's providers — never the app's
  * providers and never shutdown(). The deadline only stops the wait; nothing is dropped by it.
  */
@@ -18,6 +18,8 @@ import {
 import { LoggerProvider } from "@opentelemetry/sdk-logs";
 import { MeterProvider } from "@opentelemetry/sdk-metrics";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { get, Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { StructSDK } from "../src/core.js";
@@ -483,6 +485,147 @@ describe("per-request flush on Vercel", () => {
 
     await (request.scheduled[0] as () => Promise<unknown>)();
     expect(component.forceFlush).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a web server that closes, outside Vercel", () => {
+  const nodeClose = Server.prototype.close;
+
+  /** A listening server with one request running, and how to let that request finish. */
+  async function serverWithRequest(): Promise<{ server: Server; finishRequest: () => void }> {
+    let finishRequest = (): void => {};
+    const server = new Server((_req, res) => (finishRequest = () => res.end()));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const arrived = new Promise<void>((resolve) => server.once("request", () => resolve()));
+    get({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", agent: false }, (res) => res.resume());
+    await arrived;
+    return { server, finishRequest: () => finishRequest() };
+  }
+
+  it("sends what Struct holds as the server starts to close, and again before it reports that it has closed", async () => {
+    enableRequestFlush("1");
+    const sdk = initSdk();
+    const component = spyComponent();
+    registerFlushable(component, "log");
+    const { server, finishRequest } = await serverWithRequest();
+    const logger = sdk.getLogger("checkout");
+    logger.emit({ body: "before the close" });
+
+    let arrivedByClose: string[] | undefined;
+    const closed = new Promise<void>((resolve) => {
+      server.close(() => {
+        arrivedByClose = receiver.logBodies;
+        resolve();
+      });
+    });
+    await until(() => receiver.logBodies.length === 1);
+    expect(arrivedByClose).toBeUndefined();
+
+    logger.emit({ body: "by the running request" });
+    finishRequest();
+    await closed;
+    expect(arrivedByClose).toEqual(["before the close", "by the running request"]);
+    expect(component.forceFlush).toHaveBeenCalledTimes(2);
+    expect(component.shutdown).not.toHaveBeenCalled();
+
+    // The SDK keeps running: the app may have closed only one of its servers.
+    logger.emit({ body: "after the close" });
+    await sdk.flush();
+    expect(receiver.logBodies).toContain("after the close");
+  });
+
+  it("waits at most two seconds for Struct", async () => {
+    enableRequestFlush("1");
+    registerFlushable(spyComponent(never), "log");
+    const { server, finishRequest } = await serverWithRequest();
+    let closedAt = 0;
+    server.once("close", () => (closedAt = Date.now()));
+    const reported = new Promise<number>((resolve) => server.close(() => resolve(Date.now())));
+    finishRequest();
+
+    const waited = (await reported) - closedAt;
+    expect(waited).toBeGreaterThanOrEqual(1_990);
+    expect(waited).toBeLessThan(2_500);
+  });
+
+  it("changes nothing on Vercel or without withStruct's marker", () => {
+    for (const marker of [undefined, "", "0", "true", 1, true]) enableRequestFlush(marker);
+    expect(Server.prototype.close).toBe(nodeClose);
+
+    vi.stubEnv("VERCEL", "1");
+    enableRequestFlush("1");
+    vi.unstubAllEnvs();
+    expect(Server.prototype.close).toBe(nodeClose);
+  });
+
+  it("wraps close() once across two copies of the SDK module (ESM and CommonJS)", async () => {
+    enableRequestFlush("1");
+    const wrapped = Server.prototype.close;
+    expect(wrapped).not.toBe(nodeClose);
+    enableRequestFlush("1");
+    vi.resetModules();
+    const copy = await import("../src/flush.js");
+    expect(copy.enableRequestFlush).not.toBe(enableRequestFlush);
+    copy.enableRequestFlush("1");
+    expect(Server.prototype.close).toBe(wrapped);
+  });
+
+  it("keeps close()'s own result, callback arguments and errors", async () => {
+    enableRequestFlush("1");
+    const { server, finishRequest } = await serverWithRequest();
+    finishRequest();
+    const calls: Array<{ self: unknown; args: unknown[] }> = [];
+    const close = (): Promise<void> =>
+      new Promise((resolve) => {
+        const returned = server.close(function (this: unknown, ...args: unknown[]) {
+          calls.push({ self: this, args });
+          resolve();
+        });
+        expect(returned).toBe(server);
+      });
+    await close();
+    await close();
+    expect(calls).toEqual([
+      { self: server, args: [] },
+      { self: server, args: [expect.objectContaining({ code: "ERR_SERVER_NOT_RUNNING" })] },
+    ]);
+
+    // Without a callback, as before.
+    const other = await serverWithRequest();
+    other.finishRequest();
+    const event = new Promise((resolve) => other.server.once("close", resolve));
+    expect(other.server.close()).toBe(other.server);
+    await event;
+
+    // Another tool wrapped close() first, with a result of its own.
+    resetFlushablesForTests();
+    const result = {} as Server;
+    vi.spyOn(Server.prototype, "close").mockReturnValue(result);
+    enableRequestFlush("1");
+    const returned = new Server().close();
+    resetFlushablesForTests();
+    vi.restoreAllMocks();
+    expect(returned).toBe(result);
+  });
+
+  it("leaves an error the app's callback throws an uncaught exception", async () => {
+    enableRequestFlush("1");
+    const { server, finishRequest } = await serverWithRequest();
+    finishRequest();
+    const listeners = process.listeners("uncaughtException");
+    process.removeAllListeners("uncaughtException");
+    try {
+      const boom = new Error("callback boom");
+      const caught = new Promise<unknown[]>((resolve) => {
+        process.once("uncaughtException", (error, origin) => resolve([error, origin]));
+      });
+      server.close(() => {
+        throw boom;
+      });
+      expect(await caught).toEqual([boom, "uncaughtException"]);
+    } finally {
+      for (const listener of listeners) process.on("uncaughtException", listener);
+    }
   });
 });
 

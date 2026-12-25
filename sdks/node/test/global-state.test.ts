@@ -230,6 +230,38 @@ describe("consolidated globalThis state registry", () => {
     }
   }, 30_000);
 
+  it("leaves http.Server's close() alone when a frozen globalThis keeps the built ESM and CJS packages from sharing state", async () => {
+    const dist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "dist");
+    const script = `
+      import { once } from "node:events";
+      import { Server } from "node:http";
+      import { createRequire } from "node:module";
+      const nodeClose = Server.prototype.close;
+      Object.freeze(globalThis);
+      const esm = await import(${JSON.stringify(pathToFileURL(path.join(dist, "esm", "flush.js")).href)});
+      const cjs = createRequire(import.meta.url)(${JSON.stringify(path.join(dist, "commonjs", "flush.js"))});
+      for (const copy of [esm, cjs]) {
+        copy.registerFlushable({ forceFlush: () => new Promise(() => {}) }, "log");
+        copy.enableRequestFlush("1");
+      }
+      const server = new Server().listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const startedAt = performance.now();
+      await new Promise((resolve) => server.close(resolve));
+      console.log(JSON.stringify({ unchanged: Server.prototype.close === nodeClose, ms: performance.now() - startedAt }));
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env: { PATH: process.env.PATH }, timeout: 20_000 });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => { stdout += c.toString(); });
+    child.stderr.on("data", (c: Buffer) => { stderr += c.toString(); });
+    const status = await new Promise((resolve) => child.on("close", resolve));
+    expect(status, stderr).toBe(0);
+    const { unchanged, ms } = JSON.parse(stdout) as { unchanged: boolean; ms: number };
+    expect(unchanged).toBe(true);
+    expect(ms).toBeLessThan(1_000);
+  }, 30_000);
+
   it("isolates throwing shared integrations namespace and slot getters across OpenAI, Anthropic, and LangChain in built ESM and CJS packages", async () => {
     const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const esmEntry = pathToFileURL(path.join(pkgDir, "dist", "esm", "index.js")).href;

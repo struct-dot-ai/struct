@@ -1,0 +1,8 @@
+{
+  "name": "next-16.5",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "next": "16.5.3"
+  }
+}
