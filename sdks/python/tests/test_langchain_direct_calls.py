@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import itertools
 import json
 import logging
 from collections import Counter
@@ -138,15 +139,15 @@ class _ChatWithItsOwnThreads(_Chat):
     Anthropic packages open their async streams before Python 3.12."""
 
     def _ask(self, messages: Any, **more: Any) -> Any:
-        ask = functools.partial(self.provider.ask, messages[0].content, **more)
+        ask = functools.partial(super()._ask, messages, **more)
         with ThreadPoolExecutor(1) as pool:
             return pool.submit(contextvars.copy_context().run, ask).result()
 
     async def _aask(self, messages: Any, **more: Any) -> Any:
-        return await asyncio.create_task(self.provider.aask(messages[0].content, **more))
+        return await asyncio.create_task(super()._aask(messages, **more))
 
 
-class _ChatThatChecksFirst(_ChatWithItsOwnThreads):
+class _ChatThatChecksFirst(_Chat):
     """Calls another LangChain model before it makes its own request."""
 
     def _ask(self, messages: Any, **more: Any) -> Any:
@@ -156,6 +157,14 @@ class _ChatThatChecksFirst(_ChatWithItsOwnThreads):
     async def _aask(self, messages: Any, **more: Any) -> Any:
         await _Chat(provider=self.provider).ainvoke("check")
         return await super()._aask(messages, **more)
+
+
+class _ChatThatChecksBeforeItStartsAThread(_ChatThatChecksFirst, _ChatWithItsOwnThreads):
+    """Makes only its own request on the task or thread it starts."""
+
+
+class _ChatThatChecksOnItsOwnThread(_ChatWithItsOwnThreads, _ChatThatChecksFirst):
+    """Makes both calls on the task or thread it starts."""
 
 
 class _ChatThatStreamsElsewhere(_Chat):
@@ -179,6 +188,10 @@ class _ChatThatContinues(_Chat):
         for _ in range(2):
             async for chunk in super()._astream(messages):
                 yield chunk
+
+
+class _ChatThatContinuesOnItsOwnThreads(_ChatThatContinues, _ChatWithItsOwnThreads):
+    """Makes each of the two requests on a task or thread it starts."""
 
 
 class _ChatThatContinuesInAThread(_ChatThatContinues):
@@ -325,21 +338,25 @@ async def _on_a_thread(app: _App) -> None:
     await asyncio.to_thread(app.direct_sync)
 
 
+_ENDED = [
+    _answered,
+    _answered_for_two_prompts,
+    _streamed_to_the_end,
+    _stream_left_early,
+    _failed,
+    _in_the_same_graph_step,
+    _answered_sync,
+    _two_sync_streams_at_once,
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("call", [_on_the_same_task, _on_a_new_task, _on_a_thread])
 @pytest.mark.parametrize(
-    "langchain",
+    ("langchain", "call"),
     [
-        _answered,
-        _answered_for_two_prompts,
-        _streamed_to_the_end,
-        _still_streaming,
-        _stream_left_early,
-        _failed,
-        _in_the_same_graph_step,
-        _answered_sync,
-        _still_streaming_sync,
-        _two_sync_streams_at_once,
+        *itertools.product(_ENDED, [_on_the_same_task, _on_a_new_task, _on_a_thread]),
+        (_still_streaming, _on_the_same_task),
+        (_still_streaming_sync, _on_the_same_task),
     ],
 )
 async def test_an_apps_own_call_is_recorded_next_to_langchains(
@@ -388,7 +405,7 @@ async def test_an_apps_own_call_is_recorded_after_a_call_langchain_never_answere
     assert _recorded(span_exporter)["direct"] == 1
 
     await app.langchain().ainvoke("hi")
-    await asyncio.create_task(app.direct())
+    await app.direct()
     assert _recorded(span_exporter)["direct"] == 2
 
 
@@ -484,7 +501,15 @@ async def test_an_apps_own_call_from_a_callback_is_recorded(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("chat", [_ChatWithItsOwnThreads, _ChatThatChecksFirst, _ChatThatStreamsElsewhere])
+@pytest.mark.parametrize(
+    "chat",
+    [
+        _ChatWithItsOwnThreads,
+        _ChatThatChecksBeforeItStartsAThread,
+        _ChatThatChecksOnItsOwnThread,
+        _ChatThatStreamsElsewhere,
+    ],
+)
 @pytest.mark.parametrize("run", _RUNS)
 async def test_a_langchain_models_request_is_recorded_once(
     app: _App, span_exporter: InMemorySpanExporter, run: Any, chat: Any
@@ -492,6 +517,30 @@ async def test_a_langchain_models_request_is_recorded_once(
     await run(app.langchain(chat), "hi")
 
     assert _recorded(span_exporter) == {"langchain": len(app.provider.asked_for)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompts", [("late", "hi"), ("hi", "late")])
+@pytest.mark.parametrize("kind", ["sync", "inline", "async"])
+async def test_each_prompts_request_is_recorded_once_whichever_is_answered_first(
+    app: _App, span_exporter: InMemorySpanExporter, kind: str, prompts: tuple[str, str]
+) -> None:
+    answering = asyncio.Event()
+
+    class Chat(_ChatWithItsOwnThreads):
+        async def _astream(self, messages: Any, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
+            if messages[0].content == "late":
+                await answering.wait()
+            async for chunk in super()._astream(messages):
+                yield chunk
+                answering.set()
+
+    callbacks: list[Any] = [_AsyncCallbacks(app) if kind == "async" else _Callbacks(app, kind == "inline")]
+    await app.langchain(Chat, callbacks=callbacks).agenerate([[HumanMessage(prompt)] for prompt in prompts], stream=True)
+
+    asked_for = app.provider.asked_for
+    assert asked_for.index("hi") < asked_for.index("late")
+    assert _recorded(span_exporter) == {"langchain": 2, "direct": asked_for.count("direct")}
 
 
 @pytest.mark.asyncio
@@ -514,7 +563,13 @@ async def test_a_langchain_models_request_is_recorded_once_after_a_callbacks_lan
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("chat", "run"),
-    [(_ChatThatContinues, _stream), (_ChatThatContinues, _astream), (_ChatThatContinuesInAThread, _astream)],
+    [
+        (_ChatThatContinues, _stream),
+        (_ChatThatContinues, _astream),
+        (_ChatThatContinuesOnItsOwnThreads, _stream),
+        (_ChatThatContinuesOnItsOwnThreads, _astream),
+        (_ChatThatContinuesInAThread, _astream),
+    ],
 )
 async def test_a_second_request_in_a_streamed_answer_is_langchains(
     app: _App, span_exporter: InMemorySpanExporter, chat: Any, run: Any

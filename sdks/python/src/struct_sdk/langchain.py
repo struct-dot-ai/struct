@@ -683,35 +683,40 @@ class _ModelCall:
     The suppression key also reaches the app's own code: its callbacks, what it does
     between the pieces of a streamed answer, and what it does after an async call."""
 
-    __slots__ = ("runs", "keys", "started_on")
+    __slots__ = ("runs", "key", "started_on", "before")
 
     def __init__(self, runs: dict[str, _RunState], key: str) -> None:
         from struct_sdk.core import _GENAI_SUPPRESS_KEY, _otel_context
 
         self.runs = runs
-        self.keys = [key]
+        self.key = key
         self.started_on = _task_or_thread()
-        # A model or a callback can make this call inside another LangChain call. This
-        # call then stays in the outer one's place, whose request may still come.
-        outer = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
-        still_open = [other for other in getattr(outer, "keys", ()) if other in runs]
-        if still_open:
-            frame: Any = sys._getframe(1)
-            while frame is not None and str(frame.f_globals.get("__name__")).startswith(("struct_sdk.", "langchain_core.")):
-                frame = frame.f_back
-            if _langchain_code(frame):
-                self.keys += still_open
+        # This key takes the place of the one before it, whose call can still be open:
+        # another prompt of a batch, or the call this one is made inside. Ended ones go.
+        before: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
+        self.before: Optional[_ModelCall] = before if isinstance(before, _ModelCall) else None
+        call = self
+        while (other := call.before) is not None:
+            if other.key in other.runs:
+                call = other
+            else:
+                call.before = other.before
 
     def __call__(self) -> bool:
         running = _langchain_code(sys._getframe(1))
         if running:
             return running == "model"
-        # Until the model's first answer, take a call on another task or thread for the
-        # model's: LangChain's OpenAI and Anthropic packages open async streams with
-        # ``asyncio.wait_for``, which starts a task before Python 3.12. A task that an
-        # app's callback starts looks the same.
-        runs = [self.runs.get(key) for key in self.keys]
-        return any(run is not None and not run.answering for run in runs) and self.started_on != _task_or_thread()
+        # The stack doesn't show who started this task or thread, so its request counts as
+        # the model's while a LangChain call that began on another one is open. LangChain's
+        # OpenAI and Anthropic packages open async streams with ``asyncio.wait_for``, which
+        # starts a task before Python 3.12.
+        here = _task_or_thread()
+        call: Optional[_ModelCall] = self
+        while call is not None:
+            if call.started_on != here and call.key in call.runs:
+                return True
+            call = call.before
+        return False
 
 
 def _langchain_code(frame: Any) -> Optional[str]:
@@ -1130,14 +1135,6 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
             metadata=metadata,
             **kwargs,
         )
-
-    def on_llm_new_token(self, token: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        run = self._runs.get(str(run_id))
-        if run is not None:
-            run.answering = True
-
-    def on_stream_event(self, event: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        self.on_llm_new_token(event, run_id=run_id)
 
     def on_llm_end(
         self,
@@ -1695,8 +1692,6 @@ class _RunState:
         # provider-SDK instrumentations (anthropic, openai, etc.)
         # "a framework layer owns the chat span — skip creating a duplicate."
         "enrich_token",
-        # On chat runs: whether the first piece of a streamed answer has arrived.
-        "answering",
         # On chat runs: the tool name a forced ``tool_choice`` pins (i.e.
         # ``with_structured_output``). A tool_call matching it is structured
         # output, not an agentic tool call. See _forced_tool_name.
@@ -1729,7 +1724,6 @@ class _RunState:
         self.nearest_agent_span = nearest_agent_span
         self.kind = kind
         self.enrich_token = enrich_token
-        self.answering = False
         self.forced_tool_name = forced_tool_name
         self.context_token = context_token
 

@@ -121,7 +121,7 @@ For JavaScript and TypeScript services, see
 | `autogen_ext` (AutoGen 0.7+) | `chat {model}` | AutoGen traces its own agents and tools; Struct adds a `chat` span for each non-streaming call through the OpenAI-family clients (`OpenAIChatCompletionClient`, Azure, OpenAI-compatible endpoints). In owned full-app mode, Struct also stamps the `struct.agent()` session on AutoGen's spans. AutoGen's Anthropic client is covered by the `anthropic` integration. See [AutoGen](#autogen). |
 | `autogen` (AG2 0.x) | `chat {model}`, `execute_tool {name}` | Every `OpenAIWrapper.create` model call and `ConversableAgent` tool execution. AG2's own instrumentation, when you turn it on, owns those calls instead. See [AG2](#ag2). |
 | `claude_agent_sdk` | Claude Code's own `claude_code.*` spans | Telemetry comes from Claude Code itself in the subprocess; ingest credentials are propagated to it via `ClaudeAgentOptions`. Subagents inherit the configuration. Struct stores these spans, logs and metrics as Claude Code emits them: they keep their `claude_code.*` names and carry no `gen_ai.*` attributes. |
-| `langchain_core` `BaseChatModel` | `chat {model}` | When the underlying provider SDK is also instrumented (e.g. `ChatAnthropic` + `anthropic`), the provider's span is suppressed, so there is a single span. |
+| `langchain_core` `BaseChatModel` | `chat {model}` | When the underlying provider SDK is also instrumented (e.g. `ChatAnthropic` + `anthropic`), the provider's span is suppressed, so there is a single span. See [LangChain `BaseChatModel`](#langchain-basechatmodel-no-agentgraph) for the exceptions. |
 | `langchain_core` `BaseTool` | `execute_tool {name}` | `tool_call_id` extracted from the LangChain ToolCall when present. |
 | `langchain_core` `BaseRetriever` | `retrieval {name}` | |
 | `langgraph` `Pregel` | `invoke_agent {name}` | Covers `create_react_agent`, `langchain.agents.create_agent`, and custom graphs. Reads conversation id from any of: `configurable.thread_id` (LangGraph canonical), or `metadata.{thread_id, session_id, conversation_id}`. For multi-turn HTTP-style threading, wrap your entry point in [`struct.agent(session_id=conv_id)`](#recommended-pattern-wrap-langchain-entry-points-in-structagent). |
@@ -561,14 +561,14 @@ instrumentation skips its own to avoid duplicates. A model call that your own
 code makes has its own span, also between the pieces of a streamed LangChain
 answer and in a LangChain callback.
 
-While LangChain waits for a model's answer, Struct takes a call on another task
-or thread for LangChain's own and adds no span for it. This can hide a call that
-your callback makes through `asyncio.gather` or, before Python 3.12,
-`asyncio.wait_for`. It can also hide a call you make that way after a LangChain
-call that never got its answer, because a callback refused it or, before
-`langchain-core` 1.9.2, because it was cancelled. Once a streamed answer has
-begun, a call on another task or thread has its own span, even if your own model
-class makes it.
+Until a LangChain call ends, Struct takes a model call on a task or thread you start
+meanwhile for LangChain's own and adds no span for it. This can hide a call you
+make through `asyncio.gather` or, before Python 3.12, `asyncio.wait_for`, in a
+callback or between the pieces of a streamed answer. A LangChain call never ends
+if a callback refuses it or, before `langchain-core` 1.9.2, if it is cancelled.
+
+A custom LangChain model that sends its requests from a background task it keeps
+between calls can have two spans for one call, and its tokens can count twice.
 
 #### LiteLLM
 

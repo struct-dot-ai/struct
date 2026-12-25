@@ -75,13 +75,16 @@ children to the existing owner so a single invocation yields one span at each le
 
 A LangChain model's span covers every provider request the model makes. A request the application
 makes itself has its own span: from a callback, between the pieces of a streamed answer or after the
-call. The call stack tells the two apart. A request with no LangChain code on its stack counts as the
-model's when it comes from another task or thread before the model's first answer.
+call. The call stack tells the two apart. It doesn't show who started a task or thread, so a request
+with no LangChain code on its stack counts as the model's there until the LangChain call ends. The
+exception is a custom model that sends from a background task it keeps between calls: its requests
+have spans of their own once the call that started the task has ended, and tokens can count twice.
 
 See the tests `test_struct_agent_wrap_yields_single_invoke_agent`,
 `test_an_apps_own_call_is_recorded_next_to_langchains`,
-`test_an_apps_own_call_from_a_callback_is_recorded` and
-`test_a_langchain_models_request_is_recorded_once`.
+`test_an_apps_own_call_from_a_callback_is_recorded`,
+`test_a_langchain_models_request_is_recorded_once` and
+`test_a_second_request_in_a_streamed_answer_is_langchains`.
 
 Verified by: [test_langchain.py](../../sdks/python/tests/test_langchain.py)
 

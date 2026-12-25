@@ -904,16 +904,18 @@ class TestChatSuppression:
         assert is_genai_suppressed() is False   # reset cleanly, no exception
         assert len(_find_spans(span_exporter, "chat claude-x")) == 1
 
-    @pytest.mark.parametrize("event", ["on_llm_new_token", "on_stream_event", "on_llm_end", "on_llm_error"])
-    def test_a_call_on_another_thread_is_the_models_until_its_first_answer(
-        self, handler: StructCallbackHandler, event: str
+    def test_a_call_on_another_thread_is_the_models_until_every_prompt_has_ended(
+        self, handler: StructCallbackHandler
     ) -> None:
         from struct_sdk.core import is_genai_suppressed
-        run = uuid.uuid4()
-        handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run)
+        first, last = uuid.uuid4(), uuid.uuid4()
+        for run in (first, last):
+            handler.on_chat_model_start(_serialized("ChatAnthropic"), [[]], run_id=run)
         during = contextvars.copy_context()
         assert during.run(_on_another_thread, is_genai_suppressed) is True
-        getattr(handler, event)(ValueError() if event == "on_llm_error" else _fake_llm_response("hi"), run_id=run)
+        handler.on_llm_end(_fake_llm_response("hi"), run_id=last)
+        assert during.run(_on_another_thread, is_genai_suppressed) is True
+        handler.on_llm_error(ValueError(), run_id=first)
         assert during.run(_on_another_thread, is_genai_suppressed) is False
 
     def test_provider_id_wins_over_run_id(
