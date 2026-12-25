@@ -237,8 +237,8 @@ def _wrap_text_model_start() -> None:
     """Keep the app's ordinary ``on_llm_start`` callbacks running next to Struct's.
 
     ``AsyncCallbackManager.on_llm_start`` skips the ordinary handlers once one of the
-    handlers is inline, and Struct's is. So LangChain starts each run twice, by its own
-    rules: with the app's handlers, and then with Struct's."""
+    handlers is inline, and Struct's is. So LangChain reports each run twice, by its own
+    rules: to the app's handlers, and then to Struct's."""
     from langchain_core.callbacks.manager import AsyncCallbackManager
 
     from struct_sdk._genai_content import _contain
