@@ -228,7 +228,8 @@ def unpatch() -> None:
         return
 
     from anthropic.resources import AsyncMessages, Messages
-    for cls in (Messages, AsyncMessages):
+    from anthropic.resources.beta.messages import messages as beta
+    for cls in (Messages, AsyncMessages, beta.Messages, beta.AsyncMessages):
         for method_name in ("create", "stream"):
             method = getattr(cls, method_name, None)
             if method and getattr(method, "__struct_wrapped__", False):
@@ -485,14 +486,14 @@ class _StreamAccumulator:
         self.id: Optional[str] = None
         self.model: Optional[str] = None
         self.stop_reason: Optional[str] = None
-        self._usage: dict[str, int] = {}
+        self._usage: dict[str, Any] = {}
         self._blocks: dict[int, dict[str, Any]] = {}
 
     def _take_usage(self, usage: Any) -> None:
         for key in ("input_tokens", "output_tokens", "cache_read_input_tokens",
-                    "cache_creation_input_tokens"):
+                    "cache_creation_input_tokens", "output_tokens_details", "iterations"):
             value = getattr(usage, key, None)
-            if isinstance(value, int):
+            if value is not None:
                 self._usage[key] = value
 
     def add(self, event: Any) -> None:
@@ -525,6 +526,9 @@ class _StreamAccumulator:
             elif block_type == "thinking" and self._keep_text:
                 entry.update(thinking=[], budget=_TEXT_BUDGET)
                 self._keep(entry, "thinking", getattr(block, "thinking", "") or "")
+            elif block_type == "fallback":
+                # The model that ``message_start`` named declined partway, and another one goes on.
+                self.model = _get(_get(block, "to"), "model") or self.model
             self._blocks[index] = entry
         elif kind == "content_block_delta" and isinstance(index, int):
             open_block = self._blocks.get(index)
@@ -1191,20 +1195,35 @@ def _record_pending_tool_calls(content_blocks: Any, into: Any = _AMBIENT) -> Non
     pending.enqueue(pairs)
 
 
+def _get(obj: Any, key: str) -> Any:
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+
 def _native_usage(response: Any) -> dict[str, int]:
-    """Messages usage for a framework that owns the call (a streamed response
-    has none here). Anthropic's ``input_tokens`` excludes the cache, so the
-    inclusive total adds it back, as ``_set_response_attrs`` does."""
+    """The call's tokens (a streamed response has none here). Anthropic's totals
+    cover only the attempt that answered, so where ``iterations`` lists the
+    attempts this adds them up. ``input_tokens`` excludes the cache, so the
+    inclusive total adds it back."""
     usage = getattr(response, "usage", None)
     if usage is None:
         return {}
-    cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-    cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
+
+    def total(name: str) -> int:
+        return sum(_get(attempt, name) or 0 for attempt in attempts)
+
+    listed = _get(usage, "iterations")
+    attempts = [
+        attempt for attempt in (listed if isinstance(listed, list) else ())
+        if _get(attempt, "type") in ("message", "fallback_message")
+    ] or [usage]
+    cache_read, cache_creation = total("cache_read_input_tokens"), total("cache_creation_input_tokens")
+    thinking = _get(_get(usage, "output_tokens_details"), "thinking_tokens")
     return {
-        "input_tokens": (getattr(usage, "input_tokens", 0) or 0) + cache_read + cache_creation,
-        "output_tokens": getattr(usage, "output_tokens", 0) or 0,
+        "input_tokens": total("input_tokens") + cache_read + cache_creation,
+        "output_tokens": total("output_tokens"),
         "cache_read": cache_read,
         "cache_creation": cache_creation,
+        "reasoning": thinking if isinstance(thinking, int) else 0,
     }
 
 
@@ -1215,21 +1234,16 @@ def _set_response_attrs(
     if not hasattr(response, "usage"):
         return
 
-    usage = response.usage
-    input_tokens = getattr(usage, "input_tokens", 0) or 0
-    output_tokens = getattr(usage, "output_tokens", 0) or 0
-    cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-    cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
-
-    # Anthropic's input_tokens excludes cached tokens — add them back for true total
-    total_input = input_tokens + cache_read + cache_creation
-
-    span.set_attribute("gen_ai.usage.input_tokens", total_input)
-    span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
-    if cache_read:
-        span.set_attribute("gen_ai.usage.cache_read.input_tokens", cache_read)
-    if cache_creation:
-        span.set_attribute("gen_ai.usage.cache_creation.input_tokens", cache_creation)
+    usage = _native_usage(response)
+    span.set_attribute("gen_ai.usage.input_tokens", usage.get("input_tokens", 0))
+    span.set_attribute("gen_ai.usage.output_tokens", usage.get("output_tokens", 0))
+    for key, attribute in (
+        ("cache_read", "gen_ai.usage.cache_read.input_tokens"),
+        ("cache_creation", "gen_ai.usage.cache_creation.input_tokens"),
+        ("reasoning", "gen_ai.usage.reasoning.output_tokens"),
+    ):
+        if usage.get(key):
+            span.set_attribute(attribute, usage[key])
 
     if hasattr(response, "model"):
         span.set_attribute("gen_ai.response.model", response.model)

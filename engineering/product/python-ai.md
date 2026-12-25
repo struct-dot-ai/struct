@@ -142,7 +142,14 @@ uncached tokens plus 300 read from cache and 40 written total 360. OpenAI alread
 cached count. Keep reasoning as a subcount of output, adding it to xAI Chat Completions totals that
 exclude it.
 
-See the test `test_early_break_then_close_ends_once_with_what_arrived`.
+When an Anthropic model declines a request and a fallback model answers, the main counts cover only
+the model that answered. Add up every `message` and `fallback_message` entry in `usage.iterations`
+instead, under the name of the model that answered. A stream that is declined partway starts with the
+other model's name, and its `fallback` block gives this one. Thinking tokens are a subcount of the
+output.
+
+See the tests `test_early_break_then_close_ends_once_with_what_arrived` and
+`test_a_declined_attempt_counts_under_the_model_that_answered`.
 
 Verified by: [test_anthropic_raw_stream.py](../../sdks/python/tests/test_anthropic_raw_stream.py)
 

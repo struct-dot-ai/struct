@@ -664,7 +664,7 @@ Emits attributes per the OTel GenAI semantic conventions:
 - `gen_ai.provider.name` — the GenAI provider on inference spans (`anthropic`, `openai`, …); platform-routed calls report the platform value (`aws.bedrock`, `gcp.vertex_ai`, `azure.ai.openai`) when detectable from the client. `invoke_agent` spans inherit the provider from their first child inference call (omitted when no model is reached); `execute_tool`/`retrieval` spans carry no provider.
 - `gen_ai.request.{model, max_tokens, temperature, top_p, top_k, stop_sequences}`
 - `gen_ai.response.{model, id, finish_reasons}`
-- `gen_ai.usage.{input_tokens, output_tokens, cache_read.input_tokens, cache_creation.input_tokens}`
+- `gen_ai.usage.{input_tokens, output_tokens, cache_read.input_tokens, cache_creation.input_tokens, reasoning.output_tokens}`
 - `gen_ai.conversation.id`
 - `gen_ai.tool.{name, call.id, call.arguments, call.result}`
 - `error.type` + `StatusCode.ERROR` on failures
@@ -693,7 +693,8 @@ from.
 Note: `gen_ai.usage.input_tokens` for Anthropic is the true total — the
 SDK adds back `cache_read_input_tokens` and
 `cache_creation_input_tokens`, which Anthropic's raw response excludes
-from `input_tokens`.
+from `input_tokens`. When a model declines and a fallback model answers,
+the counts add up every attempt.
 
 ## Configuration
 
