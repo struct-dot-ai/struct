@@ -15,6 +15,15 @@
 //! and package refuse while Observations are withheld and come back after, and a read of
 //! withholding that fails answers each route's error, writes nothing and leaves nothing locked.
 //!
+//! A draft admitted under a lock on its caller's authorization keeps the lock until the draft is
+//! written: a revocation waits for the draft, two first drafts of one scope share the scope and
+//! their definition, and once the authorization is revoked a draft or a preview's counting copy is
+//! refused and writes nothing.
+//!
+//! A draft that fails or is dropped under that lock writes nothing and leaves nothing locked.
+//!
+//! An MCP client acting for a person publishes a draft created for a review as the person would.
+//!
 //! The tests are `#[ignore]`d: they need `STRUCT_STORE_TEST_ADMIN_URL` and read
 //! `STRUCT_STORE_TEST_URL`, as `tests/postgres.rs` does (README.md, "Tests that need PostgreSQL"),
 //! and the `api` feature. Each makes a database of its own and drops it when it passes.
@@ -24,6 +33,7 @@
 #[path = "common/postgres.rs"]
 mod postgres;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,7 +50,9 @@ use struct_api::observations::model::ObservationActor;
 use struct_api::observations::preview::PreviewAttemptHook;
 use struct_api::observations::publication::Publisher;
 use struct_api::observations::request::{create_draft, CreateDraftRequest};
+use struct_api::observations::restriction::DraftReview;
 use struct_api::observations::runtime::{ClientRule, PrivateBuildRule};
+use struct_api::observations::store::DraftAdmission;
 use struct_api::observations::{Failure, Observations, ObservationsConfig};
 use struct_api::store::MemoryStore;
 use struct_api::time::SystemClock;
@@ -97,13 +109,19 @@ impl Elsewhere {
     /// and locked its row: the first is notified when it waits there, and notifying the second lets
     /// it go on.
     fn pause_next(&self) -> (Arc<Notify>, Arc<Notify>) {
-        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        *self.pause.lock().unwrap() = Some(Pause {
-            entered: entered.clone(),
-            release: release.clone(),
-        });
-        (entered, release)
+        hold_next(&self.pause)
     }
+}
+
+/// Hold whatever next reaches the pause kept in `slot`: the first is notified when it waits there,
+/// and notifying the second lets it go on.
+fn hold_next(slot: &Mutex<Option<Pause>>) -> (Arc<Notify>, Arc<Notify>) {
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *slot.lock().unwrap() = Some(Pause {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    (entered, release)
 }
 
 #[async_trait]
@@ -184,7 +202,9 @@ impl Database {
                  CREATE TABLE elsewhere.publishers (id text PRIMARY KEY, may_publish boolean NOT NULL); \
                  CREATE TABLE elsewhere.withholding (id integer PRIMARY KEY CHECK (id = 1), \
                                                      withheld boolean NOT NULL); \
-                 INSERT INTO elsewhere.publishers VALUES ('publisher', true), ('revoked', false);",
+                 INSERT INTO elsewhere.publishers VALUES ('publisher', true), ('revoked', false); \
+                 CREATE TABLE elsewhere.authorizations (id text PRIMARY KEY, granted boolean NOT NULL); \
+                 INSERT INTO elsewhere.authorizations VALUES ('ada', true);",
             )
             .await
             .unwrap();
@@ -287,6 +307,65 @@ impl Database {
         .fetch_all(&self.admin)
         .await
         .unwrap()
+    }
+
+    /// Wait until a session whose statement starts with `start` waits for a lock: that session,
+    /// and the sessions it waits for.
+    async fn waiting(&self, start: &str) -> (i32, Vec<i32>) {
+        for _ in 0..400 {
+            let found: Option<(i32, Vec<i32>)> = sqlx::query_as(
+                "SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                   AND starts_with(query, $1)",
+            )
+            .bind(start)
+            .fetch_optional(&self.admin)
+            .await
+            .unwrap();
+            if let Some(found) = found.filter(|(_, blockers)| !blockers.is_empty()) {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no statement starting {start:?} waited for a lock");
+    }
+
+    /// The sessions holding a row of `elsewhere.authorizations` for share, as `pg_locks` shows
+    /// them: each holds the table's `RowShareLock` until its transaction ends.
+    async fn authorization_holders(&self) -> Vec<i32> {
+        sqlx::query_scalar(
+            "SELECT pid FROM pg_locks WHERE relation = 'elsewhere.authorizations'::regclass \
+             AND mode = 'RowShareLock' AND granted ORDER BY pid",
+        )
+        .fetch_all(&self.admin)
+        .await
+        .unwrap()
+    }
+
+    /// What creating drafts writes: every scope, whole, and the IDs of the definitions and the
+    /// drafts.
+    async fn drafted(&self) -> Value {
+        sqlx::query_scalar(
+            "SELECT json_build_object( \
+               'scopes', (SELECT coalesce(json_agg(s ORDER BY s.id), '[]') \
+                          FROM struct.observation_scopes s), \
+               'definitions', (SELECT coalesce(json_agg(id ORDER BY id), '[]') \
+                               FROM struct.observation_definitions), \
+               'drafts', (SELECT coalesce(json_agg(id ORDER BY id), '[]') \
+                          FROM struct.observation_drafts))",
+        )
+        .fetch_one(&self.admin)
+        .await
+        .unwrap()
+    }
+
+    /// Ada's authorization grants again, or no more.
+    async fn authorize(&self, granted: bool) {
+        sqlx::query("UPDATE elsewhere.authorizations SET granted = $1 WHERE id = 'ada'")
+            .bind(granted)
+            .execute(&self.admin)
+            .await
+            .unwrap();
     }
 
     /// The sessions of this database still in a transaction or waiting for a lock, once those the
@@ -1072,5 +1151,628 @@ async fn the_routes_refuse_while_withheld_and_answer_a_failing_read_of_it_with_t
         published.json().unwrap()["publicationRevision"],
         preview_revision + 1
     );
+    db.finish().await;
+}
+
+// ── A draft's admission ──
+
+/// Surroundings that admit every draft as `.0` says, and let every key publish.
+struct Admitting(DraftAdmission);
+
+#[async_trait]
+impl Surroundings for Admitting {
+    async fn key_permits(
+        &self,
+        _tx: &mut PgConnection,
+        _key_id: &str,
+        _api_key_scope: &str,
+        _now: DateTime<Utc>,
+    ) -> sqlx::Result<bool> {
+        Ok(true)
+    }
+
+    async fn draft_admission(&self, _tx: &mut PgConnection) -> sqlx::Result<DraftAdmission> {
+        Ok(self.0)
+    }
+}
+
+/// A draft's admission is asked in the transaction that writes its first scope. Refused, the draft
+/// answers 403 `publication_forbidden` and no scope is written. Locked, the scope and the draft are
+/// written by that one transaction. Ordinary, the scope commits first, as the installation's
+/// tables have it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn the_surroundings_admit_a_draft_in_the_transaction_of_its_first_scope() {
+    let db = Database::create("obs_admission").await;
+    let admitted = |admission| {
+        let store = PgObservations::new(db.pool.clone(), schema())
+            .with_surroundings(Arc::new(Admitting(admission)));
+        Observations::new(Arc::new(store), ObservationsConfig::default())
+    };
+    let actor = ObservationActor::key("publisher");
+    let draft = |service: &str| draft_request(&adding(service, 0, "job.done"));
+    // Whether the draft's row and its scope's were written by one transaction.
+    let together = |draft_id: String| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT s.xmin::text = d.xmin::text FROM struct.observation_drafts d \
+             JOIN struct.observation_scopes s ON s.id = d.scope_id WHERE d.id = $1",
+        )
+        .bind(draft_id)
+        .fetch_one(&db.admin)
+    };
+
+    let refused = admitted(DraftAdmission::Forbidden)
+        .create_draft(&actor, &draft("refused"))
+        .await;
+    assert_eq!(code(refused), "403 publication_forbidden");
+    assert_eq!(db.count("struct.observation_scopes").await, 0);
+    assert_eq!(db.count("struct.observation_drafts").await, 0);
+
+    let locked = admitted(DraftAdmission::Locked)
+        .create_draft(&actor, &draft("locked"))
+        .await
+        .unwrap();
+    assert!(together(locked.id).await.unwrap());
+
+    let ordinary = admitted(DraftAdmission::Ordinary)
+        .create_draft(&actor, &draft("ordinary"))
+        .await
+        .unwrap();
+    assert!(!together(ordinary.id).await.unwrap());
+    assert!(db.held().await.is_empty());
+    db.finish().await;
+}
+
+// ── A draft admitted under a lock ──
+
+/// The read of Ada's authorization that admits her drafts, as the session holding it shows it.
+const AUTHORIZED: &str = "SELECT granted FROM elsewhere.authorizations WHERE id = 'ada' FOR SHARE";
+/// Something beside the store revokes Ada's authorization.
+const REVOKE: &str = "UPDATE elsewhere.authorizations SET granted = false WHERE id = 'ada'";
+/// How the statement that writes a draft starts.
+const DRAFT_INSERT: &str = "INSERT INTO observation_drafts ";
+/// How the statement that writes a scope starts.
+const SCOPE_INSERT: &str = "INSERT INTO observation_scopes ";
+
+/// Surroundings that admit a draft under a lock on Ada's authorization, a row of
+/// `elsewhere.authorizations`: the draft's transaction reads it `FOR SHARE`, waiting
+/// `lock_timeout_ms` at most for any lock from then on, and the draft is admitted under that lock
+/// while the row grants ([`DraftAdmission::Locked`]), else refused. Every key may publish. While
+/// `failing`, the read fails. The next admission can be held once it has its lock.
+struct Authorizing {
+    lock_timeout_ms: u64,
+    failing: AtomicBool,
+    pause: Mutex<Option<Pause>>,
+}
+
+impl Authorizing {
+    fn new(lock_timeout_ms: u64) -> Arc<Authorizing> {
+        Arc::new(Authorizing {
+            lock_timeout_ms,
+            failing: AtomicBool::new(false),
+            pause: Mutex::default(),
+        })
+    }
+
+    /// Hold the next admission once it has read and locked Ada's authorization.
+    fn pause_next(&self) -> (Arc<Notify>, Arc<Notify>) {
+        hold_next(&self.pause)
+    }
+}
+
+#[async_trait]
+impl Surroundings for Authorizing {
+    async fn key_permits(
+        &self,
+        _tx: &mut PgConnection,
+        _key_id: &str,
+        _api_key_scope: &str,
+        _now: DateTime<Utc>,
+    ) -> sqlx::Result<bool> {
+        Ok(true)
+    }
+
+    async fn draft_admission(&self, tx: &mut PgConnection) -> sqlx::Result<DraftAdmission> {
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .persistent(false)
+            .bind(format!("{}ms", self.lock_timeout_ms))
+            .execute(&mut *tx)
+            .await?;
+        let read = if self.failing.load(Ordering::SeqCst) {
+            "SELECT granted FROM elsewhere.no_such_table WHERE id = 'ada' FOR SHARE"
+        } else {
+            AUTHORIZED
+        };
+        let granted: Option<bool> = sqlx::query_scalar(read)
+            .persistent(false)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
+        Ok(if granted == Some(true) {
+            DraftAdmission::Locked
+        } else {
+            DraftAdmission::Forbidden
+        })
+    }
+}
+
+/// The Observation services over `pool` with these surroundings, building packages only when asked.
+fn admitted_by(pool: &PgPool, surroundings: Arc<dyn Surroundings>) -> Observations {
+    let store = PgObservations::new(pool.clone(), schema()).with_surroundings(surroundings);
+    Observations::new(
+        Arc::new(store),
+        ObservationsConfig {
+            build_in_background: false,
+            ..ObservationsConfig::default()
+        },
+    )
+}
+
+/// Create the draft `body` describes, as the key `publisher`, in a task of its own: its ID.
+fn drafting(
+    observations: &Arc<Observations>,
+    body: Value,
+) -> tokio::task::JoinHandle<Result<String, Failure>> {
+    let observations = observations.clone();
+    tokio::spawn(async move {
+        observations
+            .create_draft(&ObservationActor::key("publisher"), &draft_request(&body))
+            .await
+            .map(|draft| draft.id)
+    })
+}
+
+/// Hold every write of a draft beside the store, until the transaction returned ends.
+async fn holding_draft_writes(db: &Database) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut holder = db.admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE struct.observation_drafts IN SHARE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder
+}
+
+/// The length of the list `name` in what [`Database::drafted`] read.
+fn listed(drafted: &Value, name: &str) -> usize {
+    drafted[name].as_array().unwrap().len()
+}
+
+/// A draft admitted under a lock on its caller's authorization keeps that lock until it is written:
+/// a revocation waits while the draft's session holds the authorization, and still waits once that
+/// session has written the scope and the definition and waits to write the draft; it goes on when
+/// the draft has committed. Revoked first, the next draft is refused 403 `publication_forbidden`
+/// and writes no scope, definition or draft. Both hold for a first draft, which makes its scope,
+/// and for a draft of a scope that exists, which leaves the scope's row as it was.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn a_revocation_waits_for_the_draft_admitted_under_its_lock_and_refuses_the_next() {
+    let db = Database::create("obs_admission_revoked").await;
+    let surroundings = Authorizing::new(30_000);
+    let observations = Arc::new(admitted_by(&db.pool, surroundings.clone()));
+    let actor = ObservationActor::key("publisher");
+    for (id, first) in [("job.done", true), ("job.other", false)] {
+        let before = db.drafted().await;
+        let writes = holding_draft_writes(&db).await;
+        let (entered, release) = surroundings.pause_next();
+        let draft = drafting(&observations, adding("checkout", 0, id));
+        arrived(&entered).await;
+        let revocation = beside(&db, REVOKE);
+        let blockers = db.waits(REVOKE).await;
+        assert_eq!(
+            db.sessions(&blockers).await,
+            [format!("idle in transaction: {AUTHORIZED}")]
+        );
+        assert_eq!(db.authorization_holders().await, blockers);
+
+        release.notify_one();
+        let (writer, _) = db.waiting(DRAFT_INSERT).await;
+        assert_eq!([writer], blockers.as_slice());
+        assert_eq!(db.waits(REVOKE).await, blockers);
+        assert!(!revocation.is_finished() && !draft.is_finished());
+        writes.rollback().await.unwrap();
+        draft.await.unwrap().unwrap();
+        assert_eq!(revocation.await.unwrap(), 1);
+        let after = db.drafted().await;
+        assert_eq!(listed(&after, "drafts"), listed(&before, "drafts") + 1);
+        assert_eq!(
+            listed(&after, "definitions"),
+            listed(&before, "definitions") + 1
+        );
+        if first {
+            assert_eq!(listed(&after, "scopes"), 1);
+        } else {
+            assert_eq!(after["scopes"], before["scopes"]);
+        }
+
+        for (service, id) in [("checkout", "job.third"), ("billing", "job.done")] {
+            let refused = observations
+                .create_draft(&actor, &draft_request(&adding(service, 0, id)))
+                .await;
+            assert_eq!(code(refused), "403 publication_forbidden", "{service}");
+        }
+        assert_eq!(db.drafted().await, after);
+        db.authorize(true).await;
+    }
+    assert!(db.held().await.is_empty());
+    assert!(db.authorization_holders().await.is_empty());
+    db.finish().await;
+}
+
+/// Two first drafts of one scope admitted under the same authorization, offering the same
+/// definition: the second waits for the scope the first is writing, both are written, sharing one
+/// scope and one definition, and neither deadlocks. Both hold the authorization while they are
+/// written, so a revocation waits for them.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn first_drafts_admitted_together_share_one_scope_and_their_definition() {
+    let db = Database::create("obs_admission_together").await;
+    let observations = Arc::new(admitted_by(&db.pool, Authorizing::new(30_000)));
+    let body = adding("checkout", 0, "job.done");
+    let writes = holding_draft_writes(&db).await;
+    let first = drafting(&observations, body.clone());
+    let (first_session, _) = db.waiting(DRAFT_INSERT).await;
+    let second = drafting(&observations, body);
+    let (second_session, waits_for) = db.waiting(SCOPE_INSERT).await;
+    assert_eq!(waits_for, [first_session]);
+    // The revocation waits for the holders of the row one at a time, and both hold it.
+    let revocation = beside(&db, REVOKE);
+    let blockers = db.waits(REVOKE).await;
+    let mut both = vec![first_session, second_session];
+    both.sort();
+    assert!(
+        blockers.iter().all(|session| both.contains(session)),
+        "{blockers:?}"
+    );
+    assert_eq!(db.authorization_holders().await, both);
+
+    writes.rollback().await.unwrap();
+    let ids = [
+        first.await.unwrap().unwrap(),
+        second.await.unwrap().unwrap(),
+    ];
+    assert_eq!(revocation.await.unwrap(), 1);
+    let drafted = db.drafted().await;
+    assert_eq!(
+        (
+            listed(&drafted, "scopes"),
+            listed(&drafted, "definitions"),
+            listed(&drafted, "drafts")
+        ),
+        (1, 1, 2)
+    );
+    let scopes: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT scope_id) FROM struct.observation_drafts WHERE id = ANY($1)",
+    )
+    .bind(&ids[..])
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    assert_eq!(scopes, 1);
+    assert!(db.held().await.is_empty());
+    assert!(db.authorization_holders().await.is_empty());
+    db.finish().await;
+}
+
+/// A preview's counting copy is a draft too: it is admitted under the lock, which a revocation
+/// waits for until the copy is written. Revoked first, a preview's start is refused 403
+/// `publication_forbidden` and writes no draft, definition, overlay or publication.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn a_preview_s_counting_copy_is_admitted_under_the_lock_and_refused_once_revoked() {
+    let db = Database::create("obs_admission_preview").await;
+    let surroundings = Authorizing::new(30_000);
+    let observations = Arc::new(admitted_by(&db.pool, surroundings.clone()));
+    let actor = ObservationActor::key("publisher");
+    let mut sources = Vec::new();
+    for service in ["checkout", "billing"] {
+        let draft = observations
+            .create_draft(&actor, &draft_request(&adding(service, 0, "job.done")))
+            .await
+            .unwrap();
+        sources.push(draft.id);
+    }
+
+    let writes = holding_draft_writes(&db).await;
+    let (entered, release) = surroundings.pause_next();
+    let preview = {
+        let (observations, source) = (observations.clone(), sources[0].clone());
+        tokio::spawn(async move {
+            observations
+                .start_preview(&publisher("publisher"), &source, 120, Utc::now())
+                .await
+                .map(|preview| preview.preview_id)
+        })
+    };
+    arrived(&entered).await;
+    let revocation = beside(&db, REVOKE);
+    let blockers = db.waits(REVOKE).await;
+    assert_eq!(
+        db.sessions(&blockers).await,
+        [format!("idle in transaction: {AUTHORIZED}")]
+    );
+    release.notify_one();
+    let (writer, _) = db.waiting(DRAFT_INSERT).await;
+    assert_eq!([writer], blockers.as_slice());
+    assert_eq!(db.waits(REVOKE).await, blockers);
+    assert!(!revocation.is_finished() && !preview.is_finished());
+    writes.rollback().await.unwrap();
+    preview.await.unwrap().unwrap();
+    assert_eq!(revocation.await.unwrap(), 1);
+
+    let (drafted, written) = (db.drafted().await, db.written().await);
+    let refused = observations
+        .start_preview(&publisher("publisher"), &sources[1], 120, Utc::now())
+        .await;
+    assert_eq!(code(refused), "403 publication_forbidden");
+    assert_eq!((db.drafted().await, db.written().await), (drafted, written));
+    assert!(db.held().await.is_empty());
+    assert!(db.authorization_holders().await.is_empty());
+    db.finish().await;
+}
+
+/// The status a refused call answered with.
+fn status(result: Result<impl std::fmt::Debug, Failure>) -> u16 {
+    match result {
+        Err(failure) => failure.into_response().status().as_u16(),
+        Ok(answer) => panic!("not refused: {answer:?}"),
+    }
+}
+
+/// A draft admitted under a lock writes nothing when its admission waits for the authorization past
+/// its lock timeout (503 `draft_busy`), when the admission's read fails, when the draft's own write
+/// fails after its scope and definition, or when its request is dropped while the lock is held, at
+/// the admission or waiting to write the draft: no new scope or definition is left, and a scope
+/// that existed is as it was. None leaves a lock or a transaction open, and the next draft is
+/// written through the same two connections. An ordinary admission still commits a first scope
+/// before the draft is written.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn a_draft_admitted_under_a_lock_that_fails_or_is_dropped_writes_nothing() {
+    let db = Database::create("obs_admission_failures").await;
+    let pool = db.test.runner_pool(2).await;
+    let quick = Authorizing::new(300);
+    let patient = Authorizing::new(30_000);
+    let impatient = Arc::new(admitted_by(&pool, quick.clone()));
+    let observations = Arc::new(admitted_by(&pool, patient.clone()));
+    let actor = ObservationActor::key("publisher");
+    observations
+        .create_draft(&actor, &draft_request(&adding("checkout", 0, "job.done")))
+        .await
+        .unwrap();
+    for service in ["billing", "checkout"] {
+        let body = adding(service, 0, &format!("{service}.next"));
+        let before = db.drafted().await;
+
+        let mut holder = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT granted FROM elsewhere.authorizations WHERE id = 'ada' FOR UPDATE")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        let busy = impatient.create_draft(&actor, &draft_request(&body)).await;
+        assert_eq!(code(busy), "503 draft_busy", "{service}");
+        holder.rollback().await.unwrap();
+        assert_eq!(db.drafted().await, before, "{service}: lock timeout");
+
+        quick.failing.store(true, Ordering::SeqCst);
+        let failed = impatient.create_draft(&actor, &draft_request(&body)).await;
+        assert_eq!(status(failed), 500, "{service}");
+        quick.failing.store(false, Ordering::SeqCst);
+        assert_eq!(db.drafted().await, before, "{service}: failed read");
+
+        db.admin
+            .execute("ALTER TABLE struct.observation_drafts ADD CONSTRAINT deny_write CHECK (false) NOT VALID")
+            .await
+            .unwrap();
+        let failed = observations
+            .create_draft(&actor, &draft_request(&body))
+            .await;
+        assert_eq!(status(failed), 500, "{service}");
+        db.admin
+            .execute("ALTER TABLE struct.observation_drafts DROP CONSTRAINT deny_write")
+            .await
+            .unwrap();
+        assert_eq!(db.drafted().await, before, "{service}: failed write");
+
+        let (entered, _release) = patient.pause_next();
+        let dropped = drafting(&observations, body.clone());
+        arrived(&entered).await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+        assert!(db.held().await.is_empty(), "{service}");
+        assert!(db.authorization_holders().await.is_empty(), "{service}");
+        assert_eq!(
+            db.drafted().await,
+            before,
+            "{service}: dropped at admission"
+        );
+
+        // Dropped while its statement waits: the session goes on holding the lock until that
+        // statement ends, then rolls back.
+        let writes = holding_draft_writes(&db).await;
+        let dropped = drafting(&observations, body.clone());
+        let (writer, _) = db.waiting(DRAFT_INSERT).await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+        assert_eq!(db.authorization_holders().await, [writer], "{service}");
+        writes.rollback().await.unwrap();
+        assert!(db.held().await.is_empty(), "{service}");
+        assert!(db.authorization_holders().await.is_empty(), "{service}");
+        assert_eq!(db.drafted().await, before, "{service}: dropped writing");
+
+        observations
+            .create_draft(&actor, &draft_request(&body))
+            .await
+            .unwrap();
+        let after = db.drafted().await;
+        assert_eq!(listed(&after, "drafts"), listed(&before, "drafts") + 1);
+        assert!(pool.size() <= 2);
+    }
+
+    // Admitted as ordinary, a first scope commits before its draft's write fails.
+    let ordinary = admitted_by(&pool, Arc::new(Admitting(DraftAdmission::Ordinary)));
+    let before = db.drafted().await;
+    db.admin
+        .execute("ALTER TABLE struct.observation_drafts ADD CONSTRAINT deny_write CHECK (false) NOT VALID")
+        .await
+        .unwrap();
+    let failed = ordinary
+        .create_draft(&actor, &draft_request(&adding("search", 0, "search.next")))
+        .await;
+    assert_eq!(status(failed), 500);
+    let after = db.drafted().await;
+    assert_eq!(listed(&after, "scopes"), listed(&before, "scopes") + 1);
+    assert_eq!(after["drafts"], before["drafts"]);
+    assert!(db.held().await.is_empty());
+    pool.close().await;
+    db.finish().await;
+}
+
+// ── An MCP client publishes a draft created for a review ──
+
+/// The publisher the routes make of an MCP client acting for Ada, as a sign-in vouches for it: its
+/// credential `mcp-ada` is checked again under the lock, against the surroundings' publishers;
+/// under the rules for API keys when `key_rules`.
+fn mcp_client(key_rules: bool) -> Publisher {
+    Publisher {
+        actor: ObservationActor {
+            kind: "mcp_client".into(),
+            channel: "mcp".into(),
+            user_id: Some("ada".into()),
+            credential_id: Some("mcp-ada".into()),
+            ..ObservationActor::default()
+        },
+        key_id: "mcp-ada".into(),
+        api_key: key_rules,
+        restriction: None,
+    }
+}
+
+/// The ID of a draft the key `publisher` created for Ada's review, from `body`.
+async fn reviewed(observations: &Observations, body: Value) -> String {
+    let review = DraftReview {
+        requester: Some("ada".into()),
+    };
+    observations
+        .create_reviewed_draft(
+            &ObservationActor::key("publisher"),
+            &draft_request(&body),
+            &review,
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+/// Set `value` at `path` in a draft's review pin, as another writer of the store may.
+async fn repin(db: &Database, draft_id: &str, path: &str, value: Value) {
+    sqlx::query(
+        "UPDATE struct.observation_drafts \
+         SET validation = jsonb_set(validation, ARRAY['agentReview', $2], $3) WHERE id = $1",
+    )
+    .bind(draft_id)
+    .bind(path)
+    .bind(value)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+}
+
+/// An MCP client acting for a person publishes a draft created for a review once, while the review
+/// holds: one publication and one outbox entry, recorded as the MCP client's, and a retry answers
+/// the same receipt. A review pinned to another incarnation of the scope, past its deadline, or
+/// validated against an earlier head is refused 409 `agent_review_stale`, writing nothing. With its
+/// credential revoked it is refused 403 `publication_forbidden`, the retry of what it published
+/// included; under the rules for API keys, a draft another actor created is refused before its
+/// receipt is looked up.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn an_mcp_client_publishes_a_reviewed_draft_once_while_the_review_and_its_credential_hold() {
+    let db = Database::create("obs_mcp_review").await;
+    sqlx::query("INSERT INTO elsewhere.publishers VALUES ('mcp-ada', true)")
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let observations = db.observations(Arc::new(Elsewhere::default()));
+    let draft = reviewed(&observations, adding("checkout", 0, "job.done")).await;
+    let before = db.written().await;
+    let receipt = observations
+        .publish(&mcp_client(false), &draft)
+        .await
+        .unwrap();
+    let by = receipt.published_by.clone().unwrap();
+    assert_eq!(
+        (by.kind.as_str(), by.user_id.as_deref()),
+        ("mcp_client", Some("ada"))
+    );
+    let published = db.written().await;
+    assert_eq!(
+        (published.publications, published.outbox),
+        (before.publications + 1, before.outbox + 1)
+    );
+    let again = observations.publish(&mcp_client(false), &draft).await;
+    assert_eq!(again.unwrap(), receipt);
+    assert_eq!(db.written().await, published);
+
+    let incarnation = reviewed(&observations, adding("checkout", 1, "job.other")).await;
+    repin(
+        &db,
+        &incarnation,
+        "scopeIncarnation",
+        json!("scope_inc_replaced"),
+    )
+    .await;
+    let deadline = reviewed(&observations, adding("checkout", 1, "job.third")).await;
+    repin(&db, &deadline, "validUntil", json!("2026-01-01T00:00:00Z")).await;
+    for stale in [&incarnation, &deadline] {
+        let refused = observations.publish(&mcp_client(false), stale).await;
+        assert_eq!(code(refused), "409 agent_review_stale");
+    }
+    assert_eq!(db.written().await, published);
+    let head = reviewed(&observations, adding("checkout", 1, "job.fourth")).await;
+    let mut overlay = adding("checkout", 0, "job.tried");
+    overlay["target"] = json!({"kind": "overlay", "id": "try-1"});
+    overlay["completion"] = json!({"expiresAfterSeconds": 3600});
+    let overlay = observations
+        .create_draft(
+            &ObservationActor::key("publisher"),
+            &draft_request(&overlay),
+        )
+        .await
+        .unwrap();
+    observations
+        .publish(&publisher("publisher"), &overlay.id)
+        .await
+        .unwrap();
+    let moved = db.written().await;
+    let refused = observations.publish(&mcp_client(false), &head).await;
+    assert_eq!(code(refused), "409 agent_review_stale");
+    assert_eq!(db.written().await, moved);
+
+    let current = reviewed(&observations, adding("checkout", 1, "job.fifth")).await;
+    sqlx::query("UPDATE elsewhere.publishers SET may_publish = false WHERE id = 'mcp-ada'")
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    for revoked in [&draft, &current] {
+        let refused = observations.publish(&mcp_client(false), revoked).await;
+        assert_eq!(code(refused), "403 publication_forbidden");
+    }
+    assert_eq!(db.written().await, moved);
+    sqlx::query("UPDATE elsewhere.publishers SET may_publish = true WHERE id = 'mcp-ada'")
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let refused = observations.publish(&mcp_client(true), &draft).await;
+    assert_eq!(code(refused), "403 api_key_observation_draft_not_permitted");
+    assert_eq!(db.written().await, moved);
+    let receipt = observations
+        .publish(&mcp_client(false), &current)
+        .await
+        .unwrap();
+    assert_eq!(receipt.publication_revision, 3);
     db.finish().await;
 }
