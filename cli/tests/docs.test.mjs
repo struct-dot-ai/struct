@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
@@ -217,6 +220,48 @@ test('bundled guides use current commands and public examples', async () => {
       const json = /```json\n([\s\S]+?)\n```/.exec(text);
       assert.equal(JSON.parse(json[1]).version, '0.1.0');
     }
+  }
+});
+
+test('the CLI guide names its own version, and no guide sends readers to itself', async () => {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  for (const kind of ['bundled', 'core']) {
+    const { default: { docs } } = await import('../dist/generated/' + kind + '-docs.js');
+    for (const { topic, markdown } of docs) {
+      assert.ok(!markdown.includes(` docs ${topic}\`)`), topic);
+      if (topic !== 'cli') continue;
+      const intro = `These guides describe Struct CLI ${version}. Use \`struct agent --help\` for Agent commands.\n\n## `;
+      assert.ok(markdown.includes(intro));
+    }
+  }
+});
+
+test('the CLI guide names its own version whichever version the public docs are written for', (t) => {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const root = mkdtempSync(join(tmpdir(), 'struct-guides-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const script = join(root, 'cli/scripts/bundle-docs.mjs');
+  const docsRoot = join(root, 'public-docs');
+  cpSync(new URL('../scripts/bundle-docs.mjs', import.meta.url), script);
+  cpSync(new URL('../../docs', import.meta.url), docsRoot, { recursive: true });
+  const page = join(docsRoot, 'reference/cli.mdx');
+  const source = readFileSync(page, 'utf8');
+  for (const introduction of [
+    'These guides are written for CLI **6.1.0**.\n\nCLI **7.0.0** is not yet published.',
+    'These guides are written for CLI **7**.',
+  ]) {
+    writeFileSync(page, source.replace(/^These guides are written for CLI .*$/m, introduction));
+    const build = spawnSync(process.execPath, [script], {
+      env: { ...process.env, STRUCT_CLI_DOCS: docsRoot },
+      encoding: 'utf8',
+    });
+    assert.equal(build.status, 0, build.stderr);
+    const bundle = readFileSync(join(root, 'cli/src/generated/bundled-docs.ts'), 'utf8');
+    const { docs } = JSON.parse(bundle.slice(bundle.indexOf('{'), bundle.lastIndexOf('}') + 1));
+    const { markdown } = docs.find(({ topic }) => topic === 'cli');
+    assert.match(markdown, new RegExp(`^These guides describe Struct CLI ${version}\\.`, 'm'));
+    assert.ok(markdown.includes(`npm install -g @struct-ai/cli@${version}`));
+    assert.doesNotMatch(bundle, /not yet published|These guides are written for/);
   }
 });
 
