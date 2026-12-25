@@ -713,13 +713,17 @@ The combined `@struct-ai/sdk/start` preload already installs the load-time hook.
 Starting in `0.5.7`, a function captures in every thread that runs it: the main thread, and each worker thread that runs your own code. In a job pool that freezes its workers between jobs, as [Piscina](https://github.com/piscinajs/piscina) does by default, every job captures too. What a worker needs depends on how the app gets its guards:
 
 - **At load time,** with `node --import @struct-ai/sdk/start` or `@struct-ai/sdk/observations`: nothing. Node passes `--import` and `--require` flags on to worker threads. Only a worker with its own `execArgv` needs the flag there too: `new Worker(file, { execArgv: ['--import', '@struct-ai/sdk/observations'] })`.
-- **At build time,** with a bundler plugin or `struct-sdk transform`: one line in each worker's own file, before its other imports. Functions that load before that line don't capture in the worker. A file that already imports `@struct-ai/sdk` first doesn't need it.
+- **At build time,** with a bundler plugin, `withStruct` or `struct-sdk transform`: one line in each worker's own file, before its other imports. Functions that load before that line don't capture in the worker. A file that already imports `@struct-ai/sdk` first doesn't need it.
 
 ```ts
 // resize-worker.ts
 import '@struct-ai/sdk/observations';
 import { resize } from './resize';
 ```
+
+With Next.js and Turbopack, your own imports load before that line. Import your code after it instead: `const { resize } = await import('./resize');`.
+
+If an Observation of a function that only workers run stays `unhealthy` with the code `pending_import`, its worker is missing the flag or the line.
 
 Workers only record. The main thread fetches the Observations, sends what the workers recorded and reports health once for the process. So:
 
