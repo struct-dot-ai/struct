@@ -681,7 +681,7 @@ def test_without_content_capture_messages_are_counted_not_mapped(
     assert log_exporter.get_finished_logs() == ()
 
 
-def _anthropic_transport(monkeypatch: pytest.MonkeyPatch, usage: dict[str, int]) -> None:
+def _anthropic_transport(monkeypatch: pytest.MonkeyPatch, usage: dict[str, Any]) -> None:
     def handle(self: Any, request: httpx.Request) -> httpx.Response:
         assert request.url.host == "api.anthropic.com"
         return httpx.Response(
@@ -731,6 +731,44 @@ def test_an_anthropic_call_keeps_the_native_cache_usage_in_one_span(
     assert span.attributes["gen_ai.usage.cache_read.input_tokens"] == 100
     assert span.attributes["gen_ai.usage.cache_creation.input_tokens"] == 50
     assert span.attributes["gen_ai.usage.output_tokens"] == 5
+
+
+@needs_ag2
+@pytest.mark.parametrize("api_type", ["anthropic", "anthropic_v2"])
+def test_an_anthropic_call_counts_a_declined_attempt_in_its_one_span(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch, api_type: str
+) -> None:
+    pytest.importorskip("anthropic")
+    import struct_sdk.anthropic as struct_anthropic
+
+    declined = {"input_tokens": 5, "output_tokens": 2, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 4}
+    answered = {"input_tokens": 11, "output_tokens": 7, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 6}
+    after_a_fallback = {
+        **answered,
+        "output_tokens_details": {"thinking_tokens": 3},
+        "iterations": [{"type": "message", **declined}, {"type": "fallback_message", **answered}],
+    }
+    struct_anthropic.patch(make_sdk())
+    try:
+        config = {"model": "claude-sonnet-4-5", "api_key": "test-not-real", "api_type": api_type}
+        client = OpenAIWrapper(config_list=[config])
+        for usage in (after_a_fallback, {"input_tokens": 1, "output_tokens": 1}):
+            _anthropic_transport(monkeypatch, usage)
+            client.create(messages=[{"role": "user", "content": "Weather?"}])
+    finally:
+        struct_anthropic.unpatch()
+
+    spans = span_exporter.get_finished_spans()
+    assert [span.instrumentation_scope.name for span in spans] == ["struct-sdk-ag2"] * 2  # type: ignore[union-attr]
+    first, second = (
+        {key.removeprefix("gen_ai.usage."): value for key, value in (span.attributes or {}).items() if "usage" in key}
+        for span in spans
+    )
+    assert first == {
+        "input_tokens": 5 + 20 + 4 + 11 + 30 + 6, "output_tokens": 2 + 7, "cache_read.input_tokens": 20 + 30,
+        "cache_creation.input_tokens": 4 + 6, "reasoning.output_tokens": 3,
+    }
+    assert second == {"input_tokens": 1, "output_tokens": 1}
 
 
 def test_native_usage_reaches_only_a_collecting_owner() -> None:

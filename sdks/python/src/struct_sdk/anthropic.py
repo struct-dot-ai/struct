@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import inspect
+import itertools
 import json
 import logging
 import re
@@ -171,18 +172,10 @@ def _detect_provider(instance: Any) -> str:
     )
 
 
-def patch(sdk: StructSDK) -> None:
-    """Patch anthropic SDK classes. Raises ImportError if not installed."""
-    import anthropic
+def _message_classes() -> tuple[list[Any], list[Any]]:
+    """The sync and the async Messages classes: regular, beta, Bedrock beta and Vertex beta."""
     from anthropic.resources import AsyncMessages, Messages
 
-    if getattr(anthropic, "__struct_patched", False):
-        return
-
-    tracer = sdk.get_tracer("struct-sdk-anthropic")
-    otel_logger = sdk.get_logger("struct-sdk-anthropic") if sdk.emit_events else None
-
-    # Collect all Messages classes to patch: regular, beta, and Bedrock beta.
     sync_classes = [Messages]
     async_classes = [AsyncMessages]
 
@@ -197,6 +190,19 @@ def patch(sdk: StructSDK) -> None:
             async_classes.append(getattr(mod, import_path[2]))
         except (ImportError, AttributeError):
             pass
+    return sync_classes, async_classes
+
+
+def patch(sdk: StructSDK) -> None:
+    """Patch anthropic SDK classes. Raises ImportError if not installed."""
+    import anthropic
+
+    if getattr(anthropic, "__struct_patched", False):
+        return
+
+    tracer = sdk.get_tracer("struct-sdk-anthropic")
+    otel_logger = sdk.get_logger("struct-sdk-anthropic") if sdk.emit_events else None
+    sync_classes, async_classes = _message_classes()
 
     for sync_cls in sync_classes:
         if not getattr(sync_cls.create, "__struct_wrapped__", False):
@@ -227,9 +233,7 @@ def unpatch() -> None:
     if not getattr(anthropic, "__struct_patched", False):
         return
 
-    from anthropic.resources import AsyncMessages, Messages
-    from anthropic.resources.beta.messages import messages as beta
-    for cls in (Messages, AsyncMessages, beta.Messages, beta.AsyncMessages):
+    for cls in itertools.chain(*_message_classes()):
         for method_name in ("create", "stream"):
             method = getattr(cls, method_name, None)
             if method and getattr(method, "__struct_wrapped__", False):

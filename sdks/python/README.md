@@ -693,8 +693,19 @@ from.
 Note: `gen_ai.usage.input_tokens` for Anthropic is the true total — the
 SDK adds back `cache_read_input_tokens` and
 `cache_creation_input_tokens`, which Anthropic's raw response excludes
-from `input_tokens`. When a model declines and a fallback model answers,
-the counts add up every attempt.
+from `input_tokens`.
+
+When a model declines and a fallback model answers, the counts add up every
+attempt, under the name of the model that answered. A cost worked out from
+them is an estimate: Anthropic doesn't bill every declined attempt, and the
+models can have different prices. This works with `create()`,
+`create(stream=True)` and `client.beta.messages.stream()`. With
+`client.messages.stream()`, Anthropic's helper drops the list of attempts, so
+you get only the answering model's tokens, under the name of the model that
+declined.
+
+Thinking tokens are part of the output tokens. With either `stream()` they
+need `anthropic` 0.122.0 or later.
 
 ## Configuration
 

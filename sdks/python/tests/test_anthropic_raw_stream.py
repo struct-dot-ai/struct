@@ -255,6 +255,65 @@ def test_a_declined_attempt_counts_under_the_model_that_answered(exporter: _Expo
     assert {key.removeprefix("gen_ai.usage."): value for key, value in attributes.items() if "usage" in key} == counts
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_async", "ending"),
+    [(False, "closed"), (False, "failed"), (True, "closed"), (True, "failed"), (True, "cancelled")],
+)
+async def test_a_stream_cut_off_after_a_fallback_keeps_what_arrived(
+    sdk: StructSDK, exporter: _Exporter, is_async: bool, ending: str
+) -> None:
+    class Cancelled(_AsyncBody):
+        async def __aiter__(self) -> Any:
+            async for chunk in super().__aiter__():
+                yield chunk
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+
+    fallback = {"type": "fallback", "from": {"model": "claude-first"}, "to": {"model": "claude-second"}}
+    events = [
+        _event("message_start", {"message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-first", "content": [],
+            "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": 5, "output_tokens": 2, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 4},
+        }}),
+        _event("content_block_start", {"index": 0, "content_block": fallback}),
+        _event("content_block_stop", {"index": 0}),
+    ]
+    if ending == "cancelled":
+        body: Any = Cancelled(events)
+    else:
+        body = (_AsyncBody if is_async else _SyncBody)([*events, b""], fail_after=3 if ending == "failed" else None)
+    stream = _create_over(sdk, body)(**_KWARGS)
+    received = []
+    try:
+        if is_async:
+            stream = await stream
+            async for event in stream:
+                received.append(event.type)
+                if ending == "closed" and len(received) == 3:
+                    await stream.close()
+        else:
+            for event in stream:
+                received.append(event.type)
+                if ending == "closed" and len(received) == 3:
+                    stream.close()
+    except (httpx.ReadError, asyncio.CancelledError) as error:
+        failure = type(error).__name__
+    else:
+        failure = None
+
+    assert received == ["message_start", "content_block_start", "content_block_stop"]
+    assert failure == {"closed": None, "failed": "ReadError", "cancelled": "CancelledError"}[ending]
+    assert body.closes == 1
+    attributes = _only(exporter).attributes or {}
+    assert attributes.get("error.type") == failure
+    assert attributes["gen_ai.response.model"] == "claude-second"
+    assert {key.removeprefix("gen_ai.usage."): value for key, value in attributes.items() if "usage" in key} == {
+        "input_tokens": 5 + 20 + 4, "output_tokens": 2, "cache_read.input_tokens": 20, "cache_creation.input_tokens": 4,
+    }
+
+
 def _assert_full_response(span: ReadableSpan) -> None:
     a = span.attributes or {}
     assert span.kind == SpanKind.CLIENT
