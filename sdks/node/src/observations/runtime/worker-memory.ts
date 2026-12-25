@@ -18,6 +18,7 @@ import {
   HEADER_WORDS,
   MAX_BLOCKS,
   OWNER,
+  PARENT,
   RING_BYTES,
   type SharedMemory,
   TABLE_BYTES,
@@ -31,16 +32,18 @@ const SLOTS_AT = RING_AT + RING_BYTES;
 const TABLES_AT = SLOTS_AT + BLOCK_SLOTS * 4;
 
 /** More of a block's header words. `HEAD` and `TAIL` count bytes read and written, and wrap at 2^32. */
-const HEAD = 1;
-const TAIL = 2;
-const SLOTS = 3;
+const HEAD = 3;
+const TAIL = 4;
+const SLOTS = 5;
 /** What the worker's open calls hold, by kind. */
-const HELD = 4;
+const HELD = 6;
 /** The table the worker is to add measurements to, and one more than the one it is adding to right now, or 0. */
-const TABLE = 8;
-const ADDING = 9;
+const TABLE = 10;
+const ADDING = 11;
 /** How many doubles of each table are in use. */
-const USED = 10;
+const USED = 12;
+/** How many messages with its modules the worker has for the main thread, written or not. */
+const MODULES = 14;
 const COUNTS = HEADER_WORDS - COUNT_ROWS;
 /** Where a count stops, long before 32 bits run out: the main thread may be too busy to take it for hours. */
 const MAX_COUNT = 2 ** 30;
@@ -53,6 +56,9 @@ export const SPAN_BYTES = 3;
 
 /** How often the main thread looks whether a worker is done with a measurement, which takes it less than a microsecond. */
 const LOOKS = 1000;
+
+/** Contained faults before capture turns off for the process. */
+export const MAX_FAULTS = 10;
 
 /** The control area's words. The publication being written is `WRITING`; `VERSION` is the last whole one. */
 const VERSION = 0;
@@ -73,7 +79,9 @@ const PUBLISHED_WORDS = 5;
 
 /** A message starts with its kind and its whole length. The kinds of a record's messages are in `worker-records.ts`. */
 export const MESSAGE_HEAD_BYTES = 5;
-/** Kept free of records, so what a count means can still be written once they no longer fit. */
+/** The message with some of a module's functions. */
+export const MODULE = 4;
+/** Kept free of records and modules, so what a count means can still be written once they no longer fit. */
 export const SPARE_BYTES = 16 * 1024;
 
 /** What `publish` wrote, copied out. */
@@ -90,13 +98,15 @@ const { add, compareExchange, exchange, load, notify, store } = Atomics;
 const { waitAsync } = Atomics as { waitAsync?: (words: Int32Array, index: number, value: number) => { value: Promise<unknown> | string } };
 const { apply } = Reflect;
 const { min } = Math;
-const Bytes = Uint8Array, Words = Int32Array, Doubles = Float64Array;
+const Bytes = Uint8Array, Words = Int32Array, Doubles = Float64Array, Longs = BigInt64Array;
 const { set, subarray } = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
 const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get as (this: Uint8Array) => number;
 const sharedLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')!.get as (this: SharedArrayBuffer) => number;
 const { grow } = SharedArrayBuffer.prototype as { grow?: (this: SharedArrayBuffer, length: number) => void };
 const { charCodeAt } = String.prototype;
 const NOTHING = new Uint8Array(0);
+/** Two words and their bits: `Atomics` writes all 64 in one step, but only as an integer. */
+const pair = new Int32Array(2), bits = new BigInt64Array(pair.buffer);
 
 export class Block {
   private readonly words: Int32Array;
@@ -117,13 +127,16 @@ export class Block {
     return load(this.words, ENDED) === 1;
   }
 
-  claim(thread: number): boolean {
-    return compareExchange(this.words, OWNER, 0, thread) === 0;
+  /** Writes both in one step. `worker-threads.ts` finds the blocks of a worker's own workers by `parent`, also of one terminated right here. */
+  claim(thread: number, parent: number): boolean {
+    pair[OWNER] = thread;
+    pair[PARENT] = parent;
+    return compareExchange(new Longs(this.shared, this.base, 1), 0, 0n, bits[0]) === 0n;
   }
 
   /** Clears the block for its next owner. Only once its worker has ended. */
   free(): void {
-    freeBlock(this.words);
+    freeBlock(this.shared, this.base);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -172,6 +185,11 @@ export class Block {
     return load(this.words, HELD + kind);
   }
 
+  /** The worker has `count` more messages with its modules for the main thread, written or not. */
+  announce(count: number): void {
+    store(this.words, MODULES, this.words[MODULES] + count);
+  }
+
   /** Keeps the main thread from reading a table until `closeTable`. False when it already took that one. */
   openTable(table: number): boolean {
     store(this.words, ADDING, table + 1);
@@ -191,10 +209,20 @@ export class Block {
   // ---------------------------------------------------------------------------------------------
   // The main thread's side
 
-  /** A copy of what was written and not read yet: whole messages, in order. */
-  unread(): Uint8Array {
+  /** Where the worker's messages end now. */
+  get written(): number {
+    return load(this.words, TAIL);
+  }
+
+  /** How many messages with modules the worker had in all, read or not. */
+  get modules(): number {
+    return load(this.words, MODULES);
+  }
+
+  /** A copy of what was written up to `end` and not read yet: whole messages, in order. */
+  unread(end = this.written): Uint8Array {
     const head = this.words[HEAD];
-    const count = (load(this.words, TAIL) - head) | 0;
+    const count = (end - head) | 0;
     const out = new Bytes(count);
     const at = head & (RING_BYTES - 1);
     const first = min(count, RING_BYTES - at);
@@ -284,11 +312,11 @@ export class WorkerMemory {
     this.pollTimes = new Doubles(this.shared, POLL_TIMES * 4, 2);
   }
 
-  /** A block for `thread`: one an ended worker gave back, or a new one. Undefined, and counted, when all are held. */
-  claim(thread: number): Block | undefined {
+  /** A block for `thread`, which `parent` started: one an ended worker gave back, or a new one. Undefined, and counted, when all are held. */
+  claim(thread: number, parent = 0): Block | undefined {
     for (let i = 0; i < MAX_BLOCKS && reach(this.shared, CONTROL_BYTES + (i + 1) * BLOCK_BYTES); i++) {
       const block = this.block(i);
-      if (block.claim(thread)) return block;
+      if (block.claim(thread, parent)) return block;
     }
     this.unserved();
     return undefined;

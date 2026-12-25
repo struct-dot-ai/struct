@@ -12,8 +12,8 @@
  * fault is counted, and after `MAX_FAULTS` of them, or a trap, capture turns off for the process.
  *
  * The core runs on the main thread only, and the event loop serializes its calls: the controller
- * tick runs on an `unref`'d timer on the same loop. In a worker thread the runtime installs
- * nothing, so guards there stay dormant.
+ * tick runs on an `unref`'d timer on the same loop. It also takes in what worker threads pass on
+ * (`workers.ts`). In a worker thread the runtime installs nothing, so guards there stay dormant.
  */
 import { isMainThread } from 'node:worker_threads';
 import { gzipSync } from 'node:zlib';
@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 
 import { getSharedObservationsState } from '../../global-state.js';
 import { unchangedFiles } from '../transform/unchanged-files.js';
+import { peekThreads } from '../worker-threads.js';
 import { attachReaction, classifyAsyncReturn, Ending } from './async-ending.js';
 import {
   append,
@@ -48,22 +49,25 @@ import {
   utf8,
   viewLength,
 } from './primordials.js';
-import { ConfigClient, type ConfigPackage, type PolicyWithdrawal } from './config-client.js';
+import type { ConfigClient, PolicyWithdrawal } from './config-client.js';
 import { Core, now, type Bound, type Frame, MAX_INVOCATIONS, TERMINAL_GUARD, TERMINAL_ID_MAX, TOKEN_SPAN, TERMINAL_RESULT, TERMINAL_TIMED, WITHHELD, type CoreHealth, type PreparedPackage, type TraceContextReader } from './core/core.js';
 import { MAX_RECORDS } from './core/codec.js';
 import { finishSteps, inTurns, SUPERSEDED } from './core/install.js';
-import { Delivery, deliveryHeader } from './delivery.js';
+import type { ClockSample } from './core/temporary.js';
+import type { Delivery, deliveryHeader } from './delivery.js';
 import { Freshness, REUSE_NS, type Clocks } from './freshness.js';
 import { Health, type HealthLogger } from './health.js';
 import type { HttpSend } from './http.js';
+import { MAX_FAULTS } from './worker-memory.js';
+import { type Coverage, Workers } from './workers.js';
+
+export { MAX_FAULTS };
 
 export const RUNTIME_SYMBOL = Symbol.for('struct.observations.runtime/1');
 const STATE = Symbol('struct.observations.module');
 
 /** Guarded functions one process registers; past it, the rest stay unguarded. Proposed. */
 export const MAX_GUARDED_SITES = 100_000;
-/** Contained faults before capture turns off for the process. */
-export const MAX_FAULTS = 10;
 /**
  * Guarded calls open at once (entered, not yet exited) in one runtime. An async call suspended
  * in an `await` holds a core frame (with its receiver and arguments) until it exits, so a
@@ -109,6 +113,13 @@ interface TerminalSite {
 
 function guardSlot(plan: number | TerminalSite | undefined): number | TerminalSite {
   return typeof plan === 'object' && plan.binding === null ? plan.reference : plan ?? 0;
+}
+
+/** A configuration package, as the core takes it. */
+export interface Package {
+  descriptor: Uint8Array;
+  payload: Uint8Array;
+  requestStarted: ClockSample | null;
 }
 
 /** A transformed module's record (Seam A). */
@@ -175,7 +186,8 @@ export interface RuntimeOptions {
   /** Startup diagnostics (the SDK's internal logger). */
   log?: (message: string) => void;
   traceContext: TraceContextReader;
-  send: HttpSend;
+  /** What contacts Struct. A worker thread has none of it, so its capture code doesn't load it. */
+  network?: { ConfigClient: typeof ConfigClient; Delivery: typeof Delivery; deliveryHeader: typeof deliveryHeader; send: HttpSend };
   clocks?: Clocks;
   intervalMs?: number;
   random?: () => number;
@@ -255,7 +267,7 @@ function skipReasons(list: unknown): { symbol: string; reason: string }[] {
 }
 
 /** The descriptor's `scope.incarnation`, or '' when it names none (the core took it, so it parses). */
-function incarnationOf(descriptor: Buffer): string {
+export function incarnationOf(descriptor: Uint8Array): string {
   try {
     const parsed = saved.parseJson(utf8(descriptor)) as { scope?: { incarnation?: unknown } };
     const incarnation = parsed.scope?.incarnation;
@@ -468,7 +480,7 @@ function counters(): SharedCounters {
   return { epoch: 0, token: 0 };
 }
 
-function newEpoch(): number {
+export function newEpoch(): number {
   return ++counters().epoch;
 }
 
@@ -523,10 +535,10 @@ const dateNow = saved.dateNow;
 let activeRuntime: ObservationsRuntime | undefined;
 
 export class ObservationsRuntime {
-  private core: Core | undefined;
+  protected core: Core | undefined;
   private coreFailure: string | undefined;
   private epoch = newEpoch();
-  private readonly modules: ModuleRecord[] = [];
+  protected readonly modules: ModuleRecord[] = [];
   /** The record kept for each module ID: a reloaded module registers only once. */
   private readonly byId: Map<string, ModuleRecord> = new saved.Map<string, ModuleRecord>();
   /**
@@ -541,29 +553,29 @@ export class ObservationsRuntime {
   private unbindWhenOut = false;
   private readonly afterCore: (() => void)[] = [];
   private registering = false;
-  private bound: Set<ModuleRecord> = new saved.Set<ModuleRecord>();
+  protected bound: Set<ModuleRecord> = new saved.Set<ModuleRecord>();
   private installation: object | undefined;
   private publishedSelections: CoreHealth['selections'] | undefined;
   private pendingSelections: CoreHealth['selections'] | undefined;
   private guardedSites = 0;
-  private readonly invocations = new OpenCalls();
+  protected readonly invocations = new OpenCalls();
   private readonly maxOpenCalls: number;
   /** Calls not captured because `MAX_OPEN_CALLS` were open. */
-  private openCallsRefused = 0;
+  protected openCallsRefused = 0;
   /** The last applied package, to load again when stale configuration is renewed. */
-  private lastPackage: Pick<ConfigPackage, 'descriptor' | 'payload' | 'requestStarted'> | undefined;
+  protected lastPackage: Package | undefined;
   /** True while the core holds no bindings because configuration went stale. */
-  private expired = false;
-  private capturing = false;
-  private configApplied = false;
+  protected expired = false;
+  protected capturing = false;
+  protected configApplied = false;
   /** The incarnation of the last package the core took, for the empty package that unbinds. */
-  private incarnation = '';
+  protected incarnation = '';
   /** The empty package for this incarnation, made when a package applies: unbinding builds nothing. */
   private empty: { incarnation: string; descriptor: Buffer; payload: Buffer } | undefined;
   private withdrawn = false;
   private stopped = false;
   private quiesced = false;
-  private inCore = false;
+  protected inCore = false;
   private faults = 0;
   private tickTimer: NodeJS.Timeout | undefined;
   /** Expires configuration at the freshness window's end, so an untimed call's enter reads a field instead of a clock. */
@@ -577,10 +589,13 @@ export class ObservationsRuntime {
   private unsent = new SavedSet<string>();
   /** Runs an early send outside the captured call that made it ready: nothing it starts inherits that request's context. */
   private readonly inOwnContext = keepAsyncContext();
-  private readonly freshness: Freshness;
+  protected readonly freshness: Freshness;
   readonly health: Health;
   private client: ConfigClient | undefined;
-  private delivery: Delivery;
+  /** The main thread's only: nothing that uses it runs in a worker thread. */
+  private delivery!: Delivery;
+  /** Capture in worker threads, once the core exists. */
+  private workers: Workers | undefined;
   private readonly reportedFiles: Set<string> = new saved.Set<string>();
   private readonly selections: Map<string, string> = new saved.Map<string, string>();
   private refusedAnswered: Record<string, number> = {};
@@ -588,15 +603,15 @@ export class ObservationsRuntime {
   /** Resolves once the core loaded or failed to. */
   ready: Promise<void>;
 
-  private constructor(private readonly options: RuntimeOptions) {
+  protected constructor(private readonly options: RuntimeOptions) {
     this.maxOpenCalls = options.maxOpenCalls ?? MAX_OPEN_CALLS;
     this.freshness = new Freshness(options.clocks);
     this.health = Health.shared(options.logger);
-    this.delivery = new Delivery({
+    if (options.network !== undefined) this.delivery = new options.network.Delivery({
       endpoint: options.endpoint,
       ingestKey: options.apiKey,
       userAgent: `${CLIENT_NAME}/${options.sdkVersion}`,
-      send: options.send,
+      send: options.network.send,
       random: options.random,
       onLost: (contents, reason) => {
         if (this.core === undefined) return false;
@@ -719,22 +734,28 @@ export class ObservationsRuntime {
           // A failure an earlier runtime reported in this process has ended.
           this.health.recover('process:core');
           for (let i = 0; i < this.modules.length; i++) this.register(this.modules[i]);
+          const threads = peekThreads();
+          if (threads !== undefined) {
+            this.workers = new Workers(threads, core, () => this.readWorkers());
+            this.readWorkers();
+          }
         }
       } catch {
         if (this.coreFailure === undefined) this.coreFailed('core_load_failed');
       }
     }
-    if (this.stopped || this.quiesced) return;
+    const { network } = this.options;
+    if (this.stopped || this.quiesced || network === undefined) return;
     // Without a core the client still polls, without the native capability, so the server's
     // policy denies it and Struct can see why.
-    this.client = new ConfigClient({
+    this.client = new network.ConfigClient({
       clocks: this.options.clocks,
       apiUrl: this.options.apiUrl,
       apiKey: this.options.apiKey,
       service: this.options.service,
       environment: this.options.environment,
       identity: identityHeaders(this.options.sdkVersion, this.core !== undefined),
-      send: this.options.send,
+      send: network.send,
       intervalMs: this.options.intervalMs,
       random: this.options.random,
       onPackage: (pkg) => this.applyPackage(pkg),
@@ -838,7 +859,7 @@ export class ObservationsRuntime {
     }
   }
 
-  private attach(record: ModuleRecord): void {
+  protected attach(record: ModuleRecord): void {
     saved.defineProperty(record, 'enter', { __proto__: null, value: ObservationsRuntime.enterGuard, writable: true, configurable: true, enumerable: false } as PropertyDescriptor);
     saved.defineProperty(record, 'exit', { __proto__: null, value: ObservationsRuntime.exitGuard, writable: true, configurable: true, enumerable: false } as PropertyDescriptor);
     record[STATE] = { ref: 0, guarded: 0, plans: null };
@@ -916,7 +937,7 @@ export class ObservationsRuntime {
   }
 
   /** Reads a module's plan references again and writes its slots. */
-  private refresh(record: ModuleRecord): void {
+  protected refresh(record: ModuleRecord): void {
     const core = this.core;
     const state = record[STATE];
     if (core === undefined || state === undefined || state.ref === 0) return;
@@ -951,7 +972,7 @@ export class ObservationsRuntime {
   }
 
   /** Writes a record's slots and its aliases', through saved built-ins and index loops only. */
-  private writeSlots(record: ModuleRecord): void {
+  protected writeSlots(record: ModuleRecord): void {
     const state = record[STATE];
     if (state === undefined) return;
     const on = this.capturing;
@@ -990,7 +1011,7 @@ export class ObservationsRuntime {
   }
 
   /** Leaves a core call, then registers modules that loaded during it. */
-  private leaveCore(): void {
+  protected leaveCore(): void {
     this.inCore = false;
     if (this.registering || (this.waitingRegistrations.length === 0 && !this.unbindWhenOut && this.afterCore.length === 0)) return;
     this.registering = true;
@@ -1056,7 +1077,7 @@ export class ObservationsRuntime {
   }
 
   /** Zeroes every slot. Capture is already off; a failure here leaves capture off. */
-  private zeroAllSlots(): void {
+  protected zeroAllSlots(): void {
     try {
       const all = this.allRecords();
       for (let r = 0; r < all.length; r++) {
@@ -1085,7 +1106,7 @@ export class ObservationsRuntime {
     this.writeSlots(known);
   }
 
-  private setCapturing(on: boolean): void {
+  protected setCapturing(on: boolean): void {
     const next =
       on &&
       this.coreFailure === undefined &&
@@ -1390,9 +1411,9 @@ export class ObservationsRuntime {
     }
   }
 
-  private fault(): void {
+  protected fault(): void {
     this.faults++;
-    if (this.faults < MAX_FAULTS) return;
+    if (this.faults + (this.workers?.faults ?? 0) < MAX_FAULTS) return;
     try {
       this.fail('repeated_faults');
     } catch {
@@ -1400,9 +1421,10 @@ export class ObservationsRuntime {
     }
   }
 
-  private fail(code: string): void {
+  protected fail(code: string): void {
     if (this.coreFailure !== undefined) return;
     this.coreFailure = code;
+    this.workers?.stop();
     this.epoch = newEpoch();
     this.invocations.clear();
     // Capture is off before any collection is walked: a guard that still sees a nonzero slot
@@ -1436,7 +1458,7 @@ export class ObservationsRuntime {
     return { bound, changes };
   }
 
-  private async applyPackage(pkg: Pick<ConfigPackage, 'descriptor' | 'payload' | 'requestStarted'>): Promise<string | null> {
+  private async applyPackage(pkg: Package): Promise<string | null> {
     const core = this.core;
     if (core === undefined) return this.coreFailure ?? 'core_unavailable';
     const ticket = {};
@@ -1453,6 +1475,8 @@ export class ObservationsRuntime {
         if (typeof plan === 'string') return plan;
         const slots = await safe(inTurns(this.prepareSlots(plan), current));
         if (slots === SUPERSEDED || !current()) return SUPERSEDED;
+        // As in `unbindAll`.
+        this.readWorkers(true);
         this.inCore = true;
         try {
           if (!core.publishPrepared(plan)) continue;
@@ -1475,6 +1499,7 @@ export class ObservationsRuntime {
           this.leaveCore();
         }
         if (!current()) return SUPERSEDED;
+        this.workers?.publish(pkg, this.options.redaction);
         this.health.recover('client_policy');
         this.pendingSelections = plan.selections;
         return null;
@@ -1486,6 +1511,7 @@ export class ObservationsRuntime {
   }
 
   private abortPublication(): void {
+    this.workers?.stop();
     this.capturing = false;
     this.expired = true;
     this.installation = undefined;
@@ -1500,6 +1526,7 @@ export class ObservationsRuntime {
     this.withdrawn = true;
     this.lastPackage = undefined;
     this.setCapturing(false);
+    this.workers?.stop();
     this.health.report('client_policy', withdrawal.code, 'stopped');
     if (this.unbindAll()) this.configApplied = false;
   }
@@ -1509,7 +1536,9 @@ export class ObservationsRuntime {
    * nothing at its exit and its frame, pair invocation and open span are released. True when the
    * core took it.
    */
-  private unbindAll(): boolean {
+  protected unbindAll(): boolean {
+    // What worker threads measured until now belongs to the Observations that are still bound.
+    this.readWorkers(true);
     const core = this.core;
     if (core === undefined || this.inCore) return false;
     if (this.empty === undefined || this.empty.incarnation !== this.incarnation) this.keepEmptyPackage();
@@ -1535,7 +1564,7 @@ export class ObservationsRuntime {
   }
 
   /** Builds this incarnation's empty package ahead of need; contained (unbinding then waits). */
-  private keepEmptyPackage(): void {
+  protected keepEmptyPackage(): void {
     try {
       const built = emptyPackage(this.incarnation);
       this.empty = { incarnation: this.incarnation, descriptor: built.descriptor, payload: built.payload };
@@ -1559,6 +1588,7 @@ export class ObservationsRuntime {
   private async polled(): Promise<void> {
     if (this.configApplied && this.capturing && !this.freshness.fresh()) this.expire();
     this.freshness.renew();
+    this.workers?.polled(this.freshness);
     stopTimer(this.freshnessTimer);
     this.freshnessTimer = startTimer(() => {
       if (this.configApplied && !this.expired) this.expireIfStale();
@@ -1582,6 +1612,7 @@ export class ObservationsRuntime {
   private tick(): void {
     try {
       if (this.configApplied && !this.expired && !this.freshness.fresh()) this.expire();
+      if (this.workers !== undefined && this.workers.faults + this.faults >= MAX_FAULTS) this.fail('repeated_faults');
       this.drain();
       this.reportProcess();
       this.health.collect();
@@ -1590,12 +1621,37 @@ export class ObservationsRuntime {
     }
   }
 
-  /** Ticks the core (metric intervals, expired spans), then drains one batch into delivery and leaves
-   * the rest to `wake`. A `pass` ticks only for the metric interval a flush asked for: that goes
-   * before any later event. */
+  /**
+   * Takes what worker threads captured, refused and loaded into the core, as far as the queue has
+   * room, or `everything`. With `metrics`, also all they measured.
+   */
+  private readWorkers(metrics = false, everything = false): void {
+    const { workers, core } = this;
+    if (workers === undefined || core === undefined || this.inCore) return;
+    this.inCore = true;
+    try {
+      workers.read(everything);
+      if (workers.register()) {
+        this.health.recover('process:transform');
+        const bound = setItems(this.bound);
+        for (let i = 0; i < bound.length; i++) this.refresh(bound[i]);
+      }
+      workers.readMetrics(metrics || core.wanted > core.intervals);
+    } catch {
+      this.fault();
+    } finally {
+      this.leaveCore();
+    }
+  }
+
+  /** Reads what worker threads passed on and ticks the core (metric intervals, expired spans), then drains
+   * one batch into delivery and leaves the rest to `wake`. A `pass` ticks only for the metric interval a
+   * flush asked for: that goes before any later event. */
   private drain(pass = false): void {
+    if (this.inCore) return;
+    this.readWorkers(!pass);
     const core = this.core;
-    if (core === undefined || this.inCore) return;
+    if (core === undefined) return;
     let batch: Uint8Array | null = null;
     this.inCore = true;
     try {
@@ -1721,7 +1777,10 @@ export class ObservationsRuntime {
     const losses = this.core?.takeLosses() ?? {};
     const reasons = saved.keys(losses);
     for (let i = 0; i < reasons.length; i++) this.reportLost(losses[reasons[i]]!, reasons[i]);
-    if (this.configApplied && this.modules.length === 0 && !loadHookInstalled()) {
+    if (this.workers !== undefined && this.workers.takeUnserved() > 0) {
+      this.health.report('process:worker_threads', 'worker_threads_not_captured', 'capacity_rejected', '', LOSS_SHOWN_MS);
+    }
+    if (this.configApplied && this.modules.length === 0 && this.workers?.loaded !== true && !loadHookInstalled()) {
       // No module registered and no load-time transform installed: no transform ran here. When
       // the load-time entry ran and refused, its reason is the code (`unsupported_node`,
       // `unavailable`, `install_error`, ...). With the hook installed, no module yet only means no
@@ -1782,10 +1841,10 @@ export class ObservationsRuntime {
       const delta = count - (this.refusedAnswered[reason] ?? 0);
       if (delta > 0) since[reason] = delta;
     }
-    return deliveryHeader(this.delivery.status, since, saved.dateNow());
+    return this.options.network?.deliveryHeader(this.delivery.status, since, saved.dateNow());
   }
 
-  private reactionsCapped(): number {
+  protected reactionsCapped(): number {
     return getSharedObservationsState()?.reactions?.capped ?? 0;
   }
 
@@ -1843,9 +1902,12 @@ export class ObservationsRuntime {
         },
       };
     }
+    const flush: Coverage = this.workers?.startFlush() ?? {};
     this.prepareFlush();
-    // What this flush covers is set now: nothing captured later extends it.
-    const core = this.core, covers = core?.mark();
+    // What this flush covers is set now: nothing captured later extends it. But while the queue has no
+    // room for all that worker threads had passed on, it is set once that is read.
+    const core = this.core;
+    if (this.workers === undefined) flush.covers = core?.mark();
     let wait!: { done: Promise<boolean>; drop: () => void };
     // Each round waits for the covered batches queued by then. The flush ends with the round that has
     // the last of them, or when a request fails.
@@ -1853,11 +1915,11 @@ export class ObservationsRuntime {
       let more = core !== undefined && this.core === core && !this.stopped;
       try {
         this.drain();
-        more &&= covers!(core!.drained);
+        more &&= flush.covers?.(core!.drained) !== false;
       } catch {
         this.fault();
       }
-      wait = this.delivery.flushWait(more, covers);
+      wait = this.delivery.flushWait(more, flush.covers);
       return chain(wait.done, (sent) => (sent && more ? round() : undefined));
     };
     return { done: round(), drop: () => wait.drop() };
@@ -1870,6 +1932,7 @@ export class ObservationsRuntime {
    */
   prepareFlush(): void {
     try {
+      this.readWorkers(true);
       this.reportProcess();
       this.health.collect();
     } catch {
@@ -1885,6 +1948,7 @@ export class ObservationsRuntime {
     if (this.stopped) return false;
     const unsent = new SavedSet<string>();
     try {
+      this.readWorkers(true, true);
       this.core?.addUnsent(unsent);
       this.delivery.addUnsent(unsent);
       const before = this.unsent.items();
@@ -1908,6 +1972,7 @@ export class ObservationsRuntime {
     this.quiesced = true;
     this.installation = undefined;
     this.capturing = false;
+    this.workers?.stop();
     // Calls still open capture nothing more: every binding goes first, so their exits make no
     // reads and release their frames, pair invocations and open spans, whatever fails after.
     // Records already in the ring stay for the final drain. Inside a core call that waits until
@@ -1941,6 +2006,7 @@ export class ObservationsRuntime {
     this.epoch = newEpoch();
     this.invocations.clear();
     this.cancelContinuation();
+    this.workers?.close();
     this.delivery.stop();
     // The final flush has run: the shared health table lets go of this SDK's logger (and so of
     // the SDK and its providers), unless a newer start already set its own.

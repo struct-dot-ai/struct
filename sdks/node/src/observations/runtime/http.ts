@@ -12,6 +12,7 @@ import { suppressTracing } from '@opentelemetry/core';
 import type * as http from 'node:http';
 
 import { untraced } from '../../untraced.js';
+import { savedHttp } from './http-primordials.js';
 import { append, byteLength, defineValue, hasOwn, matches, on, saved, slice, startTimer, startsWith, stopTimer, trim } from './primordials.js';
 
 export interface HttpResponse {
@@ -49,8 +50,8 @@ const urlPart = (url: URL, getter: (this: unknown) => string): string => saved.a
 
 /** A response's headers: `IncomingMessage#headers` is a prototype getter. */
 const responseHeaders = (res: http.IncomingMessage): http.IncomingHttpHeaders =>
-  saved.incomingMessageHeaders !== undefined
-    ? (saved.apply(saved.incomingMessageHeaders, res, []) as http.IncomingHttpHeaders)
+  savedHttp.incomingMessageHeaders !== undefined
+    ? (saved.apply(savedHttp.incomingMessageHeaders, res, []) as http.IncomingHttpHeaders)
     : res.headers; // primordials: a Node without the getter keeps headers as an own property
 
 export const nodeHttp: HttpSend = (request) =>
@@ -63,7 +64,7 @@ export const nodeHttp: HttpSend = (request) =>
       return;
     }
     const protocol = urlPart(url, saved.urlProtocol);
-    const send = protocol === 'https:' ? saved.httpsRequest : protocol === 'http:' ? saved.httpRequest : undefined;
+    const send = protocol === 'https:' ? savedHttp.httpsRequest : protocol === 'http:' ? savedHttp.httpRequest : undefined;
     if (send === undefined || urlPart(url, saved.urlUsername) !== '' || urlPart(url, saved.urlPassword) !== '') {
       reject(new HttpFailure('invalid_url'));
       return;
@@ -103,7 +104,7 @@ export const nodeHttp: HttpSend = (request) =>
           // The whole setup and both listeners are failure boundaries: a fault settles the request
           // as a transport failure and closes it, never throwing into Node.
           const destroyResponse = (): void => {
-            saved.apply(saved.incomingMessageDestroy, res, []);
+            saved.apply(savedHttp.incomingMessageDestroy, res, []);
           };
           const fail = (): void => {
             finish(new HttpFailure('transport_error'));
@@ -114,7 +115,7 @@ export const nodeHttp: HttpSend = (request) =>
               // Already closed.
             }
             try {
-              if (req !== undefined) saved.apply(saved.clientRequestDestroy, req, []);
+              if (req !== undefined) saved.apply(savedHttp.clientRequestDestroy, req, []);
             } catch {
               // Already closed.
             }
@@ -182,7 +183,7 @@ export const nodeHttp: HttpSend = (request) =>
     const started: http.ClientRequest = req;
     const destroy = (): void => {
       try {
-        saved.apply(saved.clientRequestDestroy, started, []);
+        saved.apply(savedHttp.clientRequestDestroy, started, []);
       } catch {
         // Already gone.
       }
@@ -208,7 +209,7 @@ export const nodeHttp: HttpSend = (request) =>
       if (request.holdProcess !== true) {
         on(started, 'socket', (socket: object) => {
           try {
-            saved.apply(saved.socketUnref, socket, []);
+            saved.apply(savedHttp.socketUnref, socket, []);
           } catch {
             // The socket still closes with the request.
           }
@@ -224,7 +225,7 @@ export const nodeHttp: HttpSend = (request) =>
         request.timeoutMs,
         { unref: request.holdProcess !== true }
       );
-      saved.apply(saved.clientRequestEnd, started, [request.body]);
+      saved.apply(savedHttp.clientRequestEnd, started, [request.body]);
     } catch {
       finish(new HttpFailure('transport_error'));
       destroy();

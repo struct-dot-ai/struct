@@ -153,10 +153,17 @@ A worker thread of the app can be terminated between any two instructions. So ne
 thread ever locks the memory they share, or waits for the other to use it. Nothing captures in a
 worker yet.
 
+Reserve the memory once, on the main thread, and pass it on through Node's environment data, under a
+key that names the SDK version: two versions in one app must not read each other's.
+
 Give each worker one block. It alone writes messages and counts there, and publishes a message by
 moving the end once all its bytes are in place. The main thread alone reads them, sets guard slots,
 and frees a block only once its worker has ended. Two workers never write to the same place, except
 for numbers they add to atomically.
+
+A worker's own workers end with it, and then no thread is left that would say so. So a block names the
+thread that started its owner. The worker writes both names in one step, as it can be terminated right
+after it took the block.
 
 Publish configuration beside the last one, which a worker may still be reading, and number it. What a
 worker copied or looked up counts only if no later publication had begun to replace it. Otherwise the
@@ -175,9 +182,10 @@ A worker adds up metrics in one of its block's two tables. To read one, the main
 the other. The worker marks that it is adding before it looks which table is named, so the main
 thread sees that mark, or nothing changes any more in the table it reads. If the worker stopped in
 the middle of adding, read that table another time. The same if it has a metric that the main thread
-doesn't know yet, as long as the worker has functions left to tell of. Look for that only after naming
-the other table: until then, the worker can load another function and measure there. Write all numbers
-of a series in one copy: a worker can't be terminated halfway through that.
+doesn't know yet, as long as the worker has functions left to tell of and the app isn't stopping. Look
+for that only after naming the other table: until then, the worker can load another function and
+measure there. Write all numbers of a series in one copy: a worker can't be terminated halfway through
+that.
 
 At a limit, refuse at once and count what is lost:
 
@@ -199,6 +207,7 @@ At a limit, refuse at once and count what is lost:
 See the tests `keeps every whole message of a worker terminated while it writes, and counts those with
 no room`, `gives every worker empty blocks of its own when many claim at once, also those ended workers
 had`, `hands a worker whole publications only, however often the main thread replaces them`,
+`frees the blocks of a terminated worker and of those it had started`,
 `never lets workers together hold more than half of a limit, wherever another one comes in between`,
 `lets a worker hold less at once, and never takes back what another one got meanwhile`,
 `lets configuration go stale in a worker when it does on the main thread, by either clock`,

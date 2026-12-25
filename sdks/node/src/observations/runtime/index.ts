@@ -23,6 +23,8 @@ import type { Clocks } from './freshness.js';
 import type { HealthLogger } from './health.js';
 import type { TraceContextReader } from './core/core.js';
 import type { HttpSend } from './http.js';
+// `http.ts` loads with the runtime: this saves what it uses before the app can replace it.
+import './http-primordials.js';
 import { loadRuntime } from './load.js';
 import { execRegExp, saved, startsWith, trimTrailingSlashes } from './primordials.js';
 import type { ObservationsRuntime } from './runtime.js';

@@ -9,7 +9,7 @@ import { afterAll, afterEach, expect, it, vi } from 'vitest';
 
 import { Freshness } from '../../src/observations/runtime/freshness.js';
 import { Block, CALLS, targetHash, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
-import { BLOCK_BYTES, BLOCK_SLOTS, CONTROL_BYTES, MAX_BLOCKS, RING_BYTES } from '../../src/observations/worker-threads.js';
+import { BLOCK_BYTES, BLOCK_SLOTS, connectThreads, CONTROL_BYTES, MAX_BLOCKS, OWNER, PARENT, peekThreads, RING_BYTES } from '../../src/observations/worker-threads.js';
 import { cleanupHarness, workerCode } from './runtime-harness.js';
 
 const started: Worker[] = [];
@@ -191,6 +191,57 @@ it('has a fixed number of blocks', () => {
   expect([shared.takeUnserved(), shared.takeUnserved()]).toEqual([1, 0]);
   blocks[7]!.free();
   expect(shared.claim(999)).toBe(blocks[7]);
+});
+
+it('is reserved once, and not where the environment turns Observations off', () => {
+  vi.stubEnv('STRUCT_OBSERVATIONS', 'off');
+  connectThreads();
+  expect(peekThreads()).toBeUndefined();
+  vi.unstubAllEnvs();
+  connectThreads();
+  const threads = peekThreads();
+  connectThreads();
+  expect(threads).toBeDefined();
+  expect(peekThreads()).toBe(threads);
+});
+
+it('frees the blocks of a terminated worker and of those it had started', { timeout: 60_000 }, async () => {
+  connectThreads();
+  const { shared, config } = peekThreads()!, memory = new WorkerMemory({ shared, config });
+  const { code, options } = await workerCode(
+    `import { parentPort, threadId, Worker, workerData } from 'node:worker_threads';
+     import { WorkerMemory } from './worker-memory.js';
+     const { code, options, parent, more } = workerData;
+     new WorkerMemory(workerData).claim(threadId, parent);
+     if (more === 0) parentPort.postMessage('all have a block');
+     else new Worker(code, { ...options, workerData: { ...workerData, parent: threadId, more: more - 1 } }).on('message', (message) => parentPort.postMessage(message));`
+  );
+  const worker = new Worker(code, { ...options, workerData: { shared, config, code, options, parent: 0, more: 2 } });
+  started.push(worker);
+  await once(worker, 'message');
+  const owners = () => [0, 1, 2, 3].slice(0, memory.size).map((i) => memory.block(i).owner);
+  expect(owners()).toEqual([1, 2, 3].map(() => expect.any(Number)));
+  expect(owners()).not.toContain(0);
+  await worker.terminate();
+  expect(owners()).toEqual([0, 0, 0]);
+});
+
+it('says who started the thread that holds a block from the moment it does', { timeout: 60_000 }, async () => {
+  const both = buffers(), shared = new WorkerMemory(both), block = shared.claim(1)!, parents = new Set<number>();
+  const start = await threads(
+    `import { threadId, workerData } from 'node:worker_threads';
+     import { WorkerMemory } from './worker-memory.js';
+     for (const block = new WorkerMemory(workerData).block(0); ; ) block.claim(threadId, 7);`
+  );
+  await once(start(both), 'online');
+  block.free();
+  const words = new Int32Array(both.shared, CONTROL_BYTES), end = performance.now() + 30_000;
+  for (let i = 0; i < 100_000; i++) {
+    while (Atomics.load(words, OWNER) === 0) if (performance.now() > end) throw new Error('no worker claims it');
+    parents.add(Atomics.load(words, PARENT));
+    block.free();
+  }
+  expect([...parents]).toEqual([7]);
 });
 
 it('hands a worker whole publications only, however often the main thread replaces them', { timeout: 60_000 }, async () => {

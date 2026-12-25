@@ -27,6 +27,8 @@ export interface StructObservationsGlobalState {
   compressions?: { batches: number; bytes: number };
   inflate?: { busy: boolean };
   unchangedFiles?: { files: unknown[]; dropped: number };
+  /** By SDK version: the memory one version shares between threads means nothing to another. */
+  threads?: Record<string, unknown>;
 }
 
 export interface StructIntegrationsGlobalState {
