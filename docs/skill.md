@@ -20,7 +20,7 @@ Check the returned workspace before continuing. `STRUCT_TOKEN` overrides saved l
 
 ## Self-hosted Struct
 
-Use the [self-hosted quickstart](https://docs.struct.ai/self-hosting/quick-start.md), not the Cloud plugin or workspace commands. CLI 6.1.0 has no self-hosted mode. Use the web app or HTTP API, or install CLI 7 with `npm install -g @struct-ai/cli@7.0.0` and check `struct --version`.
+Use the [self-hosted quickstart](https://docs.struct.ai/self-hosting/quick-start.md), not the Cloud plugin or workspace commands. CLI 6.1.0 has no self-hosted mode. Use the web app or HTTP API, or install CLI 7 with `npm install -g @struct-ai/cli@latest` and check `struct --version`.
 
 On CLI 7, reuse the intended profile. If you need a login, replace the example address with your server and enter a scoped key at the hidden prompt:
 
