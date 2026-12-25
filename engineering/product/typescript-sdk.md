@@ -163,6 +163,15 @@ See the tests `uses the last counts Anthropic sends` and
 
 Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
 
+Anthropic's message threads and tool runner read each response with a stream of their own, and give the
+application another one. Follow theirs for the answer and the counts. The application's shows whether it
+left the loop or cancelled. Each request has its own span, also when the package sends one again or
+resumes an answer. If Struct can't follow their stream, end the span as a success without token counts.
+
+See the test `leaves the counts out if Struct can't follow the stream, which the app still gets`.
+
+Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
+
 All of this needs the application to read the stream through the package. If it takes the raw response
 with `.asResponse()`, Struct can't see the stream end. End the span when the headers arrive, as a
 success and without token counts. A later abort or failure doesn't change it.

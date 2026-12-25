@@ -26,7 +26,7 @@ function childParentContext() {
     ? trace.setSpan(otelContext.active(), agentSpan)
     : otelContext.active();
 }
-import { safe, type StructSDK } from "../core.js";
+import { defaultInternalLogger, safe, type InternalLogger, type StructSDK } from "../core.js";
 import {
   detectProviderFromResource,
   isBedrockHost,
@@ -132,17 +132,18 @@ export function patchCopy(sdk: StructSDK, anthropicMod: unknown): boolean {
   for (const cls of classes) {
     patchedProtos.add(cls.prototype);
     try {
-      wrapMethod(cls.prototype, "create", false);
+      wrapMethod(cls.prototype, "create", wrapCreate);
       wrappedAny = true;
     } catch {
       /* frozen or non-writable create — skip without throwing */
     }
     try {
-      wrapMethod(cls.prototype, "stream", true);
+      wrapMethod(cls.prototype, "stream", wrapStream);
       wrappedAny = true;
     } catch {
       /* frozen or non-writable stream — skip without throwing */
     }
+    safe(() => wrapThreads(cls.prototype), "anthropic.wrap_threads", defaultInternalLogger);
   }
   return wrappedAny;
 }
@@ -190,8 +191,7 @@ export async function unpatch(): Promise<void> {
   const patchedProtos = getSharedRegistry<Record<string, unknown>>("anthropic:patchedProtos");
   for (const proto of patchedProtos.values()) {
     try {
-      restoreMethod(proto, "create");
-      restoreMethod(proto, "stream");
+      for (const name of WRAPPED_METHODS) restoreMethod(proto, name);
     } catch {
       /* frozen prototype */
     }
@@ -230,24 +230,25 @@ async function tryPatchCompanion(sdk: StructSDK, moduleName: string): Promise<vo
   }
 }
 
+const WRAPPED_METHODS = ["create", "stream", "thread", "_toolRunnerThread", "_stream", "fromSSEResponse"] as const;
+
 function wrapMethod(
-  proto: Record<string, unknown>,
-  methodName: string,
-  isStream: boolean
+  owner: Record<string, unknown>,
+  methodName: (typeof WRAPPED_METHODS)[number],
+  wrap: (original: any) => Function
 ): void {
-  const original = proto[methodName] as unknown;
+  const original = owner[methodName] as unknown;
   if (typeof original !== "function") return;
   const existing = original as WrappableMethod;
   if (existing[STRUCT_WRAPPED]) return;
 
-  const wrapper = isStream
-    ? wrapStream(original as StreamMethod)
-    : wrapCreate(original as CreateMethod);
+  const wrapper = wrap(original);
 
   (wrapper as WrappableMethod)[STRUCT_WRAPPED] = true;
   (wrapper as WrappableMethod)[STRUCT_ORIGINAL] = original as Function;
 
-  proto[methodName] = wrapper;
+  owner[methodName] = wrapper;
+  getSharedRegistry<Record<string, unknown>>("anthropic:patchedProtos").add(owner);
 }
 
 function restoreMethod(proto: Record<string, unknown>, methodName: string): void {
@@ -417,6 +418,92 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
       onError: (span, err) => recordSpanError(span, err, sdk.emitSpanContent),
     });
   };
+}
+
+/** What ends a streamed call when the app leaves its loop, by the abort signal the call was made with. */
+const onLeaving = new WeakMap<object, () => void>();
+
+/**
+ * Message threads, and the tool runner that uses them, read the stream of `create()` and give the app
+ * another one. When the app leaves its loop over that, the package aborts the request, as it does when
+ * the app cancels. Only the app's stream tells the two apart. It passes its abort signal to `create()`.
+ */
+function wrapThreads(proto: Record<string, unknown>): void {
+  const wrapMaker = (threadOf: (made: any) => object) => (original: Function) =>
+    function (this: unknown, ...args: unknown[]): unknown {
+      const made = Reflect.apply(original, this, args);
+      const wrap = () => wrapMethod(Object.getPrototypeOf(threadOf(made)), "_stream", wrapHelperStream);
+      safe(wrap, "anthropic.wrap_thread", defaultInternalLogger);
+      return made;
+    };
+  wrapMethod(proto, "thread", wrapMaker((made) => made));
+  wrapMethod(proto, "_toolRunnerThread", wrapMaker((made) => made.thread));
+}
+
+function wrapHelperStream(original: Function): Function {
+  return function (this: unknown, stream: any, ...rest: unknown[]): unknown {
+    const onLeave = () => {
+      const { signal } = stream.controller;
+      if (!signal.aborted) onLeaving.get(signal)?.();
+    };
+    observeLeaving(stream, onLeave, defaultInternalLogger);
+    return Reflect.apply(original, this, [stream, ...rest]);
+  };
+}
+
+/** What to do with the stream that the package makes from a response. */
+const awaitedStreams = new WeakMap<object, (stream: unknown) => void>();
+
+/**
+ * Calls `made` with the stream that a helper makes from the response in `props`.
+ *
+ * The package makes every stream with one method of its stream class. The client doesn't lead to that
+ * class, so take it from a stream of this same response, which nobody reads.
+ */
+async function onStreamMade(
+  request: any,
+  client: unknown,
+  props: any,
+  made: (stream: unknown) => void
+): Promise<void> {
+  const unread = await request.parseResponse(client, props);
+  if (typeof unread.constructor.fromSSEResponse !== "function") throw new TypeError("no fromSSEResponse()");
+  wrapMethod(unread.constructor, "fromSSEResponse", wrapFromResponse);
+  awaitedStreams.set(props.response, made);
+}
+
+function wrapFromResponse(original: Function): Function {
+  return function (this: unknown, response: object, ...rest: unknown[]): unknown {
+    const stream = Reflect.apply(original, this, [response, ...rest]);
+    safe(() => awaitedStreams.get(response)?.(stream), "anthropic.stream_made", defaultInternalLogger);
+    return stream;
+  };
+}
+
+// Leaving the loop makes MessageStream abort its own request, so `onLeave`
+// runs before it does. Otherwise that abort would be taken for a failure.
+function observeLeaving(
+  target: { [Symbol.asyncIterator]?: () => AsyncIterator<unknown> },
+  onLeave: () => void,
+  logger: InternalLogger
+): void {
+  const guarded = (step: () => void) => safe(step, "anthropic.stream.observe_leaving", logger);
+  guarded(() => {
+    const iterate = target[Symbol.asyncIterator]?.bind(target);
+    if (!iterate) return;
+    target[Symbol.asyncIterator] = () => {
+      const inner = iterate();
+      guarded(() => {
+        const leave = inner.return?.bind(inner);
+        if (!leave) return;
+        inner.return = (value?: unknown) => {
+          guarded(onLeave);
+          return leave(value);
+        };
+      });
+      return inner;
+    };
+  });
 }
 
 export function wrapStream(original: StreamMethod): StreamMethod {
@@ -642,10 +729,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
             internalLogger
           );
         });
-        observeLeaving(ee, () => {
+        const onLeave = () => {
           // An abort the caller asked for is still an abort.
           if (!ee.controller?.signal?.aborted) finalize(soFar, undefined);
-        });
+        };
+        observeLeaving(ee, onLeave, internalLogger);
         ee.on("finalMessage", (msg: unknown) => {
           finalize(msg as ResponseMessage, undefined);
         });
@@ -697,6 +785,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
             // end is out of sight: the span ends where the response arrived.
             unseen: (endTime) => finalize(undefined, undefined, endTime),
             failed: (err) => finalize(undefined, err),
+            streamedByHelper: onStreamMade.bind(undefined, stream, (this as { _client?: unknown } | undefined)?._client),
           },
           "anthropic.stream",
           internalLogger
@@ -712,32 +801,6 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     } catch {
       finalize(undefined, undefined);
       return stream;
-    }
-
-    // Leaving the loop makes MessageStream abort its own request, so `onLeave`
-    // runs before it does. Otherwise that abort would be taken for a failure.
-    function observeLeaving(
-      target: { [Symbol.asyncIterator]?: () => AsyncIterator<unknown> },
-      onLeave: () => void
-    ): void {
-      const guarded = (step: () => void) =>
-        safe(step, "anthropic.stream.observe_leaving", internalLogger);
-      guarded(() => {
-        const iterate = target[Symbol.asyncIterator]?.bind(target);
-        if (!iterate) return;
-        target[Symbol.asyncIterator] = () => {
-          const inner = iterate();
-          guarded(() => {
-            const leave = inner.return?.bind(inner);
-            if (!leave) return;
-            inner.return = (value?: unknown) => {
-              guarded(onLeave);
-              return leave(value);
-            };
-          });
-          return inner;
-        };
-      });
     }
 
     function instrumentRawStream(raw: unknown): unknown {
@@ -801,6 +864,12 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         stopReason?: string;
       } = {};
       if (finalized) return raw; // aborted before the app got the stream
+      const signal = (_opts as { signal?: AbortSignal } | undefined)?.signal;
+      if (signal) {
+        const left = () => finalize(accToResponseMessage(acc), undefined);
+        onLeaving.set(signal, left);
+        letGo.push(() => onLeaving.get(signal) === left && onLeaving.delete(signal));
+      }
       try {
         const follow = (reader: AsyncIterator<unknown>) =>
           standIn(reader, (inner) => ({

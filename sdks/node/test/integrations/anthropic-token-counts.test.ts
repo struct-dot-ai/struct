@@ -1,10 +1,16 @@
+import { createRequire } from "node:module";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+
 import Anthropic from "@anthropic-ai/sdk";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { InMemoryCache } from "@langchain/core/caches";
 import { SpanStatusCode, type AttributeValue } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
+import { runWithContext } from "../../src/context.js";
+import { patchCopy, unpatch } from "../../src/integrations/anthropic.js";
 import { setupBoth } from "../helpers/e2e-setup.js";
 import { findSpans, getAttr } from "../helpers/span-assertions.js";
 
@@ -94,9 +100,27 @@ const fallback = {
   ],
 };
 
-const streams = {
-  "create({ stream: true })": (client: Anthropic) => client.messages.create({ ...params, stream: true }),
-  "stream()": (client: Anthropic) => client.messages.stream(params),
+const load = createRequire(import.meta.url);
+const newest = load("anthropic-v1");
+beforeAll(async () => {
+  patchCopy((await setupBoth()).sdk, newest);
+});
+
+/** The newest package's beta methods, over the same answers as `client`. */
+const beta = ({ fetch }: any, options = {}): any =>
+  new newest.Anthropic({ apiKey: "test-key", maxRetries: 0, fetch, ...options }).beta.messages;
+
+const firstOf = async (runner: AsyncIterable<any>) => (await runner[Symbol.asyncIterator]().next()).value;
+
+const streams: Record<string, (client: Anthropic) => any> = {
+  "create({ stream: true })": (client) => client.messages.create({ ...params, stream: true }),
+  "stream()": (client) => client.messages.stream(params),
+  "thread().stream()": (client) =>
+    beta(client).thread({ model: params.model, max_tokens: 64 }).stream(params.messages),
+  "toolRunner({ stream: true })": (client) =>
+    firstOf(beta(client).toolRunner({ ...params, tools: [], stream: true })),
+  "toolRunner({ runToolsEagerly: true })": (client) =>
+    firstOf(beta(client).toolRunner({ ...params, tools: [], stream: true, runToolsEagerly: true })),
 };
 
 describe("Anthropic token counts — whole responses", () => {
@@ -239,6 +263,108 @@ describe("Anthropic token counts — a model that declines partway through a str
     const [span] = findSpans(spanExporter, "chat claude-x");
     expect(getAttr(span, "gen_ai.response.model")).toBe("claude-fallback");
     expect(counts(span)).toEqual({ input: 5 + 2 + 11, output: 7 });
+  });
+});
+
+describe("Anthropic token counts — message threads and tool runners", () => {
+  const { OK, ERROR } = SpanStatusCode;
+  const first = { input_tokens: 11, output_tokens: 7 };
+  const second = { input_tokens: 30, output_tokens: 5 };
+  const stopped = (delta: object, content_block: object): Event[] => [
+    opening[0]!,
+    { type: "content_block_start", index: 0, content_block },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta, usage: first },
+    { type: "message_stop" },
+  ];
+  const weather = { name: "weather", input_schema: { type: "object" }, run: () => "sunny", parse: (input: unknown) => input };
+  const lost = { error: { details: { error_code: "thread_not_found" } } };
+  const resumption = { type: "available", token: "synthetic" };
+
+  it.each<[string, (() => Response | Promise<Response>)[], (messages: any) => Promise<unknown>, unknown[]]>([
+    ["it runs a tool in between", [
+      answering(stopped({ stop_reason: "tool_use" }, { type: "tool_use", id: "toolu_1", name: "weather", input: {} })).fetch,
+      answering(whole(second)).fetch,
+    ], async (messages) => {
+      for await (const _ of messages.toolRunner({ ...params, tools: [weather], stream: true }));
+    }, [[OK, first], [OK, second]]],
+    ["Anthropic has lost the thread", [
+      answering(whole(first)).fetch,
+      () => Response.json(lost, { status: 404 }),
+      answering(whole(second)).fetch,
+    ], async (messages) => {
+      const thread = messages.thread({ model: params.model, max_tokens: 64 });
+      for (const _ of ["one", "two"]) await thread.stream(params.messages).finalMessage();
+    }, [[OK, first], [ERROR, {}], [OK, second]]],
+    ["it resumes an answer that was cut off", [
+      answering(stopped({ stop_reason: "max_tokens", stop_details: { resumption } }, { type: "text", text: "Hel" })).fetch,
+      answering(whole(second)).fetch,
+    ], (messages) => messages.thread({ model: params.model, max_tokens: 64 }).stream(params.messages).finalMessage(),
+    [[OK, first], [OK, second]]],
+  ])("records each request with its own counts when %s", async (_why, answers, app, recorded) => {
+    const { spanExporter } = await setupBoth();
+    const middleware = [newest.betaAutoResumeMiddleware({ maxResumes: 1 })];
+    await app(beta({ fetch: async () => answers.shift()!() }, { middleware }));
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(answers).toEqual([]);
+    expect(spans.map((span) => [span.status.code, counts(span)])).toEqual(
+      recorded.map(([status, usage]: any) => [status, { input: usage.input_tokens, output: usage.output_tokens }])
+    );
+  });
+
+  const { Stream } = load("anthropic-v1/streaming");
+  const open = () => streams["thread().stream()"]!(clientFor(whole(first)));
+
+  it("leaves the counts out if Struct can't follow the stream, which the app still gets", async () => {
+    const { spanExporter } = await setupBoth();
+    const changed = vi.spyOn(Stream, "fromSSEResponse").mockImplementationOnce(() => {
+      throw new Error("the package has changed");
+    });
+    const { content } = await open().finalMessage();
+    changed.mockRestore();
+    expect(content).toEqual([{ type: "text", text: "Hello there" }]);
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans.map((span) => [span.status.code, counts(span)])).toEqual([[OK, { input: undefined, output: undefined }]]);
+  });
+
+  it("frees a finished call while the app keeps the stream", async () => {
+    await setupBoth();
+    const kept: unknown[] = [];
+    const callIn = async (read: (stream: any) => Promise<unknown>) => {
+      const pendingToolCalls = {};
+      const stream = runWithContext({ pendingToolCalls }, open);
+      kept.push(stream);
+      await read(stream);
+      return new WeakRef(pendingToolCalls);
+    };
+    const contexts = [];
+    for (let call = 0; call < 20; call++) {
+      contexts.push(await callIn((stream) => stream.finalMessage()));
+      contexts.push(await callIn(async (stream) => { for await (const _ of stream) break; }));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    setFlagsFromString("--expose-gc");
+    const collect = runInNewContext("gc");
+    // The first collection may only finish one that was under way, and keep what was in use when that began.
+    await vi.waitFor(() => {
+      collect();
+      expect(contexts.filter((context) => context.deref()).length).toBeLessThan(5);
+    });
+    expect(kept).toHaveLength(40);
+  });
+
+  it("unpatch() puts the package's own methods back", async () => {
+    const messages = newest.Anthropic.Beta.Messages.prototype;
+    const thread = Object.getPrototypeOf(beta({}).thread({ model: "claude-x", max_tokens: 64 }));
+    const methods = () => [messages.create, messages.stream, messages.thread, messages._toolRunnerThread, thread._stream, Stream.fromSSEResponse];
+    await unpatch();
+    const own = methods();
+    patchCopy((await setupBoth()).sdk, newest);
+    await open().finalMessage();
+    expect(methods().filter((method, n) => method === own[n])).toEqual([]);
+    await unpatch();
+    expect(methods()).toEqual(own);
+    patchCopy((await setupBoth()).sdk, newest);
   });
 });
 
