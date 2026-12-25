@@ -185,11 +185,20 @@ it("a model may give no generator, or one that won't say what it has", async () 
 
 const lost = new Error("connection lost");
 
-/** With `fails`, the second read fails. With `atOnce`, a reader's methods don't answer with a promise. */
-type Behavior = { fails?: boolean; atOnce?: boolean; onRead?: () => void };
+/**
+ * With `fails`, the second read fails. With `atOnce`, a reader's methods don't answer with a promise,
+ * and with `ownKind` with one whose `then()` returns nothing. `returns` is what `return()` gives.
+ */
+type Behavior = { fails?: boolean; atOnce?: boolean; ownKind?: boolean; onRead?: () => void; returns?: unknown };
+
+class OwnKind extends Promise<unknown> {
+  override then(...uses: any[]): never {
+    return void super.then(...uses) as never;
+  }
+}
 
 /** Reads `events`, and starts again once a call is done with it, so that the next one can use it. */
-function newReader({ fails, atOnce, onRead }: Behavior = {}): Reader {
+function newReader({ fails, atOnce, ownKind, onRead, returns }: Behavior = {}): Reader {
   let at = 0;
   const end = () => ((at = 0), { done: true, value: undefined });
   const read = () => {
@@ -199,11 +208,12 @@ function newReader({ fails, atOnce, onRead }: Behavior = {}): Reader {
     end();
     throw lost;
   };
-  const answer = (step: () => unknown): any => (atOnce ? step() : (async () => step())());
+  const later = async (step: () => unknown) => step();
+  const answer = (step: () => unknown): any => (atOnce ? step() : ownKind ? OwnKind.resolve(later(step)) : later(step));
   return {
     next: () => answer(read),
     // `for await` doesn't ask for `done` here.
-    return: (value) => answer(() => (end(), { value })),
+    return: (value) => (returns ? (end(), returns) : answer(() => (end(), { value }))) as never,
     throw: (error) =>
       answer(() => {
         end();
@@ -300,16 +310,19 @@ const unasked = (behavior: Behavior) => streamOver(() => new Proxy(newReader(beh
 const readerless = (given: unknown = 5) => streamOver(() => given as never);
 const brokenCalls = [undefined, {}, { get follow() { return broken(); } }, { follow: broken, end: broken }, { follow: () => ({}) }];
 
-/** What opens the stream has a record on it that Struct didn't put there. */
-function withRecord(behavior: Behavior, record: object): Stream {
-  const open = () => newReader(behavior);
-  const followed = { self: open, own: open, calls: new Set(), ...record };
-  return streamOver(Object.assign(open, { [Symbol.for("@struct-ai/sdk.followedStream/1")]: followed }));
-}
+const FOLLOWED = Symbol.for("@struct-ai/sdk.followedStream/1");
+/** Puts a record on `own` that isn't Struct's. */
+const forged = <T extends () => unknown>(own: T, record: object): T =>
+  Object.assign(own, { [FOLLOWED]: Object.defineProperties({ self: own, own, calls: new Set() }, Object.getOwnPropertyDescriptors(record)) });
+const withRecord = (behavior: Behavior, record: object) => streamOver(forged(() => newReader(behavior), record));
+/** A set with methods of its own, and all of them fail. */
+const brokenSet = () => Object.defineProperties(new Set(), Object.fromEntries(Reflect.ownKeys(Set.prototype).map((name) => [name, { get: broken }])));
 
-describe.each<[string, (behavior: Behavior) => unknown, { inputTokens: unknown[] }]>([
+describe.each<[string, (behavior: Behavior) => unknown, { inputTokens: unknown[]; others?: number }]>([
   ["without a promise, and next() answers at once", (behavior) => streamOver(() => newReader({ ...behavior, atOnce: true })), { inputTokens: [] }],
   ["in a promise, and next() answers at once", async (behavior) => streamOver(() => newReader({ ...behavior, atOnce: true })), { inputTokens: [7] }],
+  ["without a promise, and next() answers with its own kind of promise", (behavior) => streamOver(() => newReader({ ...behavior, ownKind: true })), { inputTokens: [] }],
+  ["in a promise, and next() answers with its own kind of promise", async (behavior) => streamOver(() => newReader({ ...behavior, ownKind: true })), { inputTokens: [7] }],
   ["in a promise, and looking up throw() on its reader fails", async (behavior) => streamOver(() => Object.defineProperty(newReader(behavior), "throw", { get: broken })), { inputTokens: [7] }],
   ["without a promise, and asking what its reader has fails", unasked, { inputTokens: [] }],
   ["in a promise, and asking what its reader has fails", async (behavior) => unasked(behavior), { inputTokens: [7] }],
@@ -318,11 +331,15 @@ describe.each<[string, (behavior: Behavior) => unknown, { inputTokens: unknown[]
   ["in a promise, and its reader is null", async () => readerless(null), { inputTokens: [undefined] }],
   ["in a promise, and opening it fails", async () => streamOver(broken), { inputTokens: [undefined] }],
   ["in a promise, and it is sealed", async (behavior) => Object.seal(streamOver(() => newReader(behavior))), { inputTokens: [7] }],
-  ["in a promise, with a forged record and calls that don't work", async (behavior) => withRecord(behavior, { calls: new Set(brokenCalls) }), { inputTokens: [7] }],
+  ["in a promise, with a forged record and calls that don't work", async (behavior) => withRecord(behavior, { calls: new Set(brokenCalls) }), { inputTokens: [7], others: brokenCalls.length }],
   ["in a promise, with a record whose calls aren't a Set", async (behavior) => withRecord(behavior, { calls: [{}] }), { inputTokens: [7] }],
+  ["in a promise, with a record whose calls only look like a Set", async (behavior) => withRecord(behavior, { calls: Object.create(Set.prototype) }), { inputTokens: [7] }],
+  ["in a promise, with a record whose Set is broken", async (behavior) => withRecord(behavior, { calls: brokenSet() }), { inputTokens: [7] }],
+  ["in a promise, with a record whose Set is broken, and opening it fails", async () => streamOver(forged(() => broken(), { calls: brokenSet() })), { inputTokens: [undefined] }],
+  ["in a promise, with a record whose calls can't be looked up", async (behavior) => withRecord(behavior, { get calls() { return broken(); } }), { inputTokens: [7] }],
   ["in a promise, with a record that can't open the stream", async (behavior) => withRecord(behavior, { own: {} }), { inputTokens: [7] }],
   ["in a promise, with another stream's record", async (behavior) => withRecord(behavior, { self: broken, own: broken }), { inputTokens: [7] }],
-])("create() returns a stream %s", (_kind, answer, { inputTokens }) => {
+])("create() returns a stream %s", (_kind, answer, { inputTokens, others = 0 }) => {
   it.each(endings)("the app $how as it does without Struct", async (ending) => {
     const create = createFrom(() => answer({ fails: ending.fails }));
     const withoutStruct = await read(await create(), ending);
@@ -330,36 +347,67 @@ describe.each<[string, (behavior: Behavior) => unknown, { inputTokens: unknown[]
     const stream = await create();
     expect(await read(stream, ending)).toEqual(withoutStruct);
     expect(spanExporter.getFinishedSpans().map((span) => span.attributes["gen_ai.usage.input_tokens"])).toEqual(inputTokens);
-    expect(getEventListeners((stream as any).controller.signal, "abort")).toEqual([]);
+    expect(left([stream], [(stream as any).controller])).toBe(others);
   });
 });
+
+/** The errors that `use` leaves to nobody. Node stops an app at the first by default. */
+async function unhandledIn(use: () => Promise<void>): Promise<unknown[]> {
+  const errors: unknown[] = [];
+  const listeners = process.rawListeners("unhandledRejection") as NodeJS.UnhandledRejectionListener[];
+  process.removeAllListeners("unhandledRejection").on("unhandledRejection", (error) => errors.push(error));
+  await use();
+  await wait(5);
+  process.removeAllListeners("unhandledRejection");
+  for (const listener of listeners) process.on("unhandledRejection", listener);
+  return errors;
+}
 
 describe.each<[string, typeof promised]>([
   ["without a promise", direct],
   ["in a promise", promised],
 ])("the reader of a stream %s", (_how, wrap) => {
-  it("gets what the app sends, in the call's context, and the app gets its answers", async () => {
+  class OwnPromise extends Promise<unknown> {}
+  const ended = { done: true };
+  const thenable = { then: (use: any) => void use(ended) };
+  it.each<[string, () => unknown]>([
+    ["whose then() returns nothing", () => thenable],
+    ["whose then() can be looked up only once", (looked = false) => ({ get then() { return looked ? broken() : ((looked = true), thenable.then); } })],
+    ["whose prototype can't be looked up", () => new Proxy(thenable, { getPrototypeOf: broken })],
+  ])("gets what the app sends, in the call's context, and the app gets its answers, such as something %s", async (_what, thrown) => {
     await setupBoth();
     const received: unknown[] = [];
-    const ended = { done: true };
-    class OwnPromise extends Promise<unknown> {}
-    // Struct can't read whether next() has answered the end, and then() of what throw() answers returns nothing.
+    // Struct can't read whether next() has answered the end.
     const next = OwnPromise.resolve({ get done() { return broken(); } });
-    const answers: any = { next, return: ended, throw: { then: (use: any) => void use(ended) } };
+    const answers: any = { next, return: ended, throw: thrown() };
+    const results: any = { next: await next, return: ended, throw: ended };
     const again = vi.fn(newReader);
     const reader: any = { [Symbol.asyncIterator]: () => again() };
     for (const name in answers) reader[name] = (...args: unknown[]) => (received.push([name, getSessionId(), ...args]), answers[name]);
-    const create = createFrom(wrap(() => streamOver(() => reader)));
+    const stream = streamOver(() => reader);
+    const create = createFrom(wrap(() => stream));
     // An app may copy the methods to a reader of its own.
     const opened: any = { ...(await runWithContext({ sessionId: "the call" }, create))[Symbol.asyncIterator]() };
     for (const name in answers) {
       const answer = opened[name]("sent");
-      expect([answer instanceof OwnPromise, answer === ended]).toEqual([name === "next", name === "return"]);
-      expect(await answer).toBe(await answers[name]);
+      if (name !== "throw") expect([answer instanceof OwnPromise, answer === ended]).toEqual([name === "next", name === "return"]);
+      expect(await answer).toBe(results[name]);
     }
+    expect(left([stream])).toBe(0);
     expect(received).toEqual(Object.keys(answers).map((name) => [name, "the call", "sent"]));
     expect(await read(opened)).toEqual(events);
     expect(again).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, () => unknown, unknown[]]>([
+    ["isn't a promise", () => ({ then: (_use: unknown, fail: any) => void fail(lost) }), []],
+    ["is a promise of its own kind", () => OwnKind.reject(lost), [lost]],
+  ])("may give a failed answer that the app never awaits: Node reports it as without Struct if it %s", async (_what, next, reported) => {
+    const create = createFrom(wrap(() => streamOver(() => ({ ...newReader(), next: next as never }))));
+    const unawaited = async () => void (await create())[Symbol.asyncIterator]().next();
+    expect(await unhandledIn(unawaited)).toEqual(reported);
+    await setupBoth();
+    expect(await unhandledIn(unawaited)).toEqual(reported);
   });
 
   it.each<[string, PropertyDescriptor]>([
@@ -401,6 +449,30 @@ it("a call whose stream won't open ends with that error, and the others on that 
   expect(open).toHaveBeenCalledTimes(3);
   const { OK, ERROR } = SpanStatusCode;
   expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual([OK, ERROR, OK]);
+});
+
+/** What a `return()` may give. The app gets an error only if it awaits that. */
+const unawaitable: [string, object][] = [
+  ["an object whose then() can't be looked up", Object.defineProperty({}, "then", { get: broken })],
+  ["a promise of its own kind whose then() fails", new (class extends Promise<never> { override then = broken })(() => undefined)],
+];
+
+it.each(unawaitable)("calls that share a stream whose return() gives %s end with that error", async (_what, returns) => {
+  const { spanExporter } = await setupBoth();
+  const stream = streamOver(() => newReader({ returns }));
+  const contexts: Array<WeakRef<object>> = [];
+  for (const [n, session] of sessions.entries()) {
+    contexts.push(await callIn(session, createFrom(async () => stream), async () => {
+      if (n % 2) return void expect(await read(stream, { leaveAfter: 1 })).toEqual([events[0], new Error("broken")]);
+      const reader = stream[Symbol.asyncIterator]();
+      await reader.next();
+      expect(reader.return!()).toBe(returns);
+    }));
+  }
+  expect(left([stream], [stream.controller])).toBe(0);
+  stream.controller.abort();
+  expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual(sessions.map(() => SpanStatusCode.ERROR));
+  await expectFreed(contexts);
 });
 
 it("leaves a stream alone whose request was aborted before the app got it", async () => {
@@ -643,6 +715,7 @@ const noReader: Way[] = [
   { how: "it won't open", options: { streamFrom: () => streamOver(broken) }, happens: ({ stream }) => read(stream) },
   { how: "its reader is a number", options: { streamFrom: () => readerless() }, happens: ({ stream }) => read(stream) },
 ];
+const cantAwait: Way = { how: "the app leaves early, and can't await what return() gives", behavior: { returns: unawaitable[0]![1] }, happens: ({ stream }) => read(stream, { leaveAfter: 1 }) };
 const aborted: Way = { how: "it is aborted", happens: (_shared, controllers) => controllers.forEach((controller) => controller.abort()) };
 const lateEnd: Way = {
   how: "LangChain reports the end, after the last read",
@@ -658,16 +731,16 @@ const noEnd: Way = {
 /** How many calls Struct's functions still have on `targets`, and how many abort listeners are left. */
 function left(targets: unknown[], controllers: AbortController[] = []): number {
   const functions = targets.flatMap((target) => [Symbol.asyncIterator, "next", "return", "throw"].map((name) => target && Object.getOwnPropertyDescriptor(target, name)?.value));
-  const calls = functions.map((one) => one?.[Symbol.for("@struct-ai/sdk.followedStream/1")]?.calls.size ?? 0);
+  const calls = functions.map((one) => [...Set.prototype.values.call(one?.[FOLLOWED]?.calls ?? new Set())].length);
   return [...calls, ...controllers.map(({ signal }) => getEventListeners(signal, "abort").length)].reduce((sum, count) => sum + count);
 }
 
 describe.each<[string, From, Way[]]>([
-  ["Anthropic's stream in a promise", sharedAnthropic(promised), [...noReader, ...reads, aborted]],
-  ["Anthropic's stream without a promise", sharedAnthropic(direct), [...noReader, ...reads]],
-  ["a LangChain model's stream", langchainFrom({}), [...noReader, ...reads, aborted, lateEnd, noEnd]],
+  ["Anthropic's stream in a promise", sharedAnthropic(promised), [...noReader, ...reads, cantAwait, aborted]],
+  ["Anthropic's stream without a promise", sharedAnthropic(direct), [...noReader, ...reads, cantAwait]],
+  ["a LangChain model's stream", langchainFrom({}), [...noReader, ...reads, cantAwait, aborted, lateEnd, noEnd]],
   ["a LangChain model's stream over a frozen generator", langchainFrom(withGenerator(Object.freeze)), [...reads, aborted, lateEnd]],
-  ["a LangChain chain's stream", langchainFrom({ chain: true }), [...reads, aborted, lateEnd, noEnd]],
+  ["a LangChain chain's stream", langchainFrom({ chain: true }), [...reads, cantAwait, aborted, lateEnd, noEnd]],
   ["a LangChain chain's stream over a generator with a broken throw()", langchainFrom({ chain: true, ...withGenerator((generator) => Object.defineProperty(generator, "throw", { get: broken })) }), [...reads, aborted, lateEnd, noEnd]],
   ["a LangChain chain's stream over a generator whose next() can't be replaced", langchainFrom({ chain: true, ...withGenerator((generator) => locked(generator, "next")) }), [leavesEarly, throwsIntoIt, noEnd]],
   // Struct can't see an app stop that one early.
@@ -834,6 +907,7 @@ it.each<[string, (reader: Reader) => Stream]>([
   ["has a separate reader", (reader) => streamOver(() => reader)],
   ["is a reader, and has a separate one", (reader) => ({ next: newReader().next, ...streamOver(() => reader) })],
   ["is a reader whose throw() can't be replaced, and has a separate one", (reader) => locked({ ...newReader(), ...streamOver(() => reader) }, "throw")],
+  ["is its own reader, with a record whose Set is broken", (reader) => Object.assign(reader, { next: forged(reader.next, { calls: brokenSet() }) })],
 ])("a LangChain stream that %s is read in its call's context", async (_kind, streamFrom) => {
   const { sdk } = await setupBoth();
   const contexts: unknown[] = [];

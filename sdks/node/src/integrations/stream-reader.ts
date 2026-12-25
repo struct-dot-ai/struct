@@ -1,3 +1,5 @@
+import { types } from "node:util";
+
 import { runWithStore, type StructContext } from "../context.js";
 import { defaultInternalLogger, safe } from "../core.js";
 
@@ -65,10 +67,27 @@ export function settle<T>(
   } catch (err) {
     onError(err);
   }
-  if (typeof given?.then !== "function") return onResult(given) as any;
-  // A package's promise may offer more than a plain one. Another library's may have a then() that
-  // returns nothing.
-  return (given instanceof Promise ? given : Promise.resolve(given)).then(onResult, onError);
+  try {
+    const then = given?.then;
+    if (typeof then !== "function") return onResult(given) as any;
+    // A package's promise may offer more than a plain one, and so does what this gives.
+    if (types.isPromise(given) && then === Promise.prototype.then) return Reflect.apply(then, given, [onResult, onError]);
+    // Any other then() may let an error crash the app, so it gets functions that never throw.
+    let settlers: any;
+    const plain = new Promise<T>((...both) => (settlers = both));
+    Reflect.apply(then, given, settlers);
+    const settled = plain.then(onResult, onError);
+    // Without Struct, Node reports an error the app never awaits only if this is a promise.
+    if (!types.isPromise(given)) settled.catch(() => undefined);
+    return settled;
+  } catch (err) {
+    try {
+      onError(err);
+    } catch {
+      // The app gets this error too, if it awaits what the package gave.
+    }
+    return given;
+  }
 }
 
 /**
@@ -93,6 +112,26 @@ function untilOver<T>(name: string, step: () => Promise<T>, over: () => void): P
 
 const FOLLOWED = Symbol.for("@struct-ai/sdk.followedStream/1");
 
+/** What Struct's function `current` stands for, and its calls. Anything else has no record, or one that can't be used. */
+function recordOf(current: any): { own: any; calls: Set<any> } | undefined {
+  try {
+    const { self, own, calls } = current[FOLLOWED] ?? {};
+    // Another tracer's wrapper around Struct's function may carry a copy of what is on it.
+    if (self === current && typeof own === "function" && types.isSet(calls)) return { own, calls };
+  } catch {
+    // Struct's own can always be read.
+  }
+  return undefined;
+}
+
+/** The calls in `calls` now, oldest first. That set may come from elsewhere, so Struct uses only native methods on it. */
+function callsIn<C>(calls: Set<C>): C[] {
+  const now: C[] = [];
+  const read = () => Set.prototype.forEach.call(calls, (call) => now.push(call));
+  safe(read, "stream.calls", defaultInternalLogger);
+  return now;
+}
+
 /**
  * Puts Struct's function in place of `target[name]`, for `call` and those that joined before it, and
  * returns what takes `call` off again. A package may return one stream for several calls. Each is
@@ -105,21 +144,21 @@ const FOLLOWED = Symbol.for("@struct-ai/sdk.followedStream/1");
 function follow<C extends object>(target: any, name: PropertyKey, call: C, make: (own: any, calls: Set<C>) => any): () => void {
   const current = target[name];
   if (typeof current !== "function") return () => undefined;
-  const found = current[FOLLOWED];
-  // Another tracer's wrapper around Struct's function may carry a copy of what is on it.
-  const ours = found?.self === current && typeof found.own === "function" && found.calls instanceof Set;
-  const { own, calls } = ours ? found : { own: current, calls: new Set<C>() };
+  const { own, calls } = recordOf(current) ?? { own: current, calls: new Set<C>() };
   const self = make(own, calls);
   self[FOLLOWED] = { self, own, calls };
   // Takes the place of Struct's last function, so that they don't pile up. A property the target
   // already has keeps its other settings. A new one is hidden, like the method the target inherits.
   const settings = Object.hasOwn(target, name) ? {} : { configurable: true };
   Object.defineProperty(target, name, { value: self, writable: true, ...settings });
-  calls.add(call);
+  Set.prototype.add.call(calls, call);
   // Only the target keeps its calls. An abort signal or an open run may outlive it.
   const weakCalls = new WeakRef(calls);
   const weakCall = new WeakRef(call);
-  return () => weakCalls.deref()?.delete(weakCall.deref()!);
+  return () => {
+    const joined = weakCalls.deref();
+    if (joined) Set.prototype.delete.call(joined, weakCall.deref());
+  };
 }
 
 /** A call that follows the readers of a stream until its record ends. */
@@ -136,13 +175,13 @@ interface Call {
 function openerFor(stream: AsyncIterable<unknown>, own: () => Reader, calls: Set<Call>): () => Reader {
   // The newest call goes innermost, so that the package reads in its context.
   const each = (step: (call: Call) => void) => {
-    for (const call of [...calls].reverse()) safe(() => step(call), "stream.follow", defaultInternalLogger);
+    for (const call of callsIn(calls).reverse()) safe(() => step(call), "stream.follow", defaultInternalLogger);
   };
   const endUnfollowed = (err?: unknown) => each((call) => call.followed || call.end(err));
   return () => {
     let reader: Reader;
     try {
-      reader = own.call(stream);
+      reader = Reflect.apply(own, stream, []);
     } catch (err) {
       endUnfollowed(err);
       throw err;
@@ -179,9 +218,9 @@ interface MethodCall {
  */
 function methodFor(name: string, own: (...args: unknown[]) => Promise<unknown>, calls: Set<MethodCall>) {
   return function (this: unknown, ...args: unknown[]) {
-    if (calls.size === 0) return Reflect.apply(own, this, args);
     // Not one that joins while the method runs. Its own reads are still to come.
-    const now = [...calls];
+    const now = callsIn(calls);
+    if (now.length === 0) return Reflect.apply(own, this, args);
     const each = (step: (call: MethodCall) => void) => {
       for (const call of now) safe(() => step(call), "stream.method", defaultInternalLogger);
     };
