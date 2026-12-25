@@ -1,6 +1,6 @@
 {
   "name": "@struct-ai/cli",
-  "version": "7.0.0",
+  "version": "7.0.1",
   "description": "Struct CLI — set up a workspace, query telemetry, change telemetry live in seconds with dynamic Observations, manage monitors and alerts, and create dashboards from your terminal or coding agent.",
   "type": "module",
   "bin": {

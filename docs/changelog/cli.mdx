@@ -3,6 +3,21 @@ title: 'CLI releases'
 description: 'CLI 7.0.0 migration notes and release history for CLI 6.1.0 and earlier.'
 ---
 
+## 7.0.1
+
+This release fixes CLI 7. It adds no commands or flags and removes none. Install it with `npm install -g @struct-ai/cli@7.0.1`.
+
+**Check scripts that run a command from `--json` output.** `struct observations publish` and `struct observations stop` return the command that checks the result, as a list of words in `verification.argv`. If you use a saved profile, your own server or a custom address, that list now names it, as in `struct --profile work observations verify …`. Run it as given. If your script adds a `--profile`, `--mode` or `--server` that the list already has, the CLI stops with exit code 2. If it picks out words by their position, it needs a change too.
+
+The same goes for `nextCommand` and `browseCommand` from `struct notion pages`, `cliCommand` from `struct connections catalog`, and `connectCommand` from `struct connect <provider> --print-commands` and `struct connections rotate <id> --print-commands`.
+
+- **Commands the CLI prints now go to the server you selected.** Next steps, error messages and `--json` results include your profile or server, for example `struct --profile work monitors list`. Before, they left it out, so a pasted command could go to Struct Cloud instead. With the default Struct Cloud login, these commands stay the same.
+- **Removing a connection:** `struct connections remove` now says that Struct Cloud deletes its stored copy of an Azure, Google Cloud or Kubernetes credential unless another connection uses it. Earlier versions said Struct keeps it.
+- **New column in `struct observations verify`:** `EXPECTATION`, the third column, shows `awaiting_code` for an Observation you published before its code is deployed, and `current_code` otherwise. It shows `-` if your server doesn't report this. Struct Cloud doesn't yet. If a script reads the table by column, switch it to `--json`.
+- **Why a target was refused:** if your server reports the reason, `struct observations verify` and `struct observations preview-status` now print it. Struct Cloud doesn't report it yet.
+- **`struct doctor`** no longer counts the SDK's own reports about refused targets as logs from your app.
+- **Offline guides:** `struct quickstart` and `struct docs` match the docs site again. They now cover Observations before you claim a workspace, stopping a Node app without losing its last data, and more about running next to Datadog. The self-hosted quick start now pulls the published image instead of building it.
+
 ## 7.0.0 — December 19, 2026
 
 Published to npm under the `candidate` tag. Check `struct --version` before using CLI 7 commands.

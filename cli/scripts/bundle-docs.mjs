@@ -224,7 +224,7 @@ function forVersionSeven(markdown) {
   return markdown
     .replace(
       /^These guides are written for CLI \*\*6\.1\.0[\s\S]*?(?=^## )/m,
-      'These guides describe Struct CLI 7.0.0. Use `struct agent --help` for Agent commands.\n\n'
+      'These guides describe Struct CLI 7.0.1. Use `struct agent --help` for Agent commands.\n\n'
     )
     .replace(/^## (?:Agent command paths|Choose the command path).*\n[\s\S]*?(?=^## )/m, '')
     .replace(
@@ -250,7 +250,7 @@ function forVersionSeven(markdown) {
     .replace('text-mode summary prints)', 'also shown in text mode)')
     .replace(/^\| `struct settings observability .*\n/gm, '')
     .replace('; there is no `struct deploys send` command.', '.')
-    .replaceAll('@struct-ai/cli@latest', '@struct-ai/cli@7.0.0');
+    .replaceAll('@struct-ai/cli@latest', '@struct-ai/cli@7.0.1');
 }
 
 // Self-hosting guides also work in a repository browser. Resolve their
@@ -302,7 +302,7 @@ function bundle(topics, selfHosted) {
       title: parsed.title || /^# (.+)$/m.exec(markdown)?.[1] || topic,
       description:
         topic === 'cli'
-          ? 'Install Struct CLI 7.0.0 and choose a Cloud or self-hosted server profile.'
+          ? 'Install Struct CLI 7.0.1 and choose a Cloud or self-hosted server profile.'
           : parsed.description,
       aliases,
       sourceUrl: `https://docs.struct.ai/${file.replace(/\.mdx?$/, '')}`,
