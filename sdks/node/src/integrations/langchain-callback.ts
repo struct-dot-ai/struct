@@ -1885,9 +1885,11 @@ function setLlmResponseAttrs(
         output_token_details?: { reasoning?: number };
       }
     | undefined;
+  // For an answer from its own cache, LangChain reports 0 tokens and passes along the first call's usage.
+  const stored = usage?.input_tokens === 0 && usage.output_tokens === 0;
   // ChatAnthropic passes Anthropic's own usage along. Its usage_metadata covers
   // only the attempt that answered, and older versions leave out thinking.
-  const anthropicUsage = respMeta.usage as AnthropicUsage | undefined;
+  const anthropicUsage = stored ? undefined : (respMeta.usage as AnthropicUsage | undefined);
   if (anthropicUsage && answerAttempts(anthropicUsage).length > 0) {
     setAnthropicUsage(span, anthropicUsage);
   } else if (usage) {
