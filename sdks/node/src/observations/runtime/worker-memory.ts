@@ -37,7 +37,7 @@ const SLOTS = 5;
 const HELD = 6;
 const COUNTS = HEADER_WORDS - COUNT_ROWS;
 
-/** What open calls hold that all threads share limits of: the calls, their pairs, and bytes of start values and spans. */
+/** What open calls hold that is limited: the calls, their pairs, and bytes of start values and spans. */
 export const CALLS = 0;
 export const PAIRS = 1;
 export const START_BYTES = 2;
@@ -72,14 +72,12 @@ const { add, compareExchange, exchange, load, notify, store } = Atomics;
 const { waitAsync } = Atomics as { waitAsync?: (words: Int32Array, index: number, value: number) => { value: Promise<unknown> | string } };
 const { apply } = Reflect;
 const { min } = Math;
-const Bytes = Uint8Array, Words = Int32Array, asNumber = Number;
+const Bytes = Uint8Array, Words = Int32Array;
 const { set, subarray } = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
 const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get as (this: Uint8Array) => number;
 const sharedLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')!.get as (this: SharedArrayBuffer) => number;
 const { grow } = SharedArrayBuffer.prototype as { grow?: (this: SharedArrayBuffer, length: number) => void };
 const { charCodeAt } = String.prototype;
-const { now: wallNow } = Date;
-const { bigint: monotonicNow } = process.hrtime;
 const NOTHING = new Uint8Array(0);
 
 export class Block {
@@ -149,17 +147,17 @@ export class Block {
     add(this.words, COUNTS + row, by);
   }
 
-  /** What the worker's open calls hold of `kind` from now on. */
-  hold(kind: number, amount: number): void {
-    this.words[HELD + kind] = amount;
+  /** What the worker's open calls hold of `kind` from now on. Only `WorkerMemory.hold` raises it. Returns what it was. */
+  setHeld(kind: number, total: number): number {
+    return exchange(this.words, HELD + kind, total);
+  }
+
+  held(kind: number): number {
+    return load(this.words, HELD + kind);
   }
 
   // ---------------------------------------------------------------------------------------------
   // The main thread's side
-
-  held(kind: number): number {
-    return this.words[HELD + kind];
-  }
 
   /** A copy of what was written and not read yet: whole messages, in order. */
   unread(): Uint8Array {
@@ -237,18 +235,21 @@ export class WorkerMemory {
   }
 
   /**
-   * Whether open calls may hold `total` of `kind` in the worker that has `own`, or without it on the
-   * main thread. All threads share `limit`, and workers together hold at most half of it: so the
-   * main thread always has the other half, whatever its workers do.
+   * Lets the open calls of the worker that has `own` hold `total` of `kind`. False, and nothing
+   * changes, when all workers together would then hold more than half of `limit`, the main thread's
+   * own. Neither side counts what the other holds, so all threads hold at most one and a half times it.
+   *
+   * A worker writes what it wants before it adds up what all of them hold. So of several that want
+   * the last of it at the same moment, the last to write sees all others. One that finds too much
+   * takes its part back: at the limit, two may both be refused.
    */
-  allows(kind: number, total: number, limit: number, own?: Block): boolean {
-    if (own === undefined && total <= limit / 2) return true;
-    const size = this.size;
-    for (let i = 0; i < size; i++) {
-      const block = this.block(i);
-      if (block !== own) total += block.held(kind);
-    }
-    return total <= (own === undefined ? limit : limit / 2);
+  hold(own: Block, kind: number, total: number, limit: number): boolean {
+    const before = own.setHeld(kind, total), size = this.size;
+    let all = 0;
+    for (let i = 0; i < size; i++) all += this.block(i).held(kind);
+    if (all <= limit / 2) return true;
+    own.setHeld(kind, before);
+    return false;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -284,7 +285,7 @@ export class WorkerMemory {
       this.stop();
       return false;
     }
-    // Read-modify-writes, here and in `published`: on ARM too, no part of the copying passes them.
+    // Read-modify-writes, here and in `replaced`: on ARM too, no part of the copying passes them.
     exchange(control, WRITING, version);
     control[slot] = at;
     control[slot + 1] = hashBytes;
@@ -315,12 +316,14 @@ export class WorkerMemory {
     if (this.version() !== version) store(slots, index, 1);
   }
 
-  /** Whether publication `version` names a function with this hash. */
-  targets(version: number, hash: number): boolean {
-    const slot = slotOf(version), count = this.control[slot + 1] / 4;
-    const hashes = new Words(this.config, this.control[slot], count);
-    for (let i = 0; i < count; i++) if (hashes[i] === hash) return true;
-    return false;
+  /** Whether publication `version` names a function with this hash, or undefined when a later one has begun to replace it. */
+  targets(version: number, hash: number): boolean | undefined {
+    const slot = slotOf(version), from = this.control[slot] / 4, to = from + this.control[slot + 1] / 4;
+    // Over the whole buffer: a later publication's offset with this one's size may reach past its end.
+    const words = new Words(this.config);
+    let named = false;
+    for (let i = from; i < to && !named; i++) named = words[i] === hash;
+    return this.replaced(version) ? undefined : named;
   }
 
   /** A copy of publication `version`, or undefined when a later one has begun to replace it. */
@@ -337,7 +340,12 @@ export class WorkerMemory {
       return out;
     };
     const out = { descriptor: part(0), payload: part(1), extras: part(2) };
-    return add(control, WRITING, 0) - version < 2 ? out : undefined;
+    return this.replaced(version) ? undefined : out;
+  }
+
+  /** Whether a later publication has begun to replace `version`, so what was read of it until now may be a mix. */
+  private replaced(version: number): boolean {
+    return add(this.control, WRITING, 0) - version >= 2;
   }
 
   /** A poll succeeded when `freshness` was renewed. */
@@ -354,9 +362,7 @@ export class WorkerMemory {
     const polls = load(control, POLLS);
     if (polls === this.polls) return false;
     this.polls = polls;
-    const wall = wallNow(), monotonic = asNumber(monotonicNow()) / 1e6;
-    freshness.wallAt = freshness.wallSeen = wall - (((wall | 0) - load(control, POLL_WALL)) | 0);
-    freshness.monotonicAt = monotonic - (((monotonic | 0) - load(control, POLL_MONOTONIC)) | 0);
+    freshness.renewAt(load(control, POLL_WALL), load(control, POLL_MONOTONIC));
     return true;
   }
 
