@@ -3,8 +3,6 @@
 import asyncio
 import inspect
 import json
-import logging
-import os
 import sys
 import threading
 import types
@@ -96,55 +94,6 @@ class TestStructSDKInit:
 
         assert sdk._initialized
         assert traced == ["ai_one", "ai_two"]
-
-    @pytest.mark.parametrize(("setting", "wrong"), [
-        ("OTEL_RESOURCE_ATTRIBUTES", "team=payments,"),
-        ("OTEL_TRACES_SAMPLER", "sometimes"),
-        ("OTEL_EXPORTER_OTLP_HEADERS", "api-key:none"),
-    ])
-    def test_a_log_handler_that_raises_on_a_wrong_opentelemetry_setting_does_not_cut_init_short(
-        self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-        failing_log_handler: Callable[..., None], setting: str, wrong: str,
-    ):
-        """OpenTelemetry warns about it while init() sets up. The app's logs still get that warning."""
-        monkeypatch.setenv(setting, wrong)
-        failing_log_handler(None, logging.WARNING)
-
-        sdk.init(ingest_key="pk-test", endpoint="http://localhost:4318")
-
-        assert sdk._initialized and sdk._tracer_provider is not None
-        assert any(r.levelno == logging.WARNING and r.name.startswith("opentelemetry") for r in caplog.records)
-
-    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-    def test_only_struct_is_spared_a_logging_error_while_it_starts(self, sdk: StructSDK, monkeypatch: pytest.MonkeyPatch):
-        """OpenTelemetry reports a wrong value from a thread of its own, on a logger that the app's other
-        threads can use as well, and so can a process forked meanwhile."""
-        logger = logging.getLogger("opentelemetry.sdk.resources")
-        this_thread, reading, asked = threading.get_ident(), threading.Event(), threading.Event()
-
-        def fails(record: logging.LogRecord) -> bool:
-            if threading.get_ident() != this_thread:
-                reading.set()
-                asked.wait(10)
-            raise RuntimeError("the app's log filter failed")
-
-        monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=payments,")
-        monkeypatch.setattr(logger, "filters", [*logger.filters, fails])
-        start = threading.Thread(target=sdk.init, args=("pk-test",), kwargs={"endpoint": "http://localhost:4318"})
-        start.start()
-        assert reading.wait(10)
-        lost, child = True, os.fork()
-        try:
-            logger.warning("a message of the app's own, from both processes")
-        except RuntimeError:
-            lost = False
-        finally:
-            if child == 0:
-                os._exit(lost)
-        lost_in_child = os.waitpid(child, 0)[1]
-        asked.set()
-        start.join()
-        assert (lost, lost_in_child) == (False, 0) and sdk._tracer_provider is not None
 
     def test_get_tracer_before_init_raises(self, sdk: StructSDK):
         with pytest.raises(RuntimeError, match="Call struct.init"):

@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Iterator, Optional
 
 import pytest
+import urllib3
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
@@ -204,8 +205,7 @@ def test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry
     signal: str, logger_name: Optional[str], scripted: Callable[..., _ScriptedIngest],
     failing_log_handler: Callable[..., None],
 ) -> None:
-    """urllib3 logs each request and OpenTelemetry each retry, so the app's handlers run in the
-    middle of both."""
+    """urllib3 logs each request and OpenTelemetry each retry, in the middle of the export."""
     ingest = scripted("503:0", "ok")
     failing_log_handler(logger_name)
 
@@ -215,31 +215,25 @@ def test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry
     assert ingest.answered == [503, 200]
 
 
-@pytest.mark.parametrize("part", ["handle", "filter", "filters"])
-def test_an_error_is_contained_whatever_the_app_puts_on_urllib3s_logger_after_an_export(
-    part: str, scripted: Callable[..., _ScriptedIngest], monkeypatch: pytest.MonkeyPatch,
-    failing_log_handler: Callable[..., None],
+def test_an_app_that_sends_its_logs_over_http_does_not_feed_itself(
+    scripted: Callable[..., _ScriptedIngest], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Its own ``handle``, its own ``filter`` method, or a filter that raises before Struct's. The app adds
-    no logger. Each part gets every record once, and outside Struct's exports the error is the app's."""
-    http, seen = logging.getLogger("urllib3.connectionpool"), []
+    """Such an app keeps urllib3's lines away from the handler that sends its logs. Those about Struct's
+    uploads would get past that under ``struct_sdk``: the app sends them, Struct uploads a span for that
+    request, urllib3 logs the upload, and so on."""
+    ingest = scripted(then="ok")
+    caplog.set_level(logging.DEBUG)
+    logging.getLogger("app").warning("a line")
 
-    def own(record: logging.LogRecord) -> Any:
-        seen.append(record.getMessage())
-        if part == "filters":
-            raise RuntimeError("the app's log filter failed")
-        return getattr(logging.Logger, part)(http, record)
+    for _ in range(3):  # In the second, Struct may still say once that it has no compiled encoder.
+        mine = [record for record in caplog.records if record.thread == threading.get_ident()]
+        lines = [record.getMessage() for record in mine if not record.name.startswith("urllib3")]
+        caplog.clear()
+        for line in lines:
+            urllib3.PoolManager().request("POST", ingest.endpoint, body=line.encode())
+            assert _export("traces", ingest.endpoint)[0]
 
-    assert _export("traces", scripted("ok").endpoint)[0]
-    monkeypatch.setitem(vars(http), part, [own, *http.filters] if part == "filters" else own)
-    failing_log_handler(None)
-    ingest = scripted("503:0", "ok")
-
-    assert _export("traces", ingest.endpoint)[0]
-    assert ingest.answered == [503, 200]
-    assert sum("POST" in message for message in seen) == 2
-    with pytest.raises(RuntimeError, match="the app's log (handler|filter) failed"):
-        http.debug("a request of the app's own")
+    assert lines == []
 
 
 def test_an_answer_that_takes_2_5_s_is_waited_for_not_retried(

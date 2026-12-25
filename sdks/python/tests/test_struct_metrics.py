@@ -272,8 +272,8 @@ def test_a_log_handler_that_raises_never_ends_owned_modes_metric_loop(
     metrics.get_meter_provider().force_flush()  # type: ignore[attr-defined]
     assert ("orders.placed", 3) in {(name, value) for name, value, _ in exported}
     [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert record.getMessage() == "Callback failed for instrument host.work."
-    assert record.name.startswith("opentelemetry.sdk.metrics")
+    assert (record.name, record.getMessage()) == ("struct_sdk", "OpenTelemetry metrics: Callback failed for instrument host.work.")
+    assert record.exc_info
 
     [reader] = _struct_readers(metrics.get_meter_provider())  # type: ignore[arg-type]
     reader._export_timeout_millis = 0  # Any gauge takes too long for the loop's collection.

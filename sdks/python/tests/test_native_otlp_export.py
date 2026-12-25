@@ -445,9 +445,10 @@ def test_a_ctrl_c_inside_the_apps_log_handler_reaches_the_flush_caller(
 ) -> None:
     """Only errors are contained: an interrupt that lands in a handler is the app's, as anywhere else
     in its code."""
+    receiver.status = 400  # OpenTelemetry reports a refused batch, and Struct logs that at DEBUG.
     processor = core._span_processor(receiver.endpoint, _HEADERS)
     processor.on_end(_spans()[0])
-    failing_log_handler(None, error=KeyboardInterrupt)  # urllib3 logs each request
+    failing_log_handler("struct_sdk", error=KeyboardInterrupt)
     try:
         with pytest.raises(KeyboardInterrupt):
             processor.force_flush()

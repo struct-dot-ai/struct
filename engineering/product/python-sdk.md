@@ -66,44 +66,30 @@ Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.
 Contain telemetry failures at the instrumentation boundary. Log diagnostics at DEBUG, with the
 traceback on first failure at a site, so a repeated export fault cannot flood application logs.
 
-Contain ordinary exceptions from the application's log handlers and filters on every message Struct
-logs, and on what OpenTelemetry or urllib3 logs while Struct is imported, starts, sends telemetry,
-collects metrics, polls its settings or shuts down. They must not keep Struct from starting, lose
-telemetry, end a Struct thread or fail the application's call. The handlers still get each of these
-messages. Everywhere else, such as on another thread at that moment or in a child forked then, the
-exceptions reach the application as usual. Let control exceptions such as `KeyboardInterrupt` and
-`SystemExit` through: a handler that raises `SystemExit` on a Struct thread still ends that thread.
+Contain ordinary exceptions from the application's log handlers and filters in every message Struct
+logs: they must not keep Struct from starting, lose telemetry, end a Struct thread or fail the
+application's call. Log only through `own_logger`, which does this. Let control exceptions such as
+`KeyboardInterrupt` and `SystemExit` through.
 
-One of those other threads is OpenTelemetry's: it reads `OTEL_SERVICE_NAME` and
-`OTEL_RESOURCE_ATTRIBUTES` there while Struct starts. If a handler raises on its warning about a
-wrong value, Struct starts without what the two variables say.
+What OpenTelemetry's exporters and metrics SDK log about Struct's own exports and collections goes
+through it too, to DEBUG under `struct_sdk`, and never straight to the application's handlers. Where
+Struct's reader is the application's only one, what is wrong with the application's own metrics keeps
+its level. Leave out what urllib3 logs about Struct's own exports and polls: moved as well, it would
+reach a handler that sends logs over HTTP, and each upload would cause the next one.
 
-Log Struct's own messages only through `own_logger`, which contains an error in any part of the
-application's logging. On OpenTelemetry's and urllib3's loggers, contain errors with a logging
-filter that runs the application's filters and handlers itself. Each export, collection and poll
-puts that filter back in first place if the application has put one before it. Don't replace a
-logger's class or its functions. If the application replaces one, such as a logger's `handle`, or
-the record factory, with code that raises on its own on one of these loggers, Struct doesn't contain
-that. If a `filter` or `handle` of its own there can still change or reject a record that the filters
-accepted, only that code decides what a handler gets. Leave out what such a logger says about
-Struct's own requests, and let its other records through without containing errors.
-
-Logging that works must give the application what it would without this containment: each record
-once, through the logger that made it, and with the code that logged it still in its place on the
-call stack, where handlers such as loguru's look for it. An application compiled so that a function's
-code can't be replaced, as Nuitka does it, lacks the last: there these messages can seem to come from
-Struct's own `_logging` module.
+Don't contain the rest: what OpenTelemetry and its instrumentations log while Struct is imported or
+starts, such as a warning about a wrong setting, a filter the application puts before Struct's on one
+of these loggers, and code of the application's that replaces part of Python's logging and raises
+there by itself.
 
 See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
 `test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message`,
-`test_a_log_handler_that_raises_does_not_cut_init_short` and
-`test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry`.
+`test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry` and
+`test_an_app_that_sends_its_logs_over_http_does_not_feed_itself`.
 
 Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
 
 Verified by: [each message](../../sdks/python/tests/test_logging.py)
-
-Verified by: [startup](../../sdks/python/tests/test_core.py)
 
 Verified by: [sending](../../sdks/python/tests/test_export_retry.py)
 

@@ -50,12 +50,10 @@ from struct_sdk.core import (
     _StructBatchLogRecordProcessor,
     _body_value,
     _contain_logged,
-    _filter_exporter_loggers,
     _log_processor,
     _new_metric_reader,
     _safe,
     _span_processor,
-    _struct_export_scope,
     _suppressed,
 )
 
@@ -661,8 +659,7 @@ def _after_ddtrace_patches(run: Callable[[], None], *, site: str, cancelled: Cal
 
         def deferred() -> None:
             if not cancelled():
-                with _struct_export_scope(host_records=True):  # The start's own scope has ended.
-                    run()
+                run()
 
         # Inside ddtrace's bootstrap nothing may escape: not a BaseException, nor a failing log handler.
         register(lambda: _contain_logged(deferred, site=site))
@@ -708,7 +705,6 @@ def _instrument_one(
         logger.debug("Skipping %s instrumentation: %s", entry_point.name, conflict)
         return False
     instrumentor_class = entry_point.load()
-    _filter_exporter_loggers()  # The module's own logger is new.
     # Instrumentors are singletons whose constructor resets their config; check
     # the shared instance before re-initializing one the host already owns.
     instrumentor = instrumentor_class.__new__(instrumentor_class)
