@@ -182,9 +182,9 @@ struct.init(
 
 ## Anthropic calls that count twice
 
-**Up to `struct-sdk` 0.5.35, Anthropic calls count twice with `anthropic` 1.14.0 or later.** The package now records each call itself, next to Struct's record, so calls and their input, output and cache-read tokens show double. A later release will fix this. Apps that pass `auto_instrument=False` to `struct.init()` aren't affected.
+**Up to `struct-sdk` 0.5.35, Anthropic calls count twice with `anthropic` 1.14.0 or later.** The package now records each call itself, next to Struct's record, so calls and their input, output and cache-read tokens show double. From the release after 0.5.35, each call counts once. Apps that pass `auto_instrument=False` to `struct.init()` aren't affected.
 
-To correct a query, add `span.name != 'anthropic.messages.create'`. That also leaves out calls that Struct doesn't trace, such as `messages.parse()`.
+Until you upgrade, add `span.name != 'anthropic.messages.create'` to correct a query. That also leaves out calls that Struct doesn't trace, such as `messages.parse()`. **Remove the filter after you upgrade.** Both records still arrive then, but only one of them has the model and token fields, and for some calls that is the package's. Filter on `gen_ai.operation.name = 'chat'` to find every model call once.
 
 **Don't use this filter where Datadog traces Anthropic, or where Struct's AI tracing is [turned off](#disable-genai-auto-instrumentation).** Struct then gets at most the package's record of each call, so the filter would hide every Anthropic call.
 

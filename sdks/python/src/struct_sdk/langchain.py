@@ -722,27 +722,30 @@ class _ModelCall:
             else:
                 call.before = other.before
 
-    def __call__(self) -> bool:
+    def __call__(self) -> list[Any]:
+        """The ``chat`` spans of the LangChain calls that this provider call can be for. There
+        are several only when nothing tells which prompt of a batch it answers."""
         running, manager = _langchain_code(sys._getframe(1))
         if running == "callback":
-            return False
+            return []
         # This key can be from an earlier call: LangChain reports an async text model's start
         # on another task, and a call whose span couldn't be made sets no key. So the model's
         # own run decides if the stack shows it.
         run = self.runs.get(str(getattr(manager, "run_id", None)))
         if run is not None and run.span is not None:
-            return True
+            return [run.span]
         # The stack doesn't show who started this task or thread, so its request counts as
         # the model's while a LangChain call that began on another one is open. LangChain's
         # OpenAI and Anthropic packages open async streams with ``asyncio.wait_for``, which
         # starts a task before Python 3.12.
         here = None if running else _task_or_thread()
+        spans: list[Any] = []
         call: Optional[_ModelCall] = self
         while call is not None:
-            if call.started_on != here and call.key in call.runs:
-                return True
+            if call.started_on != here and (state := call.runs.get(call.key)) is not None:
+                spans.append(state.span)
             call = call.before
-        return False
+        return spans
 
 
 def _langchain_code(frame: Any) -> tuple[Optional[str], Any]:

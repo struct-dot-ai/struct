@@ -1,6 +1,7 @@
 ---
 covers:
   - sdks/python/src/struct_sdk/__init__.py
+  - sdks/python/src/struct_sdk/_anthropic_spans.py
   - sdks/python/src/struct_sdk/_genai_content.py
   - sdks/python/src/struct_sdk/_operation_details.py
   - sdks/python/src/struct_sdk/core.py
@@ -598,3 +599,27 @@ or exception and clean up context on exit.
 See the test `test_api_errors_re_raise_unchanged_and_mark_the_span`.
 
 Verified by: [test_ag2.py](../../sdks/python/tests/test_ag2.py)
+
+## SDK-PY-117 — An Anthropic call counts once when its package traces it too
+
+From 1.14.0 the `anthropic` package makes its own span for each API call. When a `chat` span from
+Struct or a framework covers the call, send Struct both spans, each when it ends and under its own
+ID. Only one keeps the labels that count a model call: `gen_ai.operation.name`,
+`gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`. That is
+the `chat` span, with the package's token counts if that span ended first. If the `chat` span ends
+first and has no token counts, the package's span keeps the labels and gets the `chat` span's session.
+Each failed try of a pydantic-ai fallback model counts as a call of its own, on the package's span. A
+call that no `chat` span covers keeps the package's span as it is. The application's other exporters
+receive every span unchanged.
+
+Each prompt of a LangChain batch gets the token counts of its own request. If nothing shows which
+prompt a request is for, the `chat` spans keep the counts that LangChain reports.
+
+Neither span waits for the other. At shutdown, an open span whose other span was already sent goes out
+as it is, because it may be the one that keeps the labels. If the process is killed instead, the call
+isn't counted. A fault in the pairing sends both unchanged.
+
+See the test `test_every_form_of_call_counts_once`.
+
+Verified by: [test_anthropic_own_spans.py](../../sdks/python/tests/test_anthropic_own_spans.py)
+Verified by: [test_anthropic_versions.py](../../sdks/python/tests/test_anthropic_versions.py)
