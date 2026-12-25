@@ -13,12 +13,10 @@ import {
   BLOCK_BYTES,
   BLOCK_SLOTS,
   CONTROL_BYTES,
-  ENDED,
   freeBlock,
   HEADER_WORDS,
   MAX_BLOCKS,
   OWNER,
-  PARENT,
   RING_BYTES,
   type SharedMemory,
 } from '../worker-threads.js';
@@ -30,12 +28,14 @@ const RING_AT = HEADER_WORDS * 4;
 const SLOTS_AT = RING_AT + RING_BYTES;
 
 /** More of a block's header words. `HEAD` and `TAIL` count bytes read and written, and wrap at 2^32. */
-const HEAD = 3;
-const TAIL = 4;
-const SLOTS = 5;
+const HEAD = 1;
+const TAIL = 2;
+const SLOTS = 3;
 /** What the worker's open calls hold, by kind. */
-const HELD = 6;
+const HELD = 4;
 const COUNTS = HEADER_WORDS - COUNT_ROWS;
+/** Where a count stops, long before 32 bits run out: the main thread may be too busy to take it for hours. */
+const MAX_COUNT = 2 ** 30;
 
 /** What open calls hold that is limited: the calls, their pairs, and bytes of start values and spans. */
 export const CALLS = 0;
@@ -50,10 +50,9 @@ const CALL = 2;
 const FAULTS = 3;
 /** Workers that can't capture: every block was held, or the capture code didn't load. */
 const UNSERVED = 4;
-/** Successful polls so far, and when the last one was, in milliseconds that wrap at 2^32. */
+/** Successful polls so far, and when the last one was by the wall clock and the monotonic one: doubles, so two words each. */
 const POLLS = 5;
-const POLL_WALL = 6;
-const POLL_MONOTONIC = 7;
+const POLL_TIMES = 6;
 /** Where the last two publications are: offset, then the sizes of their targets and three parts. */
 const PUBLISHED = 16;
 const PUBLISHED_WORDS = 5;
@@ -72,13 +71,15 @@ const { add, compareExchange, exchange, load, notify, store } = Atomics;
 const { waitAsync } = Atomics as { waitAsync?: (words: Int32Array, index: number, value: number) => { value: Promise<unknown> | string } };
 const { apply } = Reflect;
 const { min } = Math;
-const Bytes = Uint8Array, Words = Int32Array;
+const Bytes = Uint8Array, Words = Int32Array, Longs = BigInt64Array;
 const { set, subarray } = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
 const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get as (this: Uint8Array) => number;
 const sharedLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')!.get as (this: SharedArrayBuffer) => number;
 const { grow } = SharedArrayBuffer.prototype as { grow?: (this: SharedArrayBuffer, length: number) => void };
 const { charCodeAt } = String.prototype;
 const NOTHING = new Uint8Array(0);
+/** A double and its bits: `Atomics` reads and writes all 64 in one step, but only as an integer. */
+const double = new Float64Array(1), bits = new BigInt64Array(double.buffer);
 
 export class Block {
   private readonly words: Int32Array;
@@ -94,15 +95,8 @@ export class Block {
     return load(this.words, OWNER);
   }
 
-  /** Whether that thread has ended: nothing more is written. */
-  get ended(): boolean {
-    return load(this.words, ENDED) === 1;
-  }
-
-  claim(thread: number, parent: number): boolean {
-    if (compareExchange(this.words, OWNER, 0, thread) !== 0) return false;
-    store(this.words, PARENT, parent);
-    return true;
+  claim(thread: number): boolean {
+    return compareExchange(this.words, OWNER, 0, thread) === 0;
   }
 
   /** Clears the block for its next owner. Only once its worker has ended. */
@@ -144,7 +138,7 @@ export class Block {
   }
 
   count(row: number, by: number): void {
-    add(this.words, COUNTS + row, by);
+    if (load(this.words, COUNTS + row) < MAX_COUNT) add(this.words, COUNTS + row, by);
   }
 
   /** What the worker's open calls hold of `kind` from now on. Only `WorkerMemory.hold` raises it. Returns what it was. */
@@ -195,20 +189,22 @@ export class WorkerMemory {
   private readonly shared: SharedArrayBuffer;
   private readonly config: SharedArrayBuffer;
   private readonly control: Int32Array;
-  /** The poll `renew` last copied. */
+  private readonly pollTimes: BigInt64Array;
+  /** The poll `renew` last took over. */
   private polls = 0;
 
   constructor(memory: SharedMemory) {
     this.shared = memory.shared;
     this.config = memory.config;
     this.control = new Words(this.shared, 0, CONTROL_BYTES / 4);
+    this.pollTimes = new Longs(this.shared, POLL_TIMES * 4, 2);
   }
 
   /** A block for `thread`: one an ended worker gave back, or a new one. Undefined, and counted, when all are held. */
-  claim(thread: number, parent = 0): Block | undefined {
+  claim(thread: number): Block | undefined {
     for (let i = 0; i < MAX_BLOCKS && reach(this.shared, CONTROL_BYTES + (i + 1) * BLOCK_BYTES); i++) {
       const block = this.block(i);
-      if (block.claim(thread, parent)) return block;
+      if (block.claim(thread)) return block;
     }
     this.unserved();
     return undefined;
@@ -236,15 +232,19 @@ export class WorkerMemory {
 
   /**
    * Lets the open calls of the worker that has `own` hold `total` of `kind`. False, and nothing
-   * changes, when all workers together would then hold more than half of `limit`, the main thread's
-   * own. Neither side counts what the other holds, so all threads hold at most one and a half times it.
+   * changes, when that is more than before and all workers together would then hold more than half of
+   * `limit`, the main thread's own. Neither side counts what the other holds, so all threads hold at
+   * most one and a half times it.
    *
    * A worker writes what it wants before it adds up what all of them hold. So of several that want
    * the last of it at the same moment, the last to write sees all others. One that finds too much
-   * takes its part back: at the limit, two may both be refused.
+   * takes its part back: at the limit, two may both be refused. One that wants less than before gets
+   * that at once. It couldn't take its part back, as another worker may have got it meanwhile.
    */
   hold(own: Block, kind: number, total: number, limit: number): boolean {
-    const before = own.setHeld(kind, total), size = this.size;
+    const before = own.setHeld(kind, total);
+    if (total <= before) return true;
+    const size = this.size;
     let all = 0;
     for (let i = 0; i < size; i++) all += this.block(i).held(kind);
     if (all <= limit / 2) return true;
@@ -348,21 +348,29 @@ export class WorkerMemory {
     return add(this.control, WRITING, 0) - version >= 2;
   }
 
-  /** A poll succeeded when `freshness` was renewed. */
+  /** A poll succeeded when `freshness` was renewed. Tells no worker when a clock failed then. */
   polled(freshness: Freshness): void {
     if (freshness.wallAt === undefined) return;
-    store(this.control, POLL_WALL, freshness.wallAt | 0);
-    store(this.control, POLL_MONOTONIC, freshness.monotonicAt | 0);
+    double[0] = freshness.wallAt;
+    store(this.pollTimes, 0, bits[0]);
+    double[0] = freshness.monotonicAt;
+    store(this.pollTimes, 1, bits[0]);
     add(this.control, POLLS, 1);
   }
 
-  /** Renews a worker's `freshness` when a poll succeeded since the last call. True when one did. */
+  /**
+   * Renews a worker's `freshness` when a poll succeeded since the last call. True when one did, which
+   * may be too long ago by now. When the next poll arrives meanwhile, one of the two times can still be
+   * this one's: configuration then expires sooner, never later.
+   */
   renew(freshness: Freshness): boolean {
-    const { control } = this;
-    const polls = load(control, POLLS);
+    const polls = load(this.control, POLLS);
     if (polls === this.polls) return false;
     this.polls = polls;
-    freshness.renewAt(load(control, POLL_WALL), load(control, POLL_MONOTONIC));
+    bits[0] = load(this.pollTimes, 0);
+    const wallAt = double[0];
+    bits[0] = load(this.pollTimes, 1);
+    freshness.renewAt(wallAt, double[0]);
     return true;
   }
 
@@ -378,8 +386,10 @@ export class WorkerMemory {
   // ---------------------------------------------------------------------------------------------
   // Asking the main thread to read
 
+  /** Notifies each time. If only the first call did, a worker terminated right before that would silence all others. */
   callMain(): void {
-    if (exchange(this.control, CALL, 1) === 0) notify(this.control, CALL);
+    store(this.control, CALL, 1);
+    notify(this.control, CALL);
   }
 
   /**

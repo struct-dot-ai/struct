@@ -12,10 +12,8 @@ export const RING_BYTES = 256 * 1024;
 export const BLOCK_SLOTS = 100_000;
 export const BLOCK_BYTES = HEADER_WORDS * 4 + RING_BYTES + BLOCK_SLOTS * 4;
 
-/** Header words of a block: the thread that holds it, the one that started that thread, and whether it ended. */
+/** A block's first header word: the thread that holds it, or 0. */
 export const OWNER = 0;
-export const PARENT = 1;
-export const ENDED = 2;
 
 const { store } = Atomics;
 const { apply } = Reflect;
