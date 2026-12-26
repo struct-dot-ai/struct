@@ -328,7 +328,13 @@ On supported Node 24 and 26 use a short-lived worker for the load-time transform
 output and diagnostics so moving work off the application thread cannot change which operations
 bind.
 
-See the test `returns the same output and diagnostics as this thread, for every module`.
+The worker ends itself two seconds after its last module. The thread that started it may be blocked,
+as a job pool's idle workers are, and then runs no timer. A module that comes in as the worker ends
+goes to a new one.
+
+See the tests `returns the same output and diagnostics as this thread, for every module`,
+`ends though the thread that started it is blocked, and a new one takes the next module` and
+`leaves a module that comes in as it ends to a new thread`.
 
 Verified by: [transform-thread.test.ts](../../sdks/node/test/observations/transform-thread.test.ts)
 

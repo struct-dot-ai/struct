@@ -8,8 +8,8 @@
  * (`Atomics.wait`) and takes the reply with `receiveMessageOnPort`. The thread:
  * - starts on the first module to transform, with no `execArgv` and no `NODE_OPTIONS`, so no
  *   preload (ours or the app's) runs in it;
- * - never keeps the process alive (`unref`) and stops after a short idle; the next module
- *   starts a new one;
+ * - never keeps the process alive (`unref`) and ends itself after a short idle, even while the
+ *   app's thread is blocked; the next module starts a new one;
  * - is given up for the rest of the process when it can't start, dies, sends a bad reply or
  *   doesn't answer in time. `transform()` then returns null and the hook transforms in its
  *   own thread, with the same output. Nothing is thrown or logged.
@@ -30,6 +30,14 @@ export const TRANSFORM_THREAD_TIMEOUT_MS = 10_000;
 /** Slots of the shared signal. The thread adds to CHANGES after each reply and when it exits. */
 const CHANGES = 0;
 const EXITED = 1;
+/**
+ * WORKING from before the hook posts a module until the thread's reply, then IDLE. An idle thread
+ * is either claimed for the next module or sets STOPPED and ends: whichever changes IDLE first.
+ */
+const STATE = 2;
+const WORKING = 0;
+const IDLE = 1;
+const STOPPED = 2;
 
 /** A diagnostic the transform reported, in order, for the hook to record in the app's thread. */
 export type TransformEvent =
@@ -64,7 +72,6 @@ interface Running {
   worker: Worker;
   port: MessagePort;
   signal: Int32Array;
-  idle: ReturnType<typeof setTimeout> | null;
 }
 
 const ignore = (): void => {};
@@ -95,11 +102,6 @@ export function createTransformThread(options: TransformThreadOptions = {}): Tra
     if (running === thread) running = null;
     // Each step on its own, so one that throws can't leave the worker running.
     try {
-      if (thread.idle !== null) clearTimeout(thread.idle);
-    } catch {
-      // The timer is unref'd; a late fire finds the thread already stopped.
-    }
-    try {
       thread.port.close();
     } catch {
       // Terminating the worker closes its end too.
@@ -121,7 +123,7 @@ export function createTransformThread(options: TransformThreadOptions = {}): Tra
     // Don't wait for a thread whose entry file is missing.
     if (!existsSync(entry)) throw new Error('The transform thread entry is missing.');
     const { port1, port2 } = new MessageChannel();
-    const signal = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
+    const signal = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
     // execArgv: [] drops command-line preloads; NODE_OPTIONS preloads would still run in a
     // worker, so the thread gets the environment without it.
     const env: Record<string, string | undefined> = { ...process.env };
@@ -132,26 +134,26 @@ export function createTransformThread(options: TransformThreadOptions = {}): Tra
         name: 'struct-observations-transform',
         execArgv: [],
         env,
-        workerData: { port: port2, signal },
+        workerData: { port: port2, signal, idleMs },
         transferList: [port2],
       });
     } catch (error) {
       port1.close();
       throw error;
     }
-    const thread: Running = { worker, port: port1, signal, idle: null };
+    const thread: Running = { worker, port: port1, signal };
     running = thread;
     // Without an 'error' listener a thread's failure would be thrown in the app.
     worker.on('error', () => {
       if (running === thread) giveUp(thread);
     });
     worker.on('exit', () => {
-      if (running === thread) giveUp(thread);
+      if (running !== thread) return;
+      if (Atomics.load(signal, STATE) === STOPPED) stop(thread);
+      else giveUp(thread);
     });
     worker.unref();
     port1.unref();
-    thread.idle = setTimeout(() => stop(thread), idleMs);
-    thread.idle.unref?.();
     return thread;
   }
 
@@ -159,6 +161,13 @@ export function createTransformThread(options: TransformThreadOptions = {}): Tra
     if (unavailable) return null;
     let thread = running;
     try {
+      if (
+        thread !== null &&
+        Atomics.compareExchange(thread.signal, STATE, IDLE, WORKING) === STOPPED
+      ) {
+        stop(thread);
+        thread = null;
+      }
       if (thread !== null && Atomics.load(thread.signal, EXITED) !== 0) return giveUp(thread);
       thread ??= start();
       const id = ++sequence;
@@ -171,7 +180,6 @@ export function createTransformThread(options: TransformThreadOptions = {}): Tra
           const reply = received.message as unknown;
           if (reply && typeof reply === 'object' && (reply as { id?: unknown }).id !== id) continue;
           if (!isReply(reply, id)) return giveUp(thread);
-          thread.idle?.refresh();
           return { code: reply.code, events: reply.events };
         }
         if (Atomics.load(thread.signal, EXITED) !== 0) return giveUp(thread);
