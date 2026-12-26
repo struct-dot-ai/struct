@@ -500,12 +500,18 @@ answer, so that is usually when the answer started. Leave the status unset, beca
 not an error. Such a model call has no token counts, because the AI SDK reports those at its end.
 Never end a call that is still going, however slowly the app reads it.
 
+The AI SDK can give several calls the same ID. All runs of its `WorkflowAgent` in a process have one,
+for example. So tie what is watched to one call, not to an ID: clearing an earlier call's functions
+must not end a later call. If calls with the same ID overlap, the AI SDK itself mixes up their
+reports. Then record what it reports, and end the calls it loses like dropped ones.
+
 Node clears memory when it needs to, so Struct gets such a call later than it ended. If the process
 stops first, Struct doesn't get it.
 
 When a provider reports an error in the middle of an answer, the AI SDK can end the agent and leave
-its model call open. End that model call too, as failed.
+its model call open. End that model call too, as failed if the agent has failed.
 
-See the tests `is recorded when the app` and `isn't taken for a dropped one`.
+See the tests `is recorded when the app`, `isn't taken for a dropped one` and
+`isn't taken for an earlier one with the same ID`.
 
 Verified by: [vercel-dropped-streams.test.ts](../../sdks/node/test/integrations/vercel-dropped-streams.test.ts)

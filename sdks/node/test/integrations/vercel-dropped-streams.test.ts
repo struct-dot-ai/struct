@@ -70,12 +70,15 @@ const ask = (more = {}) =>
   streamText({ model: answering(LONG), prompt: "hi", onError: () => undefined, experimental_telemetry: { functionId: "shop" }, ...more });
 
 const CALL = { type: "tool-call", toolCallId: "call_1", toolName: "get_weather", input: "{}" };
-const askForTheWeather = (weather: Promise<string>) =>
+const askForTheWeather = (weather: Promise<string>, more = {}) =>
   ask({
     model: answering([CALL, { ...FINISH, finishReason: { unified: "tool-calls", raw: "tool_calls" } }], SHORT),
     tools: { get_weather: tool({ inputSchema: z.object({}), execute: () => weather }) },
     stopWhen: stepCountIs(2),
+    ...more,
   });
+/** All runs of Vercel's `WorkflowAgent` in a process have this call ID. */
+const SAME_ID = { _internal: { generateCallId: () => "workflow-agent" } };
 
 async function setUp() {
   const sdk = new StructSDK();
@@ -83,7 +86,7 @@ async function setUp() {
   const exporter = new InMemorySpanExporter();
   sdk.addSpanProcessor(new SimpleSpanProcessor(exporter));
   await patch(sdk);
-  type Calls = Map<string, unknown>;
+  type Calls = Map<string, { rootSpan: object }>;
   const { callStates, tracer } = (getIntegrationsState().vercelAi as { entry: { callStates: Calls; tracer: { calls: Calls } } }).entry;
   const spans = () => exporter.getFinishedSpans();
   const recorded = () => spans().map((span) => [span.name, span.status.code]);
@@ -92,7 +95,9 @@ async function setUp() {
   /** Clears memory until Struct has `count` spans, and nothing of the calls is left. */
   const cleared = (count: number) =>
     vi.waitFor(() => (collectGarbage(), expect(spans()).toHaveLength(count), expect(kept()).toEqual([0, 0])));
-  return { sdk, spans, recorded, cleared, kept };
+  /** The agent's span, as the AI SDK holds it while its only call is going on. */
+  const agent = () => new WeakRef([...callStates.values()][0]!.rootSpan);
+  return { sdk, spans, recorded, cleared, kept, agent };
 }
 
 const never = () => new Promise<never>(() => undefined);
@@ -227,6 +232,34 @@ describe("an answer that the app still reads", () => {
     await reading;
     expect(recorded()).toEqual([["chat gpt", OK], ["execute_tool get_weather", OK], ["chat gpt", OK], ["invoke_agent shop", OK]]);
   });
+
+  it.each<[string, () => Promise<unknown>, SpanStatusCode]>([
+    ["has read", () => ask({ model: answering(SHORT), ...SAME_ID }).consumeStream(), OK],
+    ["has dropped", () => visitOnce(ask(SAME_ID).toUIMessageStreamResponse()), UNSET],
+  ])("isn't taken for an earlier one with the same ID that the app %s", async (_, askEarlier, status) => {
+    const { recorded, cleared } = await setUp();
+    await askEarlier();
+    let finish!: (weather: string) => void;
+    const reading = askForTheWeather(new Promise((resolve) => (finish = resolve)), SAME_ID).consumeStream();
+    await clearOften();
+    // The earlier call, and this one's first answer
+    expect(recorded().sort()).toEqual([["chat gpt", status], ["chat gpt", OK], ["invoke_agent shop", status]]);
+    finish("rain");
+    await reading;
+    await cleared(6);
+    expect(recorded().slice(3)).toEqual([["execute_tool get_weather", OK], ["chat gpt", OK], ["invoke_agent shop", OK]]);
+  });
+});
+
+it("leaves memory as soon as Node clears it once the call has ended", async () => {
+  const { agent } = await setUp();
+  const reading = ask({ model: answering(SHORT) }).consumeStream();
+  await wait(20);
+  const span = agent();
+  await reading;
+  await wait(50);
+  collectGarbage();
+  expect(span.deref()).toBeUndefined();
 });
 
 describe("a call that the AI SDK ends without its model call", () => {
