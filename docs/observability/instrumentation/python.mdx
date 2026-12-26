@@ -194,7 +194,7 @@ Until you upgrade, add `span.name != 'anthropic.messages.create'` to correct a q
 
 **Up to `struct-sdk` 0.5.35, an Amazon Bedrock call counts twice when a framework makes it through `boto3`:** LangChain, LangGraph, LlamaIndex, Pydantic AI, Strands Agents, CrewAI or AG2. Struct gets the framework's record of the call and a second one from OpenTelemetry's AWS instrumentation. Calls that your own code makes with `boto3` aren't affected.
 
-**From the release after 0.5.35, these calls normally count once.** Both records still arrive, and normally only one of them has the model and token fields. The other one loses `gen_ai.system` too, so find model calls by `gen_ai.operation.name = 'chat'`. What the section above says about custom LangChain models holds here too. A call that is finishing just as your app is killed or shuts down may not count.
+**From the release after 0.5.35, these calls normally count once.** Both records still arrive, and normally only one of them has the model and token fields. The other one loses `gen_ai.system` too, so find model calls by `gen_ai.operation.name = 'chat'`. What the section above says about custom LangChain models holds here too. LlamaIndex's async streams still count twice if your app sets up OpenTelemetry itself and `aioboto3` isn't installed. OpenTelemetry's `threading` instrumentation in your setup fixes that. A call that is finishing just as your app is killed or shuts down may not count.
 
 Until you upgrade, add a filter to correct a query:
 

@@ -632,8 +632,10 @@ application's hook or middleware. Each prompt of a LangChain batch gets its own 
 or LangChain's if nothing shows which prompt a request is for.
 
 Calls through Google ADK, Strands Agents' other models or a custom LangChain model that doesn't name its
-model still count twice. The instrumentation of `botocore` guesses the tokens of Cohere and Mistral
-models that are called through `InvokeModel`. A guess never replaces the counts of a `chat` span.
+model still count twice. So does a Bedrock call on a thread that doesn't get OpenTelemetry's context,
+such as LlamaIndex's async streams in an application that sets up OpenTelemetry itself. The
+instrumentation of `botocore` guesses the tokens of Cohere and Mistral models that are called through
+`InvokeModel`. A guess never replaces the counts of a `chat` span.
 
 See the test `test_every_form_of_call_counts_once`.
 
