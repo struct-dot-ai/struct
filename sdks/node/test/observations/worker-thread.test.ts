@@ -140,6 +140,22 @@ clearInterval(alive);
 console.log(JSON.stringify({ main: { started: runtime !== undefined }, worker }));
 `
   );
+  // What a function looks like in each thread once its file is loaded.
+  write(
+    'src/source-worker.mjs',
+    `import { parentPort } from 'node:worker_threads';
+import { work } from './work.mjs';
+parentPort.postMessage(String(work));
+`
+  );
+  write(
+    'src/sources.mjs',
+    `import { work } from './work.mjs';
+import { runWorker } from './run-worker.mjs';
+const worker = await runWorker(new URL('./source-worker.mjs', import.meta.url));
+console.log(JSON.stringify({ main: String(work), worker }));
+`
+  );
 }, 300_000);
 
 afterAll(async () => {
@@ -207,5 +223,11 @@ describe.runIf(observationsNodeSupported(process.versions.node))('struct.init() 
       ['obs_work', 'work.enter', { 'work.n': { int: '7' } }],
     ]);
     expect(healthSent()).toBe(false);
+  });
+
+  it.runIf(preloadSupported)("leaves a worker's modules as they are", async () => {
+    const { report } = await run(['--import', preload, 'src/sources.mjs']);
+    expect(report.main).toContain('__struct_obs_');
+    expect(report.worker).toBe('function work(n) { return n + 1; }');
   });
 });
