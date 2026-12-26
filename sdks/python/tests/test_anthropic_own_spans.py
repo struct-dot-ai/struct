@@ -47,7 +47,7 @@ _Do = Callable[..., Any]
 STRUCT, MODEL = "struct-sdk-anthropic", "claude-sonnet-5"
 CALL: dict[str, Any] = {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
 CHAT = {"gen_ai.operation.name": "chat", "gen_ai.request.model": MODEL}
-FALLBACK = {"gen_ai.request.model": f"fallback:refused,refused-too,{MODEL},other-model"}  # as pydantic-ai has it until one answers
+FALLBACK = {"gen_ai.request.model": f"fallback:refused,refused-too,empty,{MODEL},other-model"}  # as pydantic-ai has it until one answers
 LABELS = {"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"}
 USAGE = {"input_tokens": 20, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40, "output_tokens": 7}
 INPUT, OUTPUT = "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"
@@ -65,8 +65,8 @@ def _stream(usage: dict[str, int], model: str) -> Any:
         {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 7}},
         {"type": "message_stop"},
     ]
-    if model in ("cut-short", "failing"):
-        events = [events[0], {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}][: 1 + (model == "failing")]
+    if model in (early := ("empty", "cut-short", "failing")):
+        events = [events[0], {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}][: early.index(model)]
     body = b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
     return http.Response(200, headers={"content-type": "text/event-stream"}, stream=http.ByteStream(body))
 
@@ -244,13 +244,13 @@ def test_a_refused_call_is_one_failed_call(backends: _Backends, form: str, monke
     assert backends.one_counted(STRUCT, tokens={}).status.status_code is StatusCode.ERROR
 
 
-@pytest.mark.parametrize("app_sees_it", [False, True])
-def test_a_stream_that_fails_partway_is_one_failed_call(backends: _Backends, app_sees_it: bool) -> None:
+@pytest.mark.parametrize(("answer", "tokens"), [("failing", {**TOKENS, OUTPUT: 1}), ("cut-short", {**TOKENS, OUTPUT: 1}), ("empty", {})])
+def test_a_stream_that_fails_partway_is_one_failed_call(backends: _Backends, answer: str, tokens: dict[str, Any]) -> None:
     """If the server just cuts it short, the app sees no error, so only the package's span has the failure."""
-    with pytest.raises(anthropic.APIStatusError) if app_sees_it else contextlib.nullcontext():
-        list(_client().messages.create(stream=True, **{**CALL, "model": "failing" if app_sees_it else "cut-short"}))
+    with pytest.raises(anthropic.APIStatusError) if (app_sees_it := answer == "failing") else contextlib.nullcontext():
+        list(_client().messages.create(stream=True, **{**CALL, "model": answer}))
     [record], [made] = _calls(backends.struct()), [span for span in backends.host() if _scope(span) == STRUCT]
-    assert (record.context, _tokens(record)) == (made.context, {**TOKENS, OUTPUT: 1})
+    assert (record.context, _tokens(record)) == (made.context, tokens)
     assert (made.status.status_code is StatusCode.ERROR, record.status.status_code) == (app_sees_it, StatusCode.ERROR)
     assert (record.attributes or {})["error.type"] == (made.attributes or {}).get("error.type", "api_error")
 
@@ -294,7 +294,7 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         (["5"], {INPUT: 365, OUTPUT: 14}, [MODEL], [("framework", 365, 14)]),
         ([MODEL], {INPUT: 360, OUTPUT: 7}, ["5", "5"], [("framework", 360, 7), *[(PACKAGE, 5, 7)] * 2]),
         # Each failed try of a fallback model counts by itself, whichever model then answers.
-        (["refused", MODEL], {**FALLBACK, INPUT: 360}, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", 360, 7)]),
+        (["refused", "empty", MODEL], {**FALLBACK, INPUT: 360}, [], [(PACKAGE, None, None, "invalid_request_error"), (PACKAGE, None, None, "api_error"), ("framework", 360, 7)]),
         (["refused"], {**FALLBACK, INPUT: 5}, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", 5, None)]),
         (["refused"], FALLBACK, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", None, None)]),
         (["refused", "refused-too"], {**FALLBACK, "error.type": "none answered"}, [], [(PACKAGE, None, None, "invalid_request_error")] * 2),

@@ -68,12 +68,12 @@ class _Call:
 
     def package_ended(self, package: ReadableSpan) -> ReadableSpan:
         span_id, counts, failure = package.context.span_id, _counts(package), _failure(package)
-        self.last_end = package.end_time
-        # If there was a response, the server cut the stream short, which the app does not see.
-        cut_short = failure and "gen_ai.response.id" in (package.attributes or {})
-        if failure and not cut_short and self.several_models:
+        self.last_end, attributes = package.end_time, package.attributes or {}
+        if failure and self.several_models and "gen_ai.response.id" not in attributes:
             self.failed_try = True
             return self._counted(package, counts)
+        # The app sees no error if the server ends a stream too early, even before its first event.
+        cut_short = str(attributes.get("http.response.status_code")).startswith("2")
         self.ended.setdefault(span_id, (counts, failure if cut_short else None))
         if _CHAT not in self.ended or _CHAT not in (earlier := self._before(span_id)):
             return _uncounted(package)  # its counts go on the chat span
