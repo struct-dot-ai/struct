@@ -122,7 +122,7 @@ class _Backends:
     def one_counted(self, by: Optional[str], tokens: dict[str, Any] = TOKENS) -> ReadableSpan:
         """The span of scope ``by``, if that is known, and the only one that Struct counts. Struct has each span
         that the host's backend has, once. One that doesn't count has everything except the labels, and the one
-        that counts has them all."""
+        that counts has them all, with the framework's names if the two differ."""
         received = {span.context.span_id: span for span in self.struct()}
         [record] = _calls(self.struct())
         assert (_scope(record), _tokens(record), len(received)) == (by or _scope(record), tokens, len(self.struct()))
@@ -132,7 +132,9 @@ class _Backends:
             if sent is not record:
                 kept = {k: v for k, v in (made.attributes or {}).items() if k not in LABELS and not k.startswith("gen_ai.usage.")}
                 assert dict(sent.attributes or {}) == kept
-                assert set(made.attributes or {}) & LABELS <= set(record.attributes or {})
+                labels = {k: v for k, v in (made.attributes or {}).items() if k in LABELS}
+                assert labels.keys() <= (found := record.attributes or {}).keys()
+                assert _scope(made) == PACKAGE or labels.items() <= found.items()
         return record
 
 
@@ -288,6 +290,9 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         ([MODEL, "refused"], {"error.type": "_OTHER"}, [], [("framework", 360, 7, "invalid_request_error")]),
         (["refused", MODEL], {"error.type": "_OTHER"}, [], [("framework", 360, 7, "_OTHER")]),
         (["refused"], {"error.type": "blocked"}, [], [("framework", None, None, "blocked")]),
+        # An answer that a framework left has the names of one that it read.
+        ([MODEL], {"gen_ai.provider.name": "gateway", "gen_ai.agent.name": "support"}, [], [("framework", 360, 7)]),
+        ([], {"gen_ai.provider.name": "gateway", "gen_ai.agent.name": "support"}, [MODEL], [(PACKAGE, 360, 7)]),
         ([], {}, ["failing"], [(PACKAGE, 360, None, "overloaded_error")]),
         ([], {"error.type": "blocked"}, ["failing"], [(PACKAGE, 360, None, "overloaded_error")]),
         ([], {"error.type": "blocked"}, ["5", "5"], [(PACKAGE, 5, 7, "blocked"), (PACKAGE, 5, 7)]),
@@ -306,6 +311,7 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         (["refused"], {**FALLBACK, INPUT: 5}, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", 5, None)]),
         (["refused"], FALLBACK, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", None, None)]),
         (["refused", "refused-too"], {**FALLBACK, "error.type": "none answered"}, [], [(PACKAGE, None, None, "invalid_request_error")] * 2),
+        ([], FALLBACK, [MODEL], [(PACKAGE, 360, 7)]),
     ],
 )
 def test_requests_under_one_chat_span_are_one_call(backends: _Backends, asks: list[str], own: dict[str, Any], late: list[str], counted: list[Any], chat_span: str) -> None:
@@ -334,8 +340,13 @@ def test_requests_under_one_chat_span_are_one_call(backends: _Backends, asks: li
         with contextlib.suppress(anthropic.APIStatusError):
             list(stream)
     assert backends.counted() == counted
-    # A fallback model's span gets its provider from pydantic-ai, once a model has answered.
-    assert {"gen_ai.provider.name" in (span.attributes or {}) for span in _calls(backends.struct()) if _scope(span) == "framework"} <= {"fallback" not in str(own)}
+    for span in _calls(backends.struct()):
+        names = span.attributes or {}
+        # A fallback model's span names all of its models. pydantic-ai adds the provider once one has answered.
+        several = "fallback" in str(own) and _scope(span) != PACKAGE
+        assert ("fallback" in str(names["gen_ai.request.model"])) == several
+        assert names.get("gen_ai.provider.name") == (None if several else own.get("gen_ai.provider.name", "anthropic"))
+        assert names.get("gen_ai.agent.name") == own.get("gen_ai.agent.name")
 
 
 def _langchain(ask: _Do) -> Any:

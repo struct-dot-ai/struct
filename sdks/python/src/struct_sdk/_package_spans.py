@@ -7,8 +7,9 @@ and tokens by: the ``chat`` span, with the package's token counts if that span e
 span doesn't say about the model, the provider or the kind of error is taken from the package's span too.
 
 If the ``chat`` span ended first, because the app reads a raw response later or a framework leaves a stream
-early, the package's span keeps the labels, with the tokens that the ``chat`` span's counts leave out. So does
-one that failed before a framework went on to its next model: the ``chat`` span has only the outcome.
+early, the package's span keeps the labels, with the ``chat`` span's names for the provider and the model and
+the tokens that its counts leave out. So does one that failed before a framework went on to its next model,
+under its own names: the ``chat`` span has only the outcome.
 
 Nothing waits for the other span. One that nothing ends goes out as it is once the app drops it or shuts down.
 Only what Struct sends changes: the app's other exporters get both spans as they were made.
@@ -34,12 +35,12 @@ from opentelemetry.trace import StatusCode
 PACKAGE_SCOPES = ("com.anthropic.sdk.python", "opentelemetry.instrumentation.botocore")
 
 _OPERATION = "gen_ai.operation.name"
-_PROVIDER, _MODEL, _ANSWERED_BY = "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"
-_SESSION = "gen_ai.conversation.id"
+_NAMES = _PROVIDER, _MODEL, _ANSWERED_BY = "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"
+_MADE_FOR = "gen_ai.conversation.id", "gen_ai.agent.name"  # a package doesn't know its session and agent
 _USAGE = "gen_ai.usage."
 _INPUT, _OUTPUT = "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"
 _WRITTEN = "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens"  # the package's name first
-_COUNTED_BY = frozenset({_OPERATION, _PROVIDER, "gen_ai.system", _MODEL, _ANSWERED_BY})
+_COUNTED_BY = frozenset({_OPERATION, "gen_ai.system", *_NAMES})
 _GUESSED = re.compile(r"cohere\.command|mistral")  # botocore's: a token for every six characters
 _UNKNOWN = "_OTHER"  # the kind of error where a framework doesn't tell
 _CHAT = 0  # stands for the chat span's ID, which no span has
@@ -53,7 +54,7 @@ class _End(NamedTuple):
     counts: dict[str, int]
     failure: Any  # its kind of error and status, if it failed
     hidden: bool = False  # an answer's failure that the app sees no error for
-    names: dict[str, Any] = {}  # an answer's provider and models
+    names: dict[str, Any] = {}  # its provider and models
 
 
 class _Call:
@@ -63,7 +64,7 @@ class _Call:
     what goes out for each depends only on those before it."""
 
     def __init__(self, chat: Any, package: Any) -> None:
-        self.session = chat.attributes.get(_SESSION)
+        self.made_for = {key: chat.attributes[key] for key in _MADE_FOR if chat.attributes.get(key)}
         self.several_models = "," in str(chat.attributes.get(_MODEL))
         self.names = {} if self.several_models else _names(package)
         self.one_request = _scope(chat) == "struct-sdk-anthropic"
@@ -76,10 +77,12 @@ class _Call:
 
     def chat_ended(self, chat: ReadableSpan) -> ReadableSpan:
         own, failure = {key: count for key, count in _counts(chat).items() if count}, _failure(chat)
-        self.ended.setdefault(_CHAT, _End(own, failure))
+        attributes = chat.attributes or {}
+        names = {} if self.several_models else {key: attributes[key] for key in _NAMES if attributes.get(key)}
+        self.ended.setdefault(_CHAT, _End(own, failure, names=names))
         answers = self._before(_CHAT)
         last = self.ended[answers[-1]] if answers else _End({}, None, names=self.names)
-        attributes = {**last.names, **(chat.attributes or {})}  # AG2 names neither if the call fails
+        attributes = {**last.names, **attributes}  # AG2 names neither if the call fails
         if not answers:
             # After a failed try it has another model's answer, or the last failure again.
             return _with(chat, attributes) if (not failure if self.failed_try else own) else _uncounted(chat)
@@ -120,8 +123,8 @@ class _Call:
         return {key: max(own.get(key, 0), sum(counts.get(key, 0) for counts in answers)) for key in keys}
 
     def _counted(self, package: ReadableSpan, counts: dict[str, int], failure: Any = None) -> ReadableSpan:
-        session = {_SESSION: self.session} if self.session else {}
-        return _with(package, {**(package.attributes or {}), **counts, **session}, failure)
+        names = {**_names(package), **(self.ended[_CHAT].names if _CHAT in self.ended else {}), **self.made_for}
+        return _with(package, {**(package.attributes or {}), **names, **counts}, failure)
 
 
 _open: dict[int, Any] = {}
@@ -251,7 +254,7 @@ def _names(package: Any) -> dict[str, Any]:
     """The provider and the models of a request. botocore names the provider by the older ``gen_ai.system``."""
     attributes = package.attributes or {}
     names = {_PROVIDER: attributes.get("gen_ai.system"), **attributes}
-    return {key: names[key] for key in (_PROVIDER, _MODEL, _ANSWERED_BY) if names.get(key)}
+    return {key: names[key] for key in _NAMES if names.get(key)}
 
 
 def _failure(span: ReadableSpan) -> Any:

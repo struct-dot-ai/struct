@@ -619,11 +619,12 @@ their tokens added, but each failed try of a pydantic-ai fallback model is a cal
 package's span. The application's other exporters receive every span unchanged.
 
 If the `chat` span ends first, the package's span keeps the labels for the input and output tokens that
-the `chat` span leaves out, and gets its session. If the `chat` span has none, the package's also gets its
-failure, unless it has its own. If it has some, the request is two counted calls. If it has all, missing
-cached tokens or a later failure aren't counted. A span that nothing ends goes out once the application
-drops it, or at shutdown if its other span was sent. A call isn't counted if the process is killed between
-the two ends or the second span ends during the shutdown. A span whose pairing fails goes out unchanged.
+the `chat` span leaves out. It gets that span's provider and models, and its session and agent's name. If
+the `chat` span has no tokens, the package's also gets its failure, unless it has its own. If it has some,
+the request is two counted calls. If it has all, missing cached tokens or a later failure aren't counted.
+A span that nothing ends goes out once the application drops it, or at shutdown if its other span was
+sent. A call isn't counted if the process is killed between the two ends or the second span ends during
+the shutdown. A span whose pairing fails goes out unchanged.
 
 A framework's `chat` span covers only the requests that the framework itself makes. A call that no
 `chat` span covers keeps the package's span as it is. Strands Agents doesn't tell Struct that it makes a

@@ -761,7 +761,9 @@ _BEDROCK_CALLS: dict[str, tuple[_Do, Optional[str], str]] = {
     "text completion": (lambda client: client.invoke_model(**_body(_TITAN))["body"].read(), _TITAN, "framework"),
     "tokens that botocore guesses otherwise": (lambda client: client.converse(**_ask(_MISTRAL)), _MISTRAL, "framework"),
     "inference profile": (lambda client: client.converse(**_ask(_PROFILE)), _CLAUDE, "framework"),
+    "inference profile, stream that is dropped": (lambda client: next(iter(client.converse_stream(**_ask(_PROFILE))["stream"])), _CLAUDE, _BOTOCORE),
     "framework that names no model": (lambda client: client.converse(**_ask(_CLAUDE)), None, "framework"),
+    "framework that names no model, stream that is dropped": (lambda client: next(iter(client.converse_stream(**_ask(_CLAUDE))["stream"])), None, _BOTOCORE),
 }
 
 
@@ -803,16 +805,18 @@ def test_a_frameworks_bedrock_call_counts_once(
 ) -> None:
     _init(sdk)
     client = _client("bedrock-runtime", aws.endpoint)
-    chat = {"gen_ai.operation.name": "chat", **({"gen_ai.provider.name": "aws.bedrock", "gen_ai.request.model": model} if model else {})}
-    with trace.get_tracer("framework").start_as_current_span("chat", attributes=chat):
+    names = {"gen_ai.provider.name": "as the framework names it", "gen_ai.request.model": model, "gen_ai.response.model": "answered"} if model else {}
+    with trace.get_tracer("framework").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat", **names}):
         make(lambda: call(client))
     gc.collect()
     _flush(sdk)
 
     tokens = (None, None) if counted_by == _BOTOCORE else _TOKENS  # its span has none of an answer that wasn't read to its end
     assert _counted(captured.spans) == [(counted_by, *tokens)]
-    [labels] = [labels for span in captured.spans if "gen_ai.request.model" in (labels := span.attributes or {})]
-    assert (labels["gen_ai.request.model"], labels.get("gen_ai.provider.name", labels.get("gen_ai.system"))) == (model or _CLAUDE, "aws.bedrock")
+    [labels] = [labels for span in captured.spans if "gen_ai.operation.name" in (labels := span.attributes or {})]
+    assert {name: labels[name] for name in labels if name in _LABELS - {"gen_ai.operation.name", "gen_ai.system"}} == (
+        names or {"gen_ai.provider.name": "aws.bedrock", "gen_ai.request.model": _CLAUDE}  # as the request has them
+    )
     assert len(captured.spans) == 2 and len(captured.aws_spans()) == 1
 
 
