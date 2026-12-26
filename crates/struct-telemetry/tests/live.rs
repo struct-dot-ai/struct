@@ -688,7 +688,8 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             tail.iter().map(ToString::to_string).collect::<Vec<_>>(),
             [
                 "0042_observation_tail_fields",
-                "0043_minute_timestamp_bounds"
+                "0043_minute_timestamp_bounds",
+                "0045_log_count_join_order"
             ]
         );
         // The schema through 0041, recorded as the runner records it.
@@ -776,7 +777,8 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             report.applied,
             [
                 "0042_observation_tail_fields",
-                "0043_minute_timestamp_bounds"
+                "0043_minute_timestamp_bounds",
+                "0045_log_count_join_order"
             ]
         );
         assert_eq!(old_shop(&database).await, read_before, "stopped: {stopped}");
@@ -928,6 +930,11 @@ async fn minute_refreshes_and_sweeps_include_the_last_nanosecond_but_not_the_nex
         let totals = if writer.name.starts_with("span") {
             "countMerge(Calls) = 4 AND countMerge(Errors) = 1"
         } else {
+            assert!(
+                query.contains("query_plan_join_swap_table = 'false'"),
+                "{} must keep the catalogs on the build side of the joins",
+                writer.name
+            );
             "countMerge(Logs) = 4"
         };
         let groups = count(&format!(
