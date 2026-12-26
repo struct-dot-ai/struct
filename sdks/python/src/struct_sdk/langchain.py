@@ -9,13 +9,16 @@ Auto-applied by ``struct.init()`` when ``langchain-core`` is installed.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import json
 import logging
 import re
 import sys
+import threading
 import uuid
+import weakref
 from typing import TYPE_CHECKING, Any, Mapping, Optional, cast
 from uuid import UUID
 
@@ -44,8 +47,8 @@ _STRUCT_WRAPPED = "_struct_wrapped_configure"
 _active_handler: Optional["StructCallbackHandler"] = None
 # (cls, original_classmethod) tuples so we can restore on unpatch.
 _patched_configures: list[tuple[type, Any]] = []
-# (cls, attribute, original) for the BaseTool.run / arun wrappers.
-_patched_tool_runs: list[tuple[type, str, Any]] = []
+# (owner, attribute, original) for the BaseTool.run / arun and callback wrappers.
+_patched_tool_runs: list[tuple[Any, str, Any]] = []
 # The tool runs started under the innermost BaseTool.run / arun call, as
 # (handler, run key, run state); see _wrap_tool_runs.
 _tool_scope: contextvars.ContextVar[Optional[list[tuple[Any, str, Any]]]] = contextvars.ContextVar(
@@ -137,8 +140,9 @@ def patch(sdk: StructSDK) -> None:
 
     try:
         _wrap_tool_runs()
+        _wrap_callback_dispatch()
     except Exception:  # noqa: BLE001 — spans still come from the callbacks
-        logger.debug("Struct SDK could not wrap BaseTool.run/arun", exc_info=True)
+        logger.debug("Struct SDK could not wrap LangChain's tools or callbacks", exc_info=True)
 
     langchain_core.__struct_patched = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
@@ -199,6 +203,27 @@ def _wrap_tool_runs() -> None:
         setattr(wrapper, _STRUCT_WRAPPED, True)
         _patched_tool_runs.append((BaseTool, attribute, original))
         setattr(BaseTool, attribute, wrapper)
+
+
+def _wrap_callback_dispatch() -> None:
+    """Keep the suppression key out of the callbacks LangChain runs apart from the model.
+
+    In an async call, each callback without ``run_inline`` gets a task of its own, and a sync
+    one a thread, where the stack doesn't show that LangChain runs it."""
+    from langchain_core.callbacks import manager
+
+    from struct_sdk.core import _GENAI_SUPPRESS_KEY, _otel_context
+
+    original = manager._ahandle_event_for_handler
+
+    @functools.wraps(original)
+    async def dispatch(handler: Any, *args: Any, **kwargs: Any) -> None:
+        if not getattr(handler, "run_inline", True) and isinstance(_otel_context.get_value(_GENAI_SUPPRESS_KEY), _ModelCall):
+            _otel_context.attach(_otel_context.set_value(_GENAI_SUPPRESS_KEY, None))
+        await original(handler, *args, **kwargs)
+
+    _patched_tool_runs.append((manager, "_ahandle_event_for_handler", original))
+    setattr(manager, "_ahandle_event_for_handler", dispatch)
 
 
 def _sync_tool_run(original: Any) -> Any:
@@ -676,6 +701,92 @@ except ImportError:  # pragma: no cover
         """Placeholder so struct_sdk imports cleanly when langchain-core is absent."""
 
 
+class _ModelCall:
+    """Tells, at each provider call, whether a LangChain model is the one making it.
+
+    The suppression key also reaches the app's own code: its callbacks, what it does
+    between the pieces of a streamed answer, and what it does after an async call."""
+
+    __slots__ = ("runs", "key", "started_on", "before")
+
+    def __init__(self, runs: dict[str, _RunState], key: str) -> None:
+        from struct_sdk.core import _GENAI_SUPPRESS_KEY, _otel_context
+
+        self.runs, self.key, self.started_on = runs, key, _task_or_thread()
+        # This key takes the place of the one before it, whose call can still be open:
+        # another prompt of a batch, or the call this one is made inside. Ended ones go.
+        before: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
+        self.before: Optional[_ModelCall] = before if isinstance(before, _ModelCall) else None
+        call = self
+        looked_at = 0
+        while (other := call.before) is not None:
+            if other.key in other.runs:
+                call = other
+                if (looked_at := looked_at + 1) == 100:  # LangSmith's tracer keeps refused calls open for good
+                    call.before = None
+            else:
+                call.before = other.before
+
+    def __call__(self) -> list[Any]:
+        """The ``chat`` spans of the LangChain calls that this provider call can be for: several if nothing
+        tells which prompt of a batch it answers, none if one of them has no span."""
+        running, manager = _langchain_code(sys._getframe(1))
+        if running == "callback":
+            return []
+        # This key can be from an earlier call: LangChain reports an async text model's start
+        # on another task. So the model's own run decides if the stack shows it.
+        run = self.runs.get(str(getattr(manager, "run_id", None)))
+        if run is not None:
+            if hasattr(manager, "get_sync"):  # an async call's own, while a tracer can keep its run ID
+                _forget_with(manager, self.runs, str(manager.run_id))
+            return [] if run.span is None else [run.span]
+        # The stack doesn't show who started this task or thread, so its request counts as
+        # the model's while a LangChain call that began on another one is open. LangChain's
+        # OpenAI and Anthropic packages open async streams with ``asyncio.wait_for``, which
+        # starts a task before Python 3.12.
+        here = None if running else _task_or_thread()
+        spans: list[Any] = []
+        call: Optional[_ModelCall] = self
+        while call is not None:
+            if call.started_on != here and (state := call.runs.get(call.key)) is not None:
+                spans.append(state.span)
+            call = call.before
+        return [] if None in spans else spans
+
+
+def _forget_with(part: Any, runs: dict[str, _RunState], key: str) -> None:
+    """Forget a model's run once this ``part`` of its call is gone: LangChain doesn't tell its callbacks
+    that one of them refused the call or, before 1.9.2, that the call was cancelled."""
+    with contextlib.suppress(TypeError):  # not every ID can be watched
+        runs[key].call = weakref.ref(part, lambda _: runs.pop(key, None))
+
+
+def _langchain_code(frame: Any) -> tuple[Optional[str], Any]:
+    """What the closest LangChain code on the stack runs: a ``"model"``, with its run
+    manager, or an app's ``"callback"``."""
+    while frame is not None:
+        module, name = str(frame.f_globals.get("__name__")), frame.f_code.co_name
+        if module.startswith("langchain_core.language_models."):
+            return "model", frame.f_locals.get("run_manager")
+        if module == "langchain_core.callbacks.manager":
+            return "callback", None
+        # LangChain runs models without async methods on threads of their own.
+        if name in ("_generate", "_stream", "_call"):
+            from langchain_core.language_models import BaseLanguageModel
+
+            if isinstance(frame.f_locals.get("self"), BaseLanguageModel):
+                return "model", frame.f_locals.get("run_manager")
+        frame = frame.f_back
+    return None, None
+
+
+def _task_or_thread() -> int:
+    from struct_sdk.core import _current_task_or_none
+
+    task = _current_task_or_none()
+    return threading.get_ident() if task is None else id(task)
+
+
 class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: ignore[unsupported-base]
     """LangChain callback handler that emits OTel spans + log events.
 
@@ -944,7 +1055,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
-        from struct_sdk.core import _safe
+        from struct_sdk.core import _safe, suppress_genai_token
 
         key = str(run_id)
         parent_key = str(parent_run_id) if parent_run_id else None
@@ -986,6 +1097,10 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         _safe(create_span, site="langchain.on_chat_model_start.create_span")
 
         if span is None:
+            def own_requests() -> None:  # or an earlier call that is still open would
+                suppress_genai_token(owner=_ModelCall(self._runs, key))
+
+            _safe(own_requests, site="langchain.on_chat_model_start.own_requests")
             self._runs[key] = _RunState(
                 span=None,
                 effective_parent_span=parent.span,
@@ -994,6 +1109,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
                 nearest_agent_span=self._inherited_agent_span(parent_key),
                 kind="llm",
             )
+            _forget_with(run_id, self._runs, key)
             return
 
         def set_attrs() -> None:
@@ -1021,14 +1137,12 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         # Attach the OTel suppression key so any provider-SDK instrumentation
         # (anthropic, etc.) running under LangChain skips creating a duplicate
         # span — the handler already owns the ``chat <model>`` span.
-        # The token is saved on the RunState so on_llm_end / on_llm_error can
-        # detach it via reset_genai().
-        from struct_sdk.core import suppress_genai_token
-        enrich_token = None
+        # Nothing detaches it: a stream can end in another context, or after a later
+        # call has started in this one, and its ``_ModelCall`` knows when it is over.
         try:
-            enrich_token = suppress_genai_token()
+            suppress_genai_token(owner=_ModelCall(self._runs, key))
         except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
-            enrich_token = None
+            pass
 
         self._runs[key] = _RunState(
             span=span,
@@ -1037,9 +1151,9 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
             nearest_agent_session_id=self._inherited_agent_session_id(parent_key),
             nearest_agent_span=self._inherited_agent_span(parent_key),
             kind="llm",
-            enrich_token=enrich_token,
             forced_tool_name=_forced_tool_name(invocation),
         )
+        _forget_with(run_id, self._runs, key)
 
     def on_llm_start(
         self,
@@ -1071,28 +1185,12 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         parent_run_id: Optional[UUID] = None,
         **kwargs: Any,
     ) -> None:
-        from struct_sdk.core import _safe, reset_genai
+        from struct_sdk.core import _safe
 
         r = self._runs.pop(str(run_id), None)
         if not r or not r.span:
-            # Even if the span was never created (telemetry-disabled fallback),
-            # we still need to detach the suppression token so it doesn't
-            # leak into the next operation in this task.
-            if r is not None and r.enrich_token is not None:
-                _safe(
-                    lambda: reset_genai(r.enrich_token),
-                    site="langchain.on_llm_end.reset_suppress",
-                )
             return
         span = r.span
-
-        # Detach the OTel suppression key BEFORE ending the span so the
-        # provider-SDK window is cleanly closed before we finalize the span.
-        if r.enrich_token is not None:
-            _safe(
-                lambda: reset_genai(r.enrich_token),
-                site="langchain.on_llm_end.reset_suppress",
-            )
 
         def set_response_attrs() -> None:
             generations = getattr(response, "generations", None) or []
@@ -1151,20 +1249,10 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         parent_run_id: Optional[UUID] = None,
         **kwargs: Any,
     ) -> None:
-        from struct_sdk.core import _safe, reset_genai
+        from struct_sdk.core import _safe
 
         r = self._runs.pop(str(run_id), None)
-        if not r:
-            return
-        # Always detach the suppression token, even when there's no span —
-        # leaving it attached would suppress the provider's span for the next
-        # operation in this task.
-        if r.enrich_token is not None:
-            _safe(
-                lambda: reset_genai(r.enrich_token),
-                site="langchain.on_llm_error.reset_suppress",
-            )
-        if not r.span:
+        if not r or not r.span:
             return
         span = r.span
         _safe(lambda: _record_error(span, error, self._sdk),
@@ -1613,12 +1701,6 @@ class _RunState:
         "nearest_agent_session_id",
         "nearest_agent_span",
         "kind",
-        # Only set on LLM / chat runs. Holds the OTel context token returned
-        # by ``suppress_genai_token()`` so on_llm_end / on_llm_error can
-        # detach it via ``reset_genai()``. The suppression key tells
-        # provider-SDK instrumentations (anthropic, openai, etc.)
-        # "a framework layer owns the chat span — skip creating a duplicate."
-        "enrich_token",
         # On chat runs: the tool name a forced ``tool_choice`` pins (i.e.
         # ``with_structured_output``). A tool_call matching it is structured
         # output, not an agentic tool call. See _forced_tool_name.
@@ -1629,6 +1711,8 @@ class _RunState:
         # task that runs the tool; a node's start and end callbacks are not
         # on one task, so node runs get no current span.
         "context_token",
+        # On chat runs: a weak reference to a part of the call. See _forget_with.
+        "call",
     )
 
     def __init__(
@@ -1640,7 +1724,6 @@ class _RunState:
         nearest_agent_session_id: Optional[str],
         nearest_agent_span: Optional[trace.Span],
         kind: str,
-        enrich_token: Any = None,
         forced_tool_name: Optional[str] = None,
         context_token: Any = None,
     ) -> None:
@@ -1650,7 +1733,6 @@ class _RunState:
         self.nearest_agent_session_id = nearest_agent_session_id
         self.nearest_agent_span = nearest_agent_span
         self.kind = kind
-        self.enrich_token = enrich_token
         self.forced_tool_name = forced_tool_name
         self.context_token = context_token
 

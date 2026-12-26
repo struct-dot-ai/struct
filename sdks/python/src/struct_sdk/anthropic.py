@@ -56,6 +56,7 @@ from struct_sdk._genai_content import (
     truncate_parts,
 )
 from struct_sdk._operation_details import record_content
+from struct_sdk.core import reset_genai, suppress_genai_token
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK, _PendingToolCallQueue
@@ -876,6 +877,13 @@ async def _finish_stream_span_async(
         )
 
 
+def _own_request(span: trace.Span) -> Any:
+    """Name ``span`` as the owner of the request that a stream manager sends on enter."""
+    window: list[Any] = []
+    _contain(lambda: window.append(suppress_genai_token(owner=span)), "anthropic.stream.own_request")
+    return window[0] if window else None
+
+
 class _TracedStreamManager:
     """Wraps a sync Anthropic ``MessageStreamManager`` so the chat span ends
     exactly once when the customer's ``with`` block exits (the only guaranteed
@@ -900,11 +908,14 @@ class _TracedStreamManager:
         # Anthropic does request setup on enter, so __enter__ can raise
         # (auth/connection). If it does, __exit__ never runs — end the span here
         # or it leaks unexported. Re-raise so the customer still sees their error.
+        window = _own_request(self._struct_span)
         try:
             self._stream = self._inner.__enter__()
         except BaseException as e:
             self._finish_once((type(e), e, e.__traceback__))
             raise
+        finally:
+            _contain(lambda: reset_genai(window), "anthropic.stream.release_request")
         return self._stream
 
     def __exit__(self, *exc: Any) -> Any:
@@ -946,11 +957,14 @@ class _TracedAsyncStreamManager:
     async def __aenter__(self) -> Any:
         # See _TracedStreamManager.__enter__: a failed enter must still end the
         # span (it would otherwise leak unexported), then re-raise.
+        window = _own_request(self._struct_span)
         try:
             self._stream = await self._inner.__aenter__()
         except BaseException as e:
             await self._finish_once((type(e), e, e.__traceback__))
             raise
+        finally:
+            _contain(lambda: reset_genai(window), "anthropic.stream.release_request")
         return self._stream
 
     async def __aexit__(self, *exc: Any) -> Any:
