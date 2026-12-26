@@ -5,7 +5,7 @@
  */
 import { TextEncoder } from 'node:util';
 
-import { append, saved, type SavedSet } from '../primordials.js';
+import { saved, type SavedSet } from '../primordials.js';
 import { BOOL, FLOAT, INT, Issue, LongText, STRING_LIMIT } from './values.js';
 
 const MAGIC = [0x53, 0x4f, 0x43, 0x32];
@@ -493,6 +493,9 @@ const batchTraces = new Writer(256);
 const batchBody = new Writer(256);
 const batchFramed = new Writer(64 * 1024);
 
+/** By position: an array, or an object without a prototype, where a plain write runs no setter of the app's. */
+export type Records = Readonly<Record<number, BatchRecord>>;
+
 /**
  * Builds a format 2 batch from the first records that fit, in order. `wallBase` converts
  * monotonic nanoseconds to Unix nanoseconds. `random` contains the batch seed, then
@@ -503,7 +506,7 @@ export function encodeBatch(
   sequence: number,
   random: Uint8Array,
   wallBase: bigint,
-  records: readonly BatchRecord[],
+  records: Records,
   count: number,
   trailerCounts: Trailer
 ): { bytes: Uint8Array; taken: number; carried: number } | null {
@@ -523,8 +526,6 @@ export function encodeBatch(
   const eventIdScratch = (): Uint8Array => (eventIds ??= new saved.Uint8Array(24));
   const slots = { __proto__: null } as unknown as Record<string, number>;
   const traceRefs = { __proto__: null } as unknown as Record<string, number>;
-  const added: string[] = [];
-  const addedTraces: string[] = [];
   let entryCount = 0;
   let traceCount = 0;
   const slot = (entry: Entry): number => {
@@ -533,15 +534,14 @@ export function encodeBatch(
     if (entryCount >= MAX_DEFINITIONS) throw FULL;
     writeEntry(entries, entry);
     slots[entry.key] = entryCount;
-    append(added, entry.key);
     return entryCount++;
   };
-  const traceRef = (key: string, bytes: Uint8Array, offset: number): number => {
-    const known = traceRefs[key];
+  const traceRef = (key: string | null, bytes: Uint8Array, offset: number): number => {
+    const known = key === null ? undefined : traceRefs[key];
     if (known !== undefined) return known;
     traces.rawAt(bytes, offset, 16);
-    traceRefs[key] = ++traceCount;
-    append(addedTraces, key);
+    traceCount++;
+    if (key !== null) traceRefs[key] = traceCount;
     return traceCount;
   };
   let taken = 0;
@@ -553,15 +553,11 @@ export function encodeBatch(
     const entryCountBefore = entryCount;
     const tracesBefore = traces.n;
     const traceCountBefore = traceCount;
-    const addedFrom = added.length;
-    const addedTracesFrom = addedTraces.length;
     body.reset();
     let kind: number;
     try {
-      kind = writeRecord(body, record, slot, traceRef, baseRel, baseUnix, random, SEED_BYTES + spans * SPAN_RANDOM_BYTES, taken, eventIdScratch);
+      kind = writeRecord(body, record, slot, traceRef, baseRel, baseUnix, random, SEED_BYTES + spans * SPAN_RANDOM_BYTES, eventIdScratch);
     } catch (error) {
-      for (let i = addedFrom; i < added.length; i++) delete slots[added[i]];
-      for (let i = addedTracesFrom; i < addedTraces.length; i++) delete traceRefs[addedTraces[i]];
       entries.n = entriesBefore;
       entryCount = entryCountBefore;
       traces.n = tracesBefore;
@@ -572,8 +568,6 @@ export function encodeBatch(
     }
     const size = top.n + MAX_TRAILER_BYTES + 3 + entries.n + 3 + traces.n + 3 + framed.n + 1 + 3 + body.n;
     if (size > MAX_BATCH_BYTES) {
-      for (let i = addedFrom; i < added.length; i++) delete slots[added[i]];
-      for (let i = addedTracesFrom; i < addedTraces.length; i++) delete traceRefs[addedTraces[i]];
       entries.n = entriesBefore;
       entryCount = entryCountBefore;
       traces.n = tracesBefore;
@@ -647,12 +641,12 @@ function writeRecord(
   out: Writer,
   record: BatchRecord,
   slot: (entry: Entry) => number,
-  traceRef: (key: string, bytes: Uint8Array, offset: number) => number,
+  /** The trace's number in the batch. Without a key, no other record is of that trace. */
+  traceRef: (key: string | null, bytes: Uint8Array, offset: number) => number,
   baseRel: number,
   baseUnix: bigint,
   random: Uint8Array,
   ids: number,
-  index: number,
   eventIdScratch: () => Uint8Array
 ): number {
   if (record instanceof EventRecord) {
@@ -685,7 +679,7 @@ function writeRecord(
     const trace = record.traceId === null ? null : hexBytes(record.traceId, 16);
     const parent = trace === null ? null : hexBytes(record.parentSpanId, 8);
     if (record.ids === null) {
-      if (trace === null || parent === null) out.varint(traceRef('\u0000' + index, random, ids + 8));
+      if (trace === null || parent === null) out.varint(traceRef(null, random, ids + 8));
       else out.varint(traceRef(record.traceId as string, trace, 0));
       out.rawAt(random, ids, 8);
     } else {

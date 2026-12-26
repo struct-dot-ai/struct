@@ -25,7 +25,7 @@ import {
   Writer,
 } from './core/codec.js';
 import { RING_BYTES } from '../worker-threads.js';
-import { type Block, COUNT_ROWS, MESSAGE_HEAD_BYTES, MODULE, SPARE_BYTES } from './worker-memory.js';
+import { type Block, COUNT_ROWS, FILLING, MESSAGE_HEAD_BYTES, MODULE, SPARE_BYTES } from './worker-memory.js';
 import { MetricWriter } from './worker-metrics.js';
 
 const ENTRY = 0;
@@ -57,7 +57,7 @@ export class RecordWriter implements PassOn {
   private readonly rows = { __proto__: null } as unknown as Record<string, number | undefined>;
   private rowCount = UNNAMED + 1;
 
-  /** `onFull`: called with each record while more than half of the block waits to be read. */
+  /** `onFull`: called with each record and measurement while the block is fuller than `FILLING`. */
   constructor(private readonly block: Block, private readonly onFull?: () => void) {
     this.metrics = new MetricWriter(block);
   }
@@ -69,7 +69,7 @@ export class RecordWriter implements PassOn {
       if (record instanceof SpanRecord) this.span(record);
       else this.event(record);
       const sent = this.send(SPARE_BYTES);
-      if (this.block.pending() > RING_BYTES / 2) this.onFull?.();
+      if (this.block.fuller(FILLING)) this.onFull?.();
       if (sent) return;
       reason = this.out.n > RING_BYTES - SPARE_BYTES ? 'record_too_large' : 'queue_full';
     } catch (error) {
@@ -81,7 +81,7 @@ export class RecordWriter implements PassOn {
   /** Adds a measurement to its series, or counts it as lost. */
   measure(action: MetricAction, amount: number | bigint, fields: readonly unknown[], at: number): void {
     const added = this.metrics.add(action, amount, fields, at);
-    if (this.block.filling) this.onFull?.();
+    if (this.block.fuller(FILLING)) this.onFull?.();
     if (!added) this.lose(action.entry, 'queue_full');
   }
 
@@ -152,8 +152,8 @@ export class RecordWriter implements PassOn {
   }
 
   private span(record: SpanRecord): void {
-    const entries: number[] = [];
-    for (let i = 0; i < record.contributions.length; i++) append(entries, this.entry(record.contributions[i].entry));
+    const entries = { __proto__: null } as unknown as Record<number, number>, { length } = record.contributions;
+    for (let i = 0; i < length; i++) entries[i] = this.entry(record.contributions[i].entry);
     const out = this.begin(SPAN);
     out.text(record.traceId ?? '');
     out.text(record.parentSpanId ?? '');
@@ -168,9 +168,9 @@ export class RecordWriter implements PassOn {
     const named = record.ids !== null && record.ids.span !== null;
     out.u8(named ? 1 : 0);
     if (named) this.ids(record.ids as SharedSpanIds);
-    out.varint(entries.length);
+    out.varint(length);
     const part = this.part;
-    for (let i = 0; i < entries.length; i++) {
+    for (let i = 0; i < length; i++) {
       const contribution = record.contributions[i];
       out.varint(entries[i]);
       out.u8(contribution.completion);
@@ -254,13 +254,14 @@ export class RecordReader {
   constructor(readonly block: Block, private readonly defined = nothingDefined()) {}
 
   /**
-   * Takes what the worker wrote, up to `end` if given, in order, while `target` has room. True when
-   * nothing of that is left. A message that can't be read is counted as `decode_failed`; past one with
-   * an impossible length, where the next starts is unknown, so the rest goes with it.
+   * Takes about the next `most` messages of those the worker wrote up to `end`, in order, while `target`
+   * has room. True when none of those up to `end` is left. A message that can't be read is counted as
+   * `decode_failed`; past one with an impossible length, where the next starts is unknown, so the rest
+   * goes with it.
    */
-  read(target: RecordTarget, end?: number): boolean {
+  read(target: RecordTarget, end = this.block.written, most = Infinity): boolean {
     const { rows } = this.defined;
-    const from = new Reader(this.block.unread(end));
+    const from = new Reader(this.block.unread(end, most));
     const length = viewLength(from.bytes);
     let at = 0;
     while (at < length && target.hasRoom()) {
@@ -282,7 +283,7 @@ export class RecordReader {
       const count = this.block.takeCount(row);
       if (count !== 0) rows[row](target, count);
     }
-    return at === length;
+    return this.block.pending(end) === 0;
   }
 
   private message(from: Reader, kind: number, charge: number, target: RecordTarget): void {
@@ -336,13 +337,15 @@ export class RecordReader {
     const completion = from.u8(), status = from.u8();
     const message = from.text(), traceState = from.text();
     const ids = from.u8() === 1 ? from.ids() : null;
-    const contributions: EncodedContribution[] = [];
-    for (let left = from.varint(); left > 0; left--) {
-      const entry = this.entry(from), ended = from.u8();
-      const links = from.encoded(from.varint()), values = from.encoded(from.varint());
-      append(contributions, { entry, completion: ended, values, links });
-    }
+    const count = from.varint(), contributions = [this.contribution(from)];
+    for (let i = 1; i < count; i++) append(contributions, this.contribution(from));
     return new SpanRecord(traceId, parentSpanId, flags, start, duration, completion, status, message, contributions, ids, traceState);
+  }
+
+  private contribution(from: Reader): EncodedContribution {
+    const entry = this.entry(from), completion = from.u8();
+    const links = from.encoded(from.varint()), values = from.encoded(from.varint());
+    return { entry, completion, values, links };
   }
 }
 

@@ -8,14 +8,16 @@ import type { Drained, Entry, EventRecord, SpanRecord } from './core/codec.js';
 import type { Core } from './core/core.js';
 import type { Redaction } from './core/redaction.js';
 import type { Freshness } from './freshness.js';
-import { append, chain, removeAt, saved, SavedSet, toJson } from './primordials.js';
+import { append, chain, removeAt, saved, SavedSet, startTimer, toJson } from './primordials.js';
 import type { Package } from './runtime.js';
-import { type Block, targetHash, WorkerMemory } from './worker-memory.js';
+import { type Block, FILLING, LATE, targetHash, WorkerMemory } from './worker-memory.js';
 import { type Measured, type MetricTarget, readMetrics } from './worker-metrics.js';
 import { nothingDefined, readModule, RecordReader, type RecordTarget, type WorkerModule } from './worker-records.js';
 
 /** Parts of modules kept from worker threads, of up to 256 functions each. */
 const MAX_LISTINGS = 20_000;
+/** How long a worker's call waits while the queue has no room. Otherwise each record would wake the main thread for nothing. */
+const FULL_QUEUE_PAUSE_MS = 100;
 const encoder = new TextEncoder();
 
 /** How far each block had been written at one moment, and by which thread. */
@@ -38,6 +40,13 @@ export class Workers implements RecordTarget, MetricTarget {
   /** Blocks whose worker ended, once `read` took all its messages. */
   private emptied: Block[] = [];
   private everything = false;
+  /** How many more records, then series, the current reading takes. */
+  private left = 0;
+  /** How many more blocks' measurements the last tick asked for, and which of them is next. */
+  private due = 0;
+  private next = 0;
+  /** Whether the last reading left something that the queue has room for. */
+  more = false;
   private capturing = false;
   private closed = false;
 
@@ -58,10 +67,15 @@ export class Workers implements RecordTarget, MetricTarget {
     const call = this.memory.called();
     if (call === undefined) return;
     void chain(call as Promise<unknown>, () => {
-      if (this.closed) return;
-      this.listen();
-      this.onCall();
+      if (this.core.hasRoom) this.answer();
+      else startTimer(() => this.answer(), FULL_QUEUE_PAUSE_MS);
     });
+  }
+
+  private answer(): void {
+    if (this.closed) return;
+    this.listen();
+    this.onCall();
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -106,9 +120,17 @@ export class Workers implements RecordTarget, MetricTarget {
     return coverage;
   }
 
-  /** Takes the messages there are while the queue has room, or `everything`. */
-  read(everything = false): void {
+  /** Whether a worker may run out of room before the main thread comes again, as late as it did this time. */
+  get late(): boolean {
+    for (let i = 0; i < this.memory.size; i++) if (this.memory.block(i).fuller(LATE)) return true;
+    return false;
+  }
+
+  /** Takes messages while the queue has room, or `everything`: all that a flush waits for, then about `most` others. */
+  read(most: number, everything = false): void {
     this.everything = everything;
+    this.left = Infinity;
+    this.more = false;
     this.emptied = [];
     const { flushes } = this;
     while (flushes.length > 0) {
@@ -116,7 +138,8 @@ export class Workers implements RecordTarget, MetricTarget {
       flushes[0].coverage.covers = this.core.mark();
       removeAt(flushes, 0);
     }
-    this.readTo();
+    this.left = most;
+    this.more = !this.readTo() && this.core.hasRoom;
   }
 
   /** Reads block by block, up to `limit` if given. True when nothing of that is left. */
@@ -129,40 +152,60 @@ export class Workers implements RecordTarget, MetricTarget {
       if (owner === 0 || (limit !== undefined && limit[at].owner !== owner)) continue;
       // Asked before reading: all that an ended worker wrote is there.
       const ended = block.ended;
-      if (!new RecordReader(block, readers[owner] ??= nothingDefined()).read(this, limit?.[at].end)) {
-        if (empty) this.first = at;
+      if (!new RecordReader(block, readers[owner] ??= nothingDefined()).read(this, limit?.[at].end, this.left)) {
+        if (empty) this.first = (at + 1) % size;
         empty = false;
       } else if (ended && limit === undefined) append(this.emptied, block);
     }
     return empty;
   }
 
+  /** Has the next readings go through all that workers measured, not only where little room is left. */
+  askMetrics(): void {
+    this.due = this.memory.size;
+  }
+
   /**
-   * Adds what workers measured to the core's metrics: `all` of it, or only from those that ended or
-   * have little room left. What a worker measured waits until the core has those metrics.
-   * Then frees the blocks of workers that ended and left nothing.
+   * Adds what workers measured to the core's metrics: about `most` series, a whole block's at a time.
+   * What a worker measured waits until the core has those metrics. Also frees the blocks of workers
+   * that ended and left nothing.
    */
-  readMetrics(all: boolean): void {
+  readMetrics(most: number): void {
     const { memory, emptied } = this, { readers } = this.threads;
     const size = memory.size;
-    for (let i = 0; i < size; i++) {
-      const block = memory.block(i);
-      if (readers[block.owner] !== undefined && (all || block.ended || block.filling)) readMetrics(block, this);
-    }
+    if (most === Infinity) this.due = size;
+    this.left = most;
     this.emptied = [];
+    for (let i = 0; i < size; i++) if (memory.block(i).fuller(FILLING) && !this.readBlock(memory.block(i))) return;
     for (let i = 0; i < emptied.length; i++) {
+      if (!this.readBlock(emptied[i])) return;
       delete readers[emptied[i].owner];
       emptied[i].free();
     }
+    // Goes on where the last reading stopped, so that no block waits for others that fill up again meanwhile.
+    for (; this.due > 0; this.due--) {
+      if (!this.readBlock(memory.block(this.next))) return;
+      this.next = (this.next + 1) % size;
+    }
+  }
+
+  /** False, for a later reading, when this one took as much as it was to. */
+  private readBlock(block: Block): boolean {
+    if (this.left <= 0) {
+      this.more = true;
+      return false;
+    }
+    if (this.threads.readers[block.owner] !== undefined) readMetrics(block, this);
+    return true;
   }
 
   /**
    * Whether the core has every metric in `measured`, or won't hear of more functions from this worker: it
    * has none left to tell of, or ended before it got to that, or this is the last reading before the app stops.
    */
-  knows(block: Block, measured: readonly Measured[]): boolean {
+  knows(block: Block, measured: Readonly<Record<number, Measured>>, count: number): boolean {
     if (this.everything || this.threads.readers[block.owner]!.modules >= block.modules || (block.ended && block.pending() === 0)) return true;
-    for (let i = 0; i < measured.length; i++) if (!this.core.hasMetric(measured[i].metric)) return false;
+    for (let i = 0; i < count; i++) if (!this.core.hasMetric(measured[i].metric)) return false;
     return true;
   }
 
@@ -171,6 +214,7 @@ export class Workers implements RecordTarget, MetricTarget {
   }
 
   offer(record: EventRecord | SpanRecord, bytes: number): void {
+    this.left--;
     this.core.offer(record, bytes);
   }
 
@@ -183,6 +227,7 @@ export class Workers implements RecordTarget, MetricTarget {
   }
 
   measure(measured: Measured): void {
+    this.left--;
     this.core.measureWorkers(measured);
   }
 

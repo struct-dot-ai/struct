@@ -8,7 +8,7 @@
  * batch carries them. A measurement copies all of the cell's numbers at once, so a worker that is
  * terminated never leaves half of one behind.
  */
-import { append, saved, slice, utf8, viewLength } from './primordials.js';
+import { saved, slice, utf8, viewLength } from './primordials.js';
 import { Encoded, fields as writeFields, Writer } from './core/codec.js';
 import { GAUGE, HISTOGRAM, type MetricAction, metricKey, seriesAttributes } from './core/core.js';
 import { Exponential, MAX_SIZE } from './core/histogram.js';
@@ -216,7 +216,7 @@ export interface MeasuredHistogram {
 /** What the main thread does with it. */
 export interface MetricTarget {
   /** Whether it has every metric in `measured`, or will never have more of them. If not, that waits for a later reading. */
-  knows(block: Block, measured: readonly Measured[]): boolean;
+  knows(block: Block, measured: Readonly<Record<number, Measured>>, count: number): boolean;
   measure(measured: Measured): void;
   refuse(reason: string, count: number, id: Uint8Array | undefined): void;
 }
@@ -225,19 +225,20 @@ export interface MetricTarget {
 export function readMetrics(block: Block, target: MetricTarget): void {
   const last = block.table;
   for (let table = block.fullTable(); table !== undefined; table = block.fullTable()) {
-    const numbers = block.doubles(table), bytes = block.bytes(table), used = block.used(table), measured: Measured[] = [];
-    let at = 0;
+    const numbers = block.doubles(table), bytes = block.bytes(table), used = block.used(table);
+    const measured = { __proto__: null } as unknown as Record<number, Measured>;
+    let at = 0, count = 0;
     for (let size = 0; at < used; at += size) {
       size = numbers[at + SIZE];
       if (!(size >= NUMBERS && size <= used - at)) break;
-      append(measured, readCell(numbers, bytes, at));
+      measured[count++] = readCell(numbers, bytes, at);
     }
     // Asked only now that the worker adds to the other table. Before, it could still load a function and measure there.
-    if (!target.knows(block, measured)) return;
+    if (!target.knows(block, measured, count)) return;
     // First, so an error below never has the same measurements read twice. The worker adds here again only after a later call.
     block.clearTable(table);
     if (at < used) target.refuse('decode_failed', 1, undefined);
-    for (let i = 0; i < measured.length; i++) target.measure(measured[i]);
+    for (let i = 0; i < count; i++) target.measure(measured[i]);
     // A worker that has ended may have left both.
     if (table === last && !block.ended) return;
   }
