@@ -25,6 +25,7 @@ import {
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -352,6 +353,96 @@ describe('the source-map cases of the post-build command', () => {
   });
 });
 
+describe('a transform thread without work', () => {
+  write('idle/package.json', JSON.stringify({ name: '@acme/idle' }));
+  // One module gets guards, the other a diagnostic.
+  const modules = [
+    write('idle/src/mod.mjs', 'export function add(a, b) { return a + b; }\n'),
+    write('idle/src/sloppy.cjs', 'function loose(a) { return a; }\nmodule.exports = { loose };\n'),
+  ].map((file) => request(file, path.join(root, 'idle')));
+  const expected = modules.map((req) => {
+    const events: TransformEvent[] = [];
+    const code = transformLoadedSource(req, {
+      unchangedFile: (f, reason, detail) => events.push(['unchanged', f, reason, detail]),
+      unguardedModule: (id, f, skipped) => events.push(['unguarded', id, f, [...skipped]]),
+    });
+    return { code, events };
+  });
+  const built = (name: string) =>
+    pathToFileURL(path.join(packageDir, 'dist/esm/observations', name)).href;
+  const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+  /** The real entry, logging when it starts and when it ends. Ending takes it a second. */
+  function logged(name: string) {
+    const log = write(`idle/${name}.log`, '');
+    const entry = write(
+      `idle/${name}.mjs`,
+      `import { appendFileSync } from 'node:fs';
+const log = (line) => appendFileSync(${JSON.stringify(log)}, line + '\\n');
+process.on('exit', () => {
+  log('end');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+});
+log('start');
+await import(${JSON.stringify(built('transform-thread-entry.js'))});
+`
+    );
+    return { entry, lines: () => readFileSync(log, 'utf8').split('\n').filter(Boolean) };
+  }
+
+  it('ends though the thread that started it is blocked, and a new one takes the next module', async () => {
+    const { entry, lines } = logged('blocked');
+    const gate = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(
+      `const { parentPort, workerData } = require('node:worker_threads');
+import(workerData.module).then(({ createTransformThread }) => {
+  const thread = createTransformThread({ entry: workerData.entry, idleMs: 200 });
+  const load = () => parentPort.postMessage(workerData.modules.map((req) => thread.transform(req)));
+  load();
+  Atomics.wait(workerData.gate, 0, 0);
+  load();
+});`,
+      { eval: true, workerData: { module: built('transform-thread.js'), entry, modules, gate } }
+    );
+    const replies: unknown[] = [];
+    worker.on('message', (reply) => replies.push(reply));
+    try {
+      await vi.waitFor(() => expect(lines()).toEqual(['start', 'end']), 5_000);
+      expect(replies).toEqual([expected]);
+      Atomics.store(gate, 0, 1);
+      Atomics.notify(gate, 0);
+      await vi.waitFor(() => expect(replies).toEqual([expected, expected]), 4_000);
+    } finally {
+      await worker.terminate();
+    }
+  });
+
+  it('leaves a module that comes in as it ends to a new thread', () => {
+    const { entry, lines } = logged('ending');
+    const thread = createTransformThread({ entry, idleMs: 200 });
+    expect(modules.map((req) => thread.transform(req))).toEqual(expected);
+    for (let i = 0; i < 500 && lines().length < 2; i++) pause(10);
+    expect(lines()).toEqual(['start', 'end']);
+    expect(modules.map((req) => thread.transform(req))).toEqual(expected);
+    expect(lines().slice(0, 3)).toEqual(['start', 'end', 'start']);
+  });
+
+  it('stays for a module that comes in just before it would end', async () => {
+    const { entry, lines } = logged('claimed');
+    const thread = createTransformThread({ entry, idleMs: 200 });
+    // The thread's idle time passes while the hook still copies a module into its message.
+    const slow = modules.map((req) => ({
+      ...req,
+      get text() {
+        pause(400);
+        return req.text;
+      },
+    }));
+    expect(slow.map((req) => thread.transform(req))).toEqual(expected);
+    await vi.waitFor(() => expect(lines()).toEqual(['start', 'end']), 5_000);
+  });
+});
+
 describe('when the transform thread cannot be used', () => {
   const fallbackRoot = path.join(root, 'fallback');
   const file = write('fallback/src/mod.mjs', 'export function add(a, b) { return a + b; }\n');
@@ -365,10 +456,11 @@ describe('when the transform thread cannot be used', () => {
       `import { workerData } from 'node:worker_threads';
 import { appendFileSync } from 'node:fs';
 appendFileSync(${JSON.stringify(starts)}, ${JSON.stringify(`${name}\n`)});
-const { port, signal } = workerData;
+const { port, signal, idleMs } = workerData;
 const wake = () => { Atomics.add(signal, 0, 1); Atomics.notify(signal, 0); };
 process.on('exit', () => { Atomics.store(signal, 1, 1); wake(); });
-port.on('message', ({ id }) => { ${onMessage} });
+const idle = setTimeout(() => { if (Atomics.compareExchange(signal, 2, 1, 2) === 1) port.close(); }, idleMs);
+port.on('message', ({ id }) => { Atomics.store(signal, 2, 1); idle.refresh(); ${onMessage} });
 `
     );
   const echo = fake('echo', "port.postMessage({ id, code: 'echo', events: [] }); wake();");
