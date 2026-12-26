@@ -84,7 +84,9 @@ those tasks, and from what they start, are the application's too.
 
 LangChain doesn't report the end of a call that a callback refused or, before 1.9.2, was cancelled. It
 is over once the application lets go of its error, unless a tracer keeps a refused one's ID, as LangSmith's
-does. Struct looks at the last 100 open calls at most, so these don't slow down later calls.
+does. Struct looks at the last 100 open calls at most, so these don't slow down later calls. A request of
+an older one can then count as the application's, unless the stack shows whose it is. On Python 3.11, with
+150 streams in one task, read newest first, and two requests per answer, 49 calls count twice.
 
 An async call to a text-only model can also have a provider span, the only one with its tokens.
 
@@ -616,17 +618,15 @@ is a call of its own, on the package's span. The application's other exporters r
 
 If the `chat` span ends first, the package's span keeps the labels for the input and output tokens that
 the `chat` span's counts leave out, and gets its session. If the `chat` span has some of them, the request
-is two counted calls. If it has all, cached tokens that it leaves out or a later failure aren't counted.
+is two counted calls. If it has all, cached tokens that it leaves out or a later failure aren't counted. A
+span that nothing ends goes out as it is once the application drops it, or at shutdown if its other span
+was sent. A call isn't counted if the process is killed between the two ends or the second span ends
+during the shutdown. A span whose pairing fails goes out unchanged.
 
-A framework's `chat` span covers only the requests that the framework makes, not the application's own
-between the pieces of a stream. A call that no `chat` span covers keeps the package's span as it is.
-Calls through Google ADK or Strands Agents, which don't tell Struct about their own span, still count
-twice. So do those of a custom LangChain model that doesn't name its model. Each prompt of a LangChain
-batch gets its own request's token counts, or LangChain's if nothing shows which prompt a request is for.
-
-Neither span waits for the other. One that nothing ends goes out as it is once the application drops it,
-or at shutdown if its other span was sent. A call isn't counted if the process is killed between the two
-ends or the second span ends during the shutdown. A span whose pairing fails goes out unchanged.
+A framework's `chat` span covers only the requests that the framework itself makes. A call that no
+`chat` span covers keeps the package's span as it is. Each prompt of a LangChain batch gets its own
+request's token counts, or LangChain's if nothing shows which prompt a request is for. Calls through
+Google ADK, Strands Agents or a custom LangChain model that doesn't name its model still count twice.
 
 See the test `test_every_form_of_call_counts_once`.
 
