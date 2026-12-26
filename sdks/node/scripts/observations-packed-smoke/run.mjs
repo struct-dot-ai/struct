@@ -14,8 +14,8 @@
 //   named Worker, keeps the internal class's method guarded as Worker.prototype.run and guards
 //   the exported one as default.prototype.run: each Observation delivers one event; the same holds
 //   when the other Worker is a class exported inside the exported class's superclass expression;
-// - a worker thread that loads a guarded module and calls `struct.init()` gets no runtime: its
-//   function returns as written, its guards stay dormant, it sends no configuration request or
+// - a worker thread that loads the same module and calls `struct.init()` gets no guards and no
+//   runtime: its function stays and returns as written, it sends no configuration request or
 //   batch, and the main thread keeps polling and capturing after the worker exits;
 // - `struct.flush()` and `struct.shutdown()` deliver the rest, and shutdown leaves every guard
 //   slot dormant and polling stopped.
@@ -130,7 +130,7 @@ const tarball = join(work, JSON.parse(execFileSync("npm", ["pack", "--ignore-scr
 }))[0].filename);
 mkdirSync(join(app, "src"), { recursive: true });
 writeFileSync(join(app, "package.json"), JSON.stringify({ name: PACKAGE, version: "0.0.0", private: true, type: "module" }));
-// A worker thread (it inherits the --import preload, so its own copy of planner.mjs is guarded).
+// A worker thread. It inherits the --import preload, which guards files on the main thread only.
 writeFileSync(
   join(app, "worker.mjs"),
   `
@@ -284,8 +284,8 @@ const mainPolls = configRequests.filter((r) => r.service === SERVICE);
 const checks = {
   "child exited 0": out.status === 0,
   "worker's function returned as written": workerResult?.value?.total === 8,
-  "worker's module is guarded (the preload runs in workers)": workerResult?.guarded === true,
-  "worker got no runtime and its guards stayed dormant": workerResult?.owner === false && Array.isArray(workerResult?.slots) && workerResult.slots.length > 0 && workerResult.slots.every((slot) => slot === 0),
+  "worker's module stays as written (the preload guards the main thread only)": workerResult?.guarded === false,
+  "worker got no runtime and no guards": workerResult?.owner === false && workerResult?.slots?.length === 0,
   "no configuration request from the worker": requests.every((r) => r.service !== "smoke-worker"),
   "no batch from the worker": !decoded.events.some((e) => e.event === "smoke.plan.result" && e.fields["smoke.total"]?.int === "8"),
   "main thread polls after the worker exits": mainPolls.some((r) => r.at > workerDoneAt && r.at <= shutdownAt),
