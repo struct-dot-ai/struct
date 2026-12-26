@@ -1,4 +1,7 @@
+import { setImmediate } from "node:timers";
+
 import { reportSuppressed, safe, type InternalLogger } from "./core.js";
+import { getGlobalState } from "./global-state.js";
 
 /** How a provider call ended. Exactly one of these runs, once. */
 export interface AnswerObserver {
@@ -25,6 +28,9 @@ interface ProviderPromise extends PromiseLike<unknown> {
   _thenUnwrap?: Method;
 }
 
+/** Methods that some versions of the packages put on the promise itself, and not on its class. */
+const OWN_METHODS = new Set(["parseResponse", "asResponse", "withResponse", "_thenUnwrap"]);
+
 /**
  * Tell `observer` how a provider call ended, and leave a raw response to the app.
  *
@@ -36,12 +42,17 @@ interface ProviderPromise extends PromiseLike<unknown> {
  *
  * Struct never calls `.asResponse()` itself: newer packages take that to mean the app has the
  * response, and stop retrying a body that was cut off.
+ *
+ * Node reports a failed call that nobody handles, and by default that stops the app. Struct's own
+ * handler hides such a failure from Node, so Struct then warns about it. `call` is what the app's
+ * developer knows the call as; without it, Struct doesn't warn.
  */
 export function observeAnswer(
   answer: unknown,
   observer: AnswerObserver,
   site: string,
-  logger: InternalLogger
+  logger: InternalLogger,
+  call?: string
 ): void {
   // Cleared once the call has ended: the app may keep the promise, and the methods replaced below
   // would keep the finished record in memory with it.
@@ -73,10 +84,20 @@ export function observeAnswer(
 
   let asked = false; // for the parsed answer, by the app or by Struct
   let rawTaken = false;
+  // Whether anyone but Struct has the promise of the request, and so gets its failure.
+  let taken = false;
+  const take = (): void => void (taken = true);
   let latest: ProviderPromise; // what the app holds: `responses.parse()` makes a second promise
   const watch = (promise: ProviderPromise): void => {
     latest = promise;
-    const { parse, asResponse, _thenUnwrap: unwrap } = promise;
+    const { responsePromise, parse, asResponse, _thenUnwrap: unwrap } = promise;
+    const isUnknown = ([key, value]: [string, unknown]) => typeof value === "function" && !OWN_METHODS.has(key);
+    if (Object.entries(promise).some(isUnknown)) take();
+    Object.defineProperty(promise, "responsePromise", {
+      configurable: true,
+      get: () => (take(), responsePromise),
+      set: (value) => replace(promise, "responsePromise", value),
+    });
     replace(promise, "parse", function (this: unknown, ...args) {
       if (asked || !waiting) return Reflect.apply(parse, this, args);
       asked = true; // even if `parse` throws, so that Struct doesn't ask again
@@ -92,6 +113,7 @@ export function observeAnswer(
     });
     replace(promise, "asResponse", function (this: unknown, ...args) {
       rawTaken = true;
+      take();
       return Reflect.apply(asResponse, this, args);
     });
     if (typeof unwrap !== "function") return;
@@ -101,9 +123,13 @@ export function observeAnswer(
         settle((told) => told.parsed(value));
         return (transform as Method)(value, ...more);
       };
+      const before = taken;
       const next = Reflect.apply(unwrap, this, [see, ...rest]);
       attempt(() => {
-        if (isProviderPromise(next)) watch(next);
+        if (!isProviderPromise(next)) return take();
+        taken = before; // the package has only passed it on to `next`
+        call = call?.replace("create()", "parse()");
+        watch(next);
       });
       return next;
     });
@@ -125,15 +151,43 @@ export function observeAnswer(
     if (typeof (answer as Partial<PromiseLike<unknown>> | undefined)?.then !== "function") {
       settle((told) => told.parsed(answer)); // a synchronous or mocked call
     } else if (isProviderPromise(answer)) {
+      const { responsePromise } = answer;
       watch(answer);
-      answer.responsePromise.then(
+      responsePromise.then(
         () => attempt(arrived),
-        (err) => settle((told) => told.failed(err))
+        (err) => {
+          settle((told) => told.failed(err));
+          // Like Node, look only once the app's own code has had its turn.
+          setImmediate(() => taken || warnUnhandled(call, err, CATCH_IT, logger));
+        }
       );
     } else {
       listen(answer as PromiseLike<unknown>); // an ordinary promise: listening reads nothing
     }
   });
+}
+
+const CATCH_IT = "Add a catch() to the call, or wait for calls that run at the same time with Promise.all().";
+
+/**
+ * Warn about a failure that nothing handled and Struct hides from Node, once in a process for each
+ * kind of `call`. The provider's message can repeat what a user typed, so it stays out.
+ */
+export function warnUnhandled(call: string | undefined, err: unknown, advice: string, logger: InternalLogger): void {
+  try {
+    const warned = (getGlobalState().unhandledCallsLogged ??= new Set());
+    if (!call || warned.has(call)) return;
+    warned.add(call);
+    const kind = err instanceof Error ? err.constructor.name : typeof err;
+    const status = (err as { status?: unknown } | undefined)?.status;
+    logger.warn(
+      `${call} failed (${typeof status === "number" ? `${kind}, HTTP ${status}` : kind}), and nothing was handling the failure when it happened. ` +
+        `A later version of Struct will pass such failures on to Node, which by default stops the app. ${advice} ` +
+        "Struct prints this once for each kind of call."
+    );
+  } catch {
+    // The app's console can throw, and that must not reach the call.
+  }
 }
 
 function isProviderPromise(value: unknown): value is ProviderPromise {
@@ -145,6 +199,6 @@ function isProviderPromise(value: unknown): value is ProviderPromise {
   );
 }
 
-function replace(promise: ProviderPromise, method: string, value: Method): void {
-  Object.defineProperty(promise, method, { value, configurable: true, writable: true });
+function replace(promise: ProviderPromise, property: string, value: Method | PromiseLike<unknown>): void {
+  Object.defineProperty(promise, property, { value, configurable: true, writable: true });
 }
