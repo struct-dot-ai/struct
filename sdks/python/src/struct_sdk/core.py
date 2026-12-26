@@ -308,8 +308,7 @@ def is_genai_suppressed() -> bool:
 
 
 def genai_owner() -> Any:
-    """What owns the provider call being made, as ``suppress_genai_token`` was told. It is false
-    for a call that the app makes itself."""
+    """What owns the provider call being made, as ``suppress_genai_token`` was told. False for the app's own."""
     owner: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
     try:
         return owner() if callable(owner) else owner

@@ -52,41 +52,40 @@ class _Call:
         self.one_request = _scope(chat) == "struct-sdk-anthropic"
         self.failed_try = False
         self.last_end: Optional[int] = None
-        self.ended: dict[int, tuple[dict[str, int], Any]] = {}  # the counts of each span, and an answer's failure
+        self.ended: dict[int, tuple[dict[str, int], Any]] = {}  # the counts of each span, and the chat span's or an answer's failure
 
     def __reduce__(self) -> Any:
         return str, ()  # an app can pickle a span's context for a process without Struct
 
     def chat_ended(self, chat: ReadableSpan) -> ReadableSpan:
-        own, failed = {key: count for key, count in _counts(chat).items() if count}, chat.status.status_code is StatusCode.ERROR
-        self.ended.setdefault(_CHAT, (own, None))
+        own, failure = {key: count for key, count in _counts(chat).items() if count}, _failure(chat)
+        self.ended.setdefault(_CHAT, (own, failure))
         answers = self._before(_CHAT)
         if not answers:
             # After a failed try it has another model's answer, or the last failure again.
-            return chat if (not failed if self.failed_try else own) else _uncounted(chat)
-        attributes = {**(chat.attributes or {}), **self._total(answers)}
-        failure = self.ended[answers[-1]][1]
-        if failure is None or failed:
-            return _with(chat, attributes)
-        return _with(chat, {**attributes, "error.type": failure[0]}, failure[1])
+            return chat if (not failure if self.failed_try else own) else _uncounted(chat)
+        return _with(chat, {**(chat.attributes or {}), **self._total(answers)}, None if failure else self.ended[answers[-1]][1])
 
     def package_ended(self, package: ReadableSpan) -> ReadableSpan:
-        span_id, counts, failure = package.context.span_id, _counts(package), None
-        failed, self.last_end = package.status.status_code is StatusCode.ERROR, package.end_time
-        if failed and "gen_ai.response.id" in (attributes := package.attributes or {}):
-            # The server cut the stream short, which the app does not see.
-            failure = attributes.get("error.type", "_OTHER"), package.status
-        elif failed and self.several_models:
+        span_id, counts, failure = package.context.span_id, _counts(package), _failure(package)
+        self.last_end = package.end_time
+        # If there was a response, the server cut the stream short, which the app does not see.
+        cut_short = failure and "gen_ai.response.id" in (package.attributes or {})
+        if failure and not cut_short and self.several_models:
             self.failed_try = True
             return self._counted(package, counts)
-        self.ended.setdefault(span_id, (counts, failure))
+        self.ended.setdefault(span_id, (counts, failure if cut_short else None))
         if _CHAT not in self.ended or _CHAT not in (earlier := self._before(span_id)):
             return _uncounted(package)  # its counts go on the chat span
         sent, total = self._total(earlier), self._total([*earlier, span_id])
         left = {key: total[key] - sent.get(key, 0) for key in counts}
         # Struct's own chat span is for one request, so its counts are this answer's.
         complete = self.one_request or not (left.get(_INPUT) or left.get(_OUTPUT))
-        return _uncounted(package) if complete and (self.ended[_CHAT][0] or earlier[0] != _CHAT) else self._counted(package, left)
+        own, chat_failure = self.ended[_CHAT]
+        if complete and (own or earlier[0] != _CHAT):
+            return _uncounted(package)
+        # The first answer after a chat span without counts stands for the whole call, with that span's failure.
+        return self._counted(package, left, None if own or failure or earlier != [_CHAT] else chat_failure)
 
     def _before(self, end: int) -> list[int]:
         return list(itertools.takewhile(lambda key: key != end, list(self.ended)))
@@ -98,9 +97,9 @@ class _Call:
         keys = set().union(own, *answers)
         return {key: max(own.get(key, 0), sum(counts.get(key, 0) for counts in answers)) for key in keys}
 
-    def _counted(self, package: ReadableSpan, counts: dict[str, int]) -> ReadableSpan:
+    def _counted(self, package: ReadableSpan, counts: dict[str, int], failure: Any = None) -> ReadableSpan:
         session = {_SESSION: self.session} if self.session else {}
-        return _with(package, {**(package.attributes or {}), **counts, **session})
+        return _with(package, {**(package.attributes or {}), **counts, **session}, failure)
 
 
 _open: dict[int, Any] = {}
@@ -214,10 +213,15 @@ def _uncounted(span: ReadableSpan) -> ReadableSpan:
     return _with(span, {k: v for k, v in attributes.items() if k not in _COUNTED_BY and not k.startswith(_USAGE)})
 
 
-def _with(span: ReadableSpan, attributes: dict[str, Any], status: Any = None) -> ReadableSpan:
+def _failure(span: ReadableSpan) -> Any:
+    """The error type and status of a failed call."""
+    return ((span.attributes or {}).get("error.type", "_OTHER"), span.status) if span.status.status_code is StatusCode.ERROR else None
+
+
+def _with(span: ReadableSpan, attributes: dict[str, Any], failure: Any = None) -> ReadableSpan:
     changed = copy.copy(span)
-    changed._attributes = attributes
-    changed._status = status or span.status
+    changed._attributes = {**attributes, "error.type": failure[0]} if failure else attributes
+    changed._status = failure[1] if failure else span.status
     return changed
 
 

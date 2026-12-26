@@ -42,7 +42,6 @@ from struct_sdk._genai_content import AG2_SCOPE
 from struct_sdk.pydantic_ai import _GuardedTracer
 
 PACKAGE = pytest.importorskip("anthropic._tracing", reason="this release makes no spans").INSTRUMENTATION_SCOPE
-
 http: Any = getattr(_base_client, "httpx2", None) or _base_client.httpx  # 2.x uses httpx2
 _Do = Callable[..., Any]
 STRUCT, MODEL = "struct-sdk-anthropic", "claude-sonnet-5"
@@ -116,9 +115,9 @@ class _Backends:
         return self.received.get_finished_spans()
 
     def counted(self) -> list[tuple[Any, ...]]:
-        """Each span that Struct counts: its scope, input tokens, output tokens, and "failed" if the call did."""
-        records = [(_scope(span), _tokens(span), span.status.status_code is StatusCode.ERROR) for span in _calls(self.struct())]
-        return [(scope, tokens.get(INPUT), tokens.get(OUTPUT), *["failed"] * failed) for scope, tokens, failed in records]
+        """Each span that Struct counts: its scope, input tokens, output tokens, and its error type if the call failed."""
+        records = [(_scope(span), span.attributes or {}, span.status.status_code is StatusCode.ERROR) for span in _calls(self.struct())]
+        return [(scope, found.get(INPUT), found.get(OUTPUT), *[found.get("error.type")] * failed) for scope, found, failed in records]
 
     def one_counted(self, by: Optional[str], tokens: dict[str, Any] = TOKENS) -> ReadableSpan:
         """The span of scope ``by``, if that is known, and the only one that Struct counts. Struct has each span
@@ -209,10 +208,7 @@ FORMS: dict[str, tuple[_Do, Optional[str]]] = {
 def test_every_form_of_call_counts_once(backends: _Backends, form: str) -> None:
     call, by = FORMS[form]
     with backends.sdk.agent(name="support", session_id="s-1"):
-        if form.startswith("async"):
-            asyncio.run(call(_client(kind=anthropic.AsyncAnthropic)))
-        else:
-            call(_client())
+        asyncio.run(call(_client(kind=anthropic.AsyncAnthropic))) if form.startswith("async") else call(_client())
     gc.collect()
     record = backends.one_counted(by, {} if "drops" in form else TOKENS).attributes or {}
     assert record["gen_ai.conversation.id"] == "s-1"
@@ -283,8 +279,11 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         (["refused", MODEL, MODEL], {INPUT: 360, OUTPUT: 7}, [], [("framework", 720, 14)]),
         (["cut-short", MODEL], {INPUT: 999, OUTPUT: "?"}, [], [("framework", 999, 7)]),
         ([MODEL, "refused"], {}, [], [("framework", 360, 7)]),
-        (["failing"], {}, [], [("framework", 360, None, "failed")]),
-        ([], {}, ["failing"], [(PACKAGE, 360, None, "failed")]),
+        (["failing"], {}, [], [("framework", 360, None, "overloaded_error")]),
+        ([], {}, ["failing"], [(PACKAGE, 360, None, "overloaded_error")]),
+        ([], {"error.type": "blocked"}, ["failing"], [(PACKAGE, 360, None, "overloaded_error")]),
+        ([], {"error.type": "blocked"}, ["5", "5"], [(PACKAGE, 5, 7, "blocked"), (PACKAGE, 5, 7)]),
+        ([], {INPUT: 20, "error.type": "blocked"}, [MODEL], [("framework", 20, None, "blocked"), (PACKAGE, 340, 7)]),
         ([], {INPUT: 0, OUTPUT: 0}, [MODEL], [(PACKAGE, 360, 7)]),
         ([], {INPUT: 20, OUTPUT: 7}, [MODEL], [("framework", 20, 7), (PACKAGE, 340, 0)]),
         ([], {INPUT: 360, OUTPUT: 1}, [MODEL], [("framework", 360, 1), (PACKAGE, 0, 6)]),
@@ -295,15 +294,13 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         (["5"], {INPUT: 365, OUTPUT: 14}, [MODEL], [("framework", 365, 14)]),
         ([MODEL], {INPUT: 360, OUTPUT: 7}, ["5", "5"], [("framework", 360, 7), *[(PACKAGE, 5, 7)] * 2]),
         # Each failed try of a fallback model counts by itself, whichever model then answers.
-        (["refused", MODEL], {**FALLBACK, INPUT: 360}, [], [(PACKAGE, None, None, "failed"), ("framework", 360, 7)]),
-        (["refused"], {**FALLBACK, INPUT: 5}, [], [(PACKAGE, None, None, "failed"), ("framework", 5, None)]),
-        (["refused"], FALLBACK, [], [(PACKAGE, None, None, "failed"), ("framework", None, None)]),
-        (["refused", "refused-too"], {**FALLBACK, "error.type": "none answered"}, [], [(PACKAGE, None, None, "failed")] * 2),
+        (["refused", MODEL], {**FALLBACK, INPUT: 360}, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", 360, 7)]),
+        (["refused"], {**FALLBACK, INPUT: 5}, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", 5, None)]),
+        (["refused"], FALLBACK, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", None, None)]),
+        (["refused", "refused-too"], {**FALLBACK, "error.type": "none answered"}, [], [(PACKAGE, None, None, "invalid_request_error")] * 2),
     ],
 )
-def test_requests_under_one_chat_span_are_one_call(
-    backends: _Backends, asks: list[str], own: dict[str, Any], late: list[str], counted: list[Any], chat_span: str
-) -> None:
+def test_requests_under_one_chat_span_are_one_call(backends: _Backends, asks: list[str], own: dict[str, Any], late: list[str], counted: list[Any], chat_span: str) -> None:
     """With all their tokens, or the framework's own count if that is larger: before 2.22.0 the package's leave
     out an attempt that a first model declined. For an answer that ends after the chat span (``late``), what that
     count leaves out is a call of its own. The call failed only if its last answer did."""
