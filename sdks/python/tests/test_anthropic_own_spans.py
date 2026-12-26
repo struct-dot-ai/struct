@@ -35,9 +35,9 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.sdk.trace.sampling import Decision, StaticSampler
 from opentelemetry.trace import StatusCode
 
-from struct_sdk import _anthropic_spans, core
+from struct_sdk import _package_spans, core
 from struct_sdk import anthropic as struct_anthropic
-from struct_sdk._anthropic_spans import _scope
+from struct_sdk._package_spans import _scope
 from struct_sdk._genai_content import AG2_SCOPE
 from struct_sdk.pydantic_ai import _GuardedTracer
 
@@ -121,7 +121,8 @@ class _Backends:
 
     def one_counted(self, by: Optional[str], tokens: dict[str, Any] = TOKENS) -> ReadableSpan:
         """The span of scope ``by``, if that is known, and the only one that Struct counts. Struct has each span
-        that the host's backend has, once, and one that doesn't count has everything except the labels."""
+        that the host's backend has, once. One that doesn't count has everything except the labels, and the one
+        that counts has them all, with the framework's names if the two differ."""
         received = {span.context.span_id: span for span in self.struct()}
         [record] = _calls(self.struct())
         assert (_scope(record), _tokens(record), len(received)) == (by or _scope(record), tokens, len(self.struct()))
@@ -131,6 +132,9 @@ class _Backends:
             if sent is not record:
                 kept = {k: v for k, v in (made.attributes or {}).items() if k not in LABELS and not k.startswith("gen_ai.usage.")}
                 assert dict(sent.attributes or {}) == kept
+                labels = {k: v for k, v in (made.attributes or {}).items() if k in LABELS}
+                assert labels.keys() <= (found := record.attributes or {}).keys()
+                assert _scope(made) == PACKAGE or labels.items() <= found.items()
         return record
 
 
@@ -214,7 +218,7 @@ def test_every_form_of_call_counts_once(backends: _Backends, form: str) -> None:
     assert record["gen_ai.conversation.id"] == "s-1"
     assert record["gen_ai.provider.name"] == ("gcp.vertex_ai" if form == "platform client" else "anthropic")
     assert len(_calls(backends.host())) == 2 - ("never" in form)  # both, as they were made
-    assert not _anthropic_spans._open  # nothing is kept
+    assert not _package_spans._open  # nothing is kept
     assert b"struct_sdk" not in pickle.dumps([span.context for span in backends.host()])  # for a process without Struct
 
 
@@ -255,11 +259,13 @@ def test_a_stream_that_fails_partway_is_one_failed_call(backends: _Backends, ans
     assert (record.attributes or {})["error.type"] == (made.attributes or {}).get("error.type", "api_error")
 
 
-def test_ag2s_current_chat_span_covers_the_call(backends: _Backends) -> None:
-    """AG2's own tracing says nothing to Struct, and names the model once it has answered."""
-    with trace.get_tracer(AG2_SCOPE).start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
-        _client().messages.parse(**CALL, output_format=int)
-    backends.one_counted(AG2_SCOPE)
+@pytest.mark.parametrize("model", [MODEL, "refused"])
+def test_ag2s_current_chat_span_covers_the_call(backends: _Backends, model: str) -> None:
+    """AG2's own tracing says nothing to Struct. If the call fails, its span says neither which model nor why."""
+    with contextlib.suppress(anthropic.BadRequestError), trace.get_tracer(AG2_SCOPE).start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
+        _client().messages.parse(**{**CALL, "model": model}, output_format=int)
+    record = backends.one_counted(AG2_SCOPE, tokens={} if model == "refused" else TOKENS)
+    assert (record.attributes or {}).get("error.type") == ("invalid_request_error" if model == "refused" else None)
 
 
 def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Backends) -> None:
@@ -280,6 +286,13 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         (["cut-short", MODEL], {INPUT: 999, OUTPUT: "?"}, [], [("framework", 999, 7)]),
         ([MODEL, "refused"], {}, [], [("framework", 360, 7)]),
         (["failing"], {}, [], [("framework", 360, None, "overloaded_error")]),
+        # CrewAI says that a call failed, but not why. Only the last answer can be the reason.
+        ([MODEL, "refused"], {"error.type": "_OTHER"}, [], [("framework", 360, 7, "invalid_request_error")]),
+        (["refused", MODEL], {"error.type": "_OTHER"}, [], [("framework", 360, 7, "_OTHER")]),
+        (["refused"], {"error.type": "blocked"}, [], [("framework", None, None, "blocked")]),
+        # An answer that a framework left has the names of one that it read.
+        ([MODEL], {"gen_ai.provider.name": "gateway", "gen_ai.agent.name": "support"}, [], [("framework", 360, 7)]),
+        ([], {"gen_ai.provider.name": "gateway", "gen_ai.agent.name": "support"}, [MODEL], [(PACKAGE, 360, 7)]),
         ([], {}, ["failing"], [(PACKAGE, 360, None, "overloaded_error")]),
         ([], {"error.type": "blocked"}, ["failing"], [(PACKAGE, 360, None, "overloaded_error")]),
         ([], {"error.type": "blocked"}, ["5", "5"], [(PACKAGE, 5, 7, "blocked"), (PACKAGE, 5, 7)]),
@@ -298,6 +311,7 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         (["refused"], {**FALLBACK, INPUT: 5}, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", 5, None)]),
         (["refused"], FALLBACK, [], [(PACKAGE, None, None, "invalid_request_error"), ("framework", None, None)]),
         (["refused", "refused-too"], {**FALLBACK, "error.type": "none answered"}, [], [(PACKAGE, None, None, "invalid_request_error")] * 2),
+        ([], FALLBACK, [MODEL], [(PACKAGE, 360, 7)]),
     ],
 )
 def test_requests_under_one_chat_span_are_one_call(backends: _Backends, asks: list[str], own: dict[str, Any], late: list[str], counted: list[Any], chat_span: str) -> None:
@@ -326,6 +340,13 @@ def test_requests_under_one_chat_span_are_one_call(backends: _Backends, asks: li
         with contextlib.suppress(anthropic.APIStatusError):
             list(stream)
     assert backends.counted() == counted
+    for span in _calls(backends.struct()):
+        names = span.attributes or {}
+        # A fallback model's span names all of its models. pydantic-ai adds the provider once one has answered.
+        several = "fallback" in str(own) and _scope(span) != PACKAGE
+        assert ("fallback" in str(names["gen_ai.request.model"])) == several
+        assert names.get("gen_ai.provider.name") == (None if several else own.get("gen_ai.provider.name", "anthropic"))
+        assert names.get("gen_ai.agent.name") == own.get("gen_ai.agent.name")
 
 
 def _langchain(ask: _Do) -> Any:
@@ -424,7 +445,7 @@ def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> 
             other.join()
         return at_line
 
-    sys.settrace(lambda frame, event, arg: at_line if frame.f_globals.get("__name__") in ("struct_sdk._anthropic_spans", "opentelemetry.sdk._shared_internal") else None)
+    sys.settrace(lambda frame, event, arg: at_line if frame.f_globals.get("__name__") in ("struct_sdk._package_spans", "opentelemetry.sdk._shared_internal") else None)
     try:
         act()
     finally:
@@ -435,8 +456,8 @@ def _during(act: Callable[[], Any], step: int, meanwhile: Callable[[], Any]) -> 
 # For a call's two spans: if the other one has ended, what then happens to this one, and what another thread does meanwhile.
 RACES: dict[str, _Do] = {
     "the other ends": lambda provider, span, other: (False, span.end, other.end),
-    "the other is dropped": lambda provider, span, other: (False, span.end, lambda: (_anthropic_spans._dropped(other.context.span_id), provider.force_flush())),
-    "it is dropped, then a finalizer ends it": lambda provider, span, other: (True, lambda: (_anthropic_spans._dropped(span.context.span_id), provider.force_flush()), span.end),
+    "the other is dropped": lambda provider, span, other: (False, span.end, lambda: (_package_spans._dropped(other.context.span_id), provider.force_flush())),
+    "it is dropped, then a finalizer ends it": lambda provider, span, other: (True, lambda: (_package_spans._dropped(span.context.span_id), provider.force_flush()), span.end),
     "a shutdown before the other ends": lambda provider, span, other: (False, span.end, provider.shutdown),
     "a shutdown after the other ended": lambda provider, span, other: (True, span.end, provider.shutdown),
     "it ends during a shutdown": lambda provider, span, other: (True, provider.shutdown, span.end),
@@ -538,8 +559,8 @@ def test_a_fault_in_the_pairing_costs_only_that_calls_tokens(backends: _Backends
     provider, package, chat = _open_call()
     _, other_package, other_chat = _open_call(provider=provider)
     package.end(), other_package.end()
-    fails_once = mock.Mock(wraps=_anthropic_spans._with, side_effect=[TypeError("once"), *[mock.DEFAULT] * 9])
-    monkeypatch.setattr(_anthropic_spans, "_with", fails_once)
+    fails_once = mock.Mock(wraps=_package_spans._with, side_effect=[TypeError("once"), *[mock.DEFAULT] * 9])
+    monkeypatch.setattr(_package_spans, "_with", fails_once)
     monkeypatch.setattr(core.logger, "debug", mock.Mock(side_effect=OSError("the app's log handler")))
     if at_shutdown:
         provider.shutdown()

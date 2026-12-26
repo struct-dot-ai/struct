@@ -1,12 +1,15 @@
-"""Counts an Anthropic call once when the ``anthropic`` package traces it too.
+"""Counts a model call once when the package that sends it traces it too.
 
-From 1.14.0 the package makes a span for each API call, next to the ``chat`` span that Struct or a framework
-makes for it. Struct gets both, each when it ends and under its own ID. Only one keeps the labels that Struct
-counts calls and tokens by: the ``chat`` span, with the package's token counts if that span ended first.
+Two packages make a span for each API call, next to the ``chat`` span that Struct or a framework makes for
+it: ``anthropic`` from 1.14.0, and ``botocore`` for Amazon Bedrock, through OpenTelemetry's instrumentation.
+Struct gets both, each when it ends and under its own ID. Only one keeps the labels that Struct counts calls
+and tokens by: the ``chat`` span, with the package's token counts if that span ended first. What the ``chat``
+span doesn't say about the model, the provider or the kind of error is taken from the package's span too.
 
 If the ``chat`` span ended first, because the app reads a raw response later or a framework leaves a stream
-early, the package's span keeps the labels, with the tokens that the ``chat`` span's counts leave out. So does
-one that failed before a framework went on to its next model: the ``chat`` span has only the outcome.
+early, the package's span keeps the labels, with the ``chat`` span's names for the provider and the model and
+the tokens that its counts leave out. So does one that failed before a framework went on to its next model,
+under its own names: the ``chat`` span has only the outcome.
 
 Nothing waits for the other span. One that nothing ends goes out as it is once the app drops it or shuts down.
 Only what Struct sends changes: the app's other exporters get both spans as they were made.
@@ -17,27 +20,41 @@ from __future__ import annotations
 import copy
 import itertools
 import os
+import re
+import sys
 import time
 import weakref
-from typing import Any, Optional, Sequence
+from typing import Any, NamedTuple, Optional, Sequence
 
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace import Span as SdkSpan
 from opentelemetry.trace import StatusCode
 
-PACKAGE_SCOPE = "com.anthropic.sdk.python"  # a platform client adds the platform after it
+# Each package's instrumentation scope. It adds the platform or the AWS service after it.
+PACKAGE_SCOPES = ("com.anthropic.sdk.python", "opentelemetry.instrumentation.botocore")
 
 _OPERATION = "gen_ai.operation.name"
-_MODEL = "gen_ai.request.model"
-_SESSION = "gen_ai.conversation.id"
+_NAMES = _PROVIDER, _MODEL, _ANSWERED_BY = "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"
+_MADE_FOR = "gen_ai.conversation.id", "gen_ai.agent.name"  # a package doesn't know its session and agent
 _USAGE = "gen_ai.usage."
 _INPUT, _OUTPUT = "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"
 _WRITTEN = "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens"  # the package's name first
-_COUNTED_BY = frozenset({_OPERATION, "gen_ai.provider.name", _MODEL, "gen_ai.response.model"})
+_COUNTED_BY = frozenset({_OPERATION, "gen_ai.system", *_NAMES})
+_GUESSED = re.compile(r"cohere\.command|mistral")  # botocore's: a token for every six characters
+_UNKNOWN = "_OTHER"  # the kind of error where a framework doesn't tell
 _CHAT = 0  # stands for the chat span's ID, which no span has
-CALL = "_struct_anthropic_call"  # in the context that each span shares with its ended copy
-_WITH_END = "_struct_anthropic_with_end"  # there too: whether the span had an end when it went out
+CALL = "_struct_model_call"  # in the context that each span shares with its ended copy
+_WITH_END = "_struct_model_with_end"  # there too: whether the span had an end when it went out
+
+
+class _End(NamedTuple):
+    """What the end of one of a call's spans leaves for the others."""
+
+    counts: dict[str, int]
+    failure: Any  # its kind of error and status, if it failed
+    hidden: bool = False  # an answer's failure that the app sees no error for
+    names: dict[str, Any] = {}  # its provider and models
 
 
 class _Call:
@@ -46,25 +63,33 @@ class _Call:
     a lock could already be held. A dict takes one key at a time, so ``ended`` puts the ends in an order, and
     what goes out for each depends only on those before it."""
 
-    def __init__(self, chat: Any) -> None:
-        self.session = chat.attributes.get(_SESSION)
+    def __init__(self, chat: Any, package: Any) -> None:
+        self.made_for = {key: chat.attributes[key] for key in _MADE_FOR if chat.attributes.get(key)}
         self.several_models = "," in str(chat.attributes.get(_MODEL))
+        self.names = {} if self.several_models else _names(package)
         self.one_request = _scope(chat) == "struct-sdk-anthropic"
         self.failed_try = False
         self.last_end: Optional[int] = None
-        self.ended: dict[int, tuple[dict[str, int], Any]] = {}  # the counts of each span, and the chat span's or an answer's failure
+        self.ended: dict[int, _End] = {}
 
     def __reduce__(self) -> Any:
         return str, ()  # an app can pickle a span's context for a process without Struct
 
     def chat_ended(self, chat: ReadableSpan) -> ReadableSpan:
         own, failure = {key: count for key, count in _counts(chat).items() if count}, _failure(chat)
-        self.ended.setdefault(_CHAT, (own, failure))
+        attributes = chat.attributes or {}
+        names = {} if self.several_models else {key: attributes[key] for key in _NAMES if attributes.get(key)}
+        self.ended.setdefault(_CHAT, _End(own, failure, names=names))
         answers = self._before(_CHAT)
+        last = self.ended[answers[-1]] if answers else _End({}, None, names=self.names)
+        attributes = {**last.names, **attributes}  # AG2 names neither if the call fails
         if not answers:
             # After a failed try it has another model's answer, or the last failure again.
-            return chat if (not failure if self.failed_try else own) else _uncounted(chat)
-        return _with(chat, {**(chat.attributes or {}), **self._total(answers)}, None if failure else self.ended[answers[-1]][1])
+            return _with(chat, attributes) if (not failure if self.failed_try else own) else _uncounted(chat)
+        shown = last.failure if last.hidden and not failure else None
+        if last.failure and failure and failure[0] == _UNKNOWN:
+            shown = last.failure[0], chat.status  # CrewAI and AG2 don't tell what went wrong
+        return _with(chat, {**attributes, **self._total(answers)}, shown)
 
     def package_ended(self, package: ReadableSpan) -> ReadableSpan:
         span_id, counts, failure = package.context.span_id, _counts(package), _failure(package)
@@ -74,14 +99,14 @@ class _Call:
             return self._counted(package, counts)
         # The app sees no error if the server ends a stream too early, even before its first event.
         cut_short = str(attributes.get("http.response.status_code")).startswith("2")
-        self.ended.setdefault(span_id, (counts, failure if cut_short else None))
+        self.ended.setdefault(span_id, _End(counts, failure, cut_short, {} if self.several_models else _names(package)))
         if _CHAT not in self.ended or _CHAT not in (earlier := self._before(span_id)):
             return _uncounted(package)  # its counts go on the chat span
         sent, total = self._total(earlier), self._total([*earlier, span_id])
         left = {key: total[key] - sent.get(key, 0) for key in counts}
         # Struct's own chat span is for one request, so its counts are this answer's.
         complete = self.one_request or not (left.get(_INPUT) or left.get(_OUTPUT))
-        own, chat_failure = self.ended[_CHAT]
+        own, chat_failure = self.ended[_CHAT][:2]
         if complete and (own or earlier[0] != _CHAT):
             return _uncounted(package)
         # The first answer after a chat span without counts stands for the whole call, with that span's failure.
@@ -93,13 +118,13 @@ class _Call:
     def _total(self, ends: list[int]) -> dict[str, int]:
         """The tokens of these answers, or the chat span's own counts where those are larger: before
         2.22.0 the package's leave out an attempt that a first model declined."""
-        own, answers = self.ended[_CHAT][0], [self.ended[end][0] for end in ends if end != _CHAT]
+        own, answers = self.ended[_CHAT].counts, [self.ended[end].counts for end in ends if end != _CHAT]
         keys = set().union(own, *answers)
         return {key: max(own.get(key, 0), sum(counts.get(key, 0) for counts in answers)) for key in keys}
 
     def _counted(self, package: ReadableSpan, counts: dict[str, int], failure: Any = None) -> ReadableSpan:
-        session = {_SESSION: self.session} if self.session else {}
-        return _with(package, {**(package.attributes or {}), **counts, **session}, failure)
+        names = {**_names(package), **(self.ended[_CHAT].names if _CHAT in self.ended else {}), **self.made_for}
+        return _with(package, {**(package.attributes or {}), **names, **counts}, failure)
 
 
 _open: dict[int, Any] = {}
@@ -111,7 +136,7 @@ if hasattr(os, "register_at_fork"):
 
 def started(span: Any) -> None:
     """Pair a model call's package span, as it starts, with the ``chat`` span that covers the call."""
-    if not _from_package(span) or span.attributes.get(_OPERATION) != "chat":
+    if not _from_package(span) or span.attributes.get(_OPERATION) not in ("chat", "text_completion"):
         return
     spans = [getattr(owner, "_span", owner) for owner in _owners()]  # pydantic-ai's are wrapped
     chats = [chat for chat in spans if _covers(chat, span)]
@@ -119,7 +144,7 @@ def started(span: Any) -> None:
         return
     call = None  # for one prompt of a batch: each of their spans has its own counts
     if len(chats) == 1:
-        call = vars(chats[0].context).setdefault(CALL, new := _Call(chats[0]))
+        call = vars(chats[0].context).setdefault(CALL, new := _Call(chats[0], span))
         if call is new:
             _watch(chats[0])
     vars(span.context)[CALL] = call
@@ -132,7 +157,7 @@ def _watch(span: Any) -> None:
     span_id = span.context.span_id
     copied = _open[span_id] = span._readable_span()
     copied._span_processor = span._span_processor
-    copied._live = weakref.ref(span, lambda _: _safe(lambda: _dropped(span_id), site="anthropic_spans.dropped"))
+    copied._live = weakref.ref(span, lambda _: _safe(lambda: _dropped(span_id), site="package_spans.dropped"))
 
 
 def _dropped(span_id: int) -> None:
@@ -163,9 +188,19 @@ def _owners() -> list[Any]:
     from struct_sdk.core import genai_owner
 
     owner, current = genai_owner(), trace.get_current_span()
-    if owner is True or not owner and (_scope(current).startswith("struct-sdk-") or framework_owns_current_span()):
+    if owner is True or not owner and (
+        _scope(current).startswith("struct-sdk-") or framework_owns_current_span() or _strands_model_asks()
+    ):
         return [current]
     return owner if isinstance(owner, list) else [owner]
+
+
+def _strands_model_asks() -> bool:
+    """Whether a model of Strands Agents makes the call, and not the app's hook or middleware."""
+    frame: Any = sys._getframe(1)
+    while frame is not None and not str(module := frame.f_globals.get("__name__")).startswith("strands."):
+        frame = frame.f_back
+    return frame is not None and module.startswith(("strands.models.", "strands.event_loop.streaming"))
 
 
 def sent(span: ReadableSpan) -> Optional[ReadableSpan]:
@@ -197,12 +232,14 @@ def _record(span: Any) -> Optional[ReadableSpan]:
     except Exception:
         from struct_sdk.core import _contain_logged, _suppressed
 
-        _contain_logged(lambda: _suppressed("anthropic_spans.record"), site="anthropic_spans.record.report")
+        _contain_logged(lambda: _suppressed("package_spans.record"), site="package_spans.record.report")
         return span
 
 
 def _counts(span: ReadableSpan) -> dict[str, int]:
     attributes = span.attributes or {}
+    if str(attributes.get("rpc.method")).startswith("InvokeModel") and _GUESSED.search(str(attributes.get(_MODEL))):
+        return {}
     counts = {key: value for key, value in attributes.items() if key.startswith(_USAGE) and isinstance(value, int)}
     written = [counts[name] for name in _WRITTEN if name in counts]
     return {**counts, **dict.fromkeys(_WRITTEN, written[0])} if written else counts
@@ -213,9 +250,16 @@ def _uncounted(span: ReadableSpan) -> ReadableSpan:
     return _with(span, {k: v for k, v in attributes.items() if k not in _COUNTED_BY and not k.startswith(_USAGE)})
 
 
+def _names(package: Any) -> dict[str, Any]:
+    """The provider and the models of a request. botocore names the provider by the older ``gen_ai.system``."""
+    attributes = package.attributes or {}
+    names = {_PROVIDER: attributes.get("gen_ai.system"), **attributes}
+    return {key: names[key] for key in _NAMES if names.get(key)}
+
+
 def _failure(span: ReadableSpan) -> Any:
-    """The error type and status of a failed call."""
-    return ((span.attributes or {}).get("error.type", "_OTHER"), span.status) if span.status.status_code is StatusCode.ERROR else None
+    """The kind of error and status of a failed call."""
+    return ((span.attributes or {}).get("error.type", _UNKNOWN), span.status) if span.status.status_code is StatusCode.ERROR else None
 
 
 def _with(span: ReadableSpan, attributes: dict[str, Any], failure: Any = None) -> ReadableSpan:
@@ -230,7 +274,7 @@ def _scope(span: Any) -> str:
 
 
 def _from_package(span: Any) -> bool:
-    return _scope(span).startswith(PACKAGE_SCOPE)
+    return _scope(span).startswith(PACKAGE_SCOPES)
 
 
 def _covers(chat: Any, package: Any) -> bool:
@@ -238,9 +282,10 @@ def _covers(chat: Any, package: Any) -> bool:
         return False
     attributes: Any = chat.attributes
     # AG2 names no model until the response names one. pydantic-ai's fallback model names all of its
-    # models until one answers.
-    named = str(attributes.get(_MODEL) or "").replace("fallback:", "")
-    return attributes.get(_OPERATION) == "chat" and (not named or package.attributes.get(_MODEL) in named.split(","))
+    # models until one answers. A framework can name the model behind an AWS inference profile, whose
+    # ARN is in the request.
+    named, model = str(attributes.get(_MODEL) or "").replace("fallback:", ""), str(package.attributes.get(_MODEL))
+    return attributes.get(_OPERATION) == "chat" and (not named or model.startswith("arn:") or model in named.split(","))
 
 
 def _struct_processors(span: Any) -> list[Any]:

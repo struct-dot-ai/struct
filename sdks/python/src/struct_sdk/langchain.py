@@ -362,6 +362,7 @@ _PROVIDER_MAP: dict[str, str] = {
     "ChatBedrock": "aws.bedrock",
     "ChatBedrockConverse": "aws.bedrock",
     "BedrockChat": "aws.bedrock",
+    "BedrockLLM": "aws.bedrock",
     "ChatFireworks": "fireworks",
     "ChatTogether": "together",
     "ChatOllama": "ollama",
@@ -1065,6 +1066,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         model = (
             invocation.get("model")
             or invocation.get("model_name")
+            or (metadata or {}).get("ls_model_name")
             or kwargs.get("name")
             or "unknown"
         )

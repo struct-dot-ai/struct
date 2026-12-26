@@ -1,7 +1,7 @@
 ---
 covers:
   - sdks/python/src/struct_sdk/__init__.py
-  - sdks/python/src/struct_sdk/_anthropic_spans.py
+  - sdks/python/src/struct_sdk/_package_spans.py
   - sdks/python/src/struct_sdk/_genai_content.py
   - sdks/python/src/struct_sdk/_operation_details.py
   - sdks/python/src/struct_sdk/core.py
@@ -606,29 +606,40 @@ See the test `test_api_errors_re_raise_unchanged_and_mark_the_span`.
 
 Verified by: [test_ag2.py](../../sdks/python/tests/test_ag2.py)
 
-## SDK-PY-117 — An Anthropic call counts once when its package traces it too
+## SDK-PY-117 — A model call counts once when its package traces it too
 
-From 1.14.0 the `anthropic` package makes its own span for each API call. When a `chat` span from
-Struct or a framework covers the call, send Struct both spans, each when it ends and under its own
-ID. Normally only one keeps the labels that count a model call: `gen_ai.operation.name`,
-`gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`. That is
-the `chat` span, with the package's token counts if that span ended first. Several requests under one
-`chat` span are one call with their tokens added, but each failed try of a pydantic-ai fallback model
-is a call of its own, on the package's span. The application's other exporters receive every span unchanged.
+Two packages have their own span for each API call: `anthropic` from 1.14.0, and `botocore` for Amazon
+Bedrock, through OpenTelemetry's instrumentation. When a `chat` span from Struct or a framework covers
+the call, send Struct both spans, each when it ends and under its own ID. Normally only one keeps the
+labels that count a model call: `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.system`,
+`gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`. That is the `chat` span, with the
+package's token counts if that span ended first. It also gets the provider, the models and, if it failed,
+the kind of error that it doesn't name itself. Several requests under one `chat` span are one call with
+their tokens added, but each failed try of a pydantic-ai fallback model is a call of its own, on the
+package's span. The application's other exporters receive every span unchanged.
 
 If the `chat` span ends first, the package's span keeps the labels for the input and output tokens that
-the `chat` span leaves out, and gets its session. If the `chat` span has none, the package's also gets its
-failure, unless it has its own. If it has some, the request is two counted calls. If it has all, missing
-cached tokens or a later failure aren't counted. A span that nothing ends goes out once the application
-drops it, or at shutdown if its other span was sent. A call isn't counted if the process is killed between
-the two ends or the second span ends during the shutdown. A span whose pairing fails goes out unchanged.
+the `chat` span leaves out. It gets that span's provider and models, and its session and agent's name. If
+the `chat` span has no tokens, the package's also gets its failure, unless it has its own. If it has some,
+the request is two counted calls. If it has all, missing cached tokens or a later failure aren't counted.
+A span that nothing ends goes out once the application drops it, or at shutdown if its other span was
+sent. A call isn't counted if the process is killed between the two ends or the second span ends during
+the shutdown. A span whose pairing fails goes out unchanged.
 
 A framework's `chat` span covers only the requests that the framework itself makes. A call that no
-`chat` span covers keeps the package's span as it is. Each prompt of a LangChain batch gets its own
-request's token counts, or LangChain's if nothing shows which prompt a request is for. Calls through
-Google ADK, Strands Agents or a custom LangChain model that doesn't name its model still count twice.
+`chat` span covers keeps the package's span as it is. Strands Agents doesn't tell Struct that it makes a
+call. For Bedrock, the nearest code of its own on the call stack shows it: one of its models, not the
+application's hook or middleware. Each prompt of a LangChain batch gets its own request's token counts,
+or LangChain's if nothing shows which prompt a request is for.
+
+Calls through Google ADK, Strands Agents' other models or a custom LangChain model that doesn't name its
+model still count twice. So does a Bedrock call on a thread that doesn't get OpenTelemetry's context,
+such as LlamaIndex's async streams in an application that sets up OpenTelemetry itself. The
+instrumentation of `botocore` guesses the tokens of Cohere and Mistral models that are called through
+`InvokeModel`. A guess never replaces the counts of a `chat` span.
 
 See the test `test_every_form_of_call_counts_once`.
 
 Verified by: [test_anthropic_own_spans.py](../../sdks/python/tests/test_anthropic_own_spans.py)
 Verified by: [test_anthropic_versions.py](../../sdks/python/tests/test_anthropic_versions.py)
+Verified by: [test_aws_client_operations.py](../../sdks/python/tests/test_aws_client_operations.py)
