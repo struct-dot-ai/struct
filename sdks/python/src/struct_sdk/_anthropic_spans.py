@@ -151,9 +151,9 @@ def closing(processor: Any) -> None:
     for span_id, span in list(_open.items()):
         call = vars(span.context)[CALL]
         other_was_sent = call and call.ended and (_CHAT in call.ended) == _from_package(span)
-        if other_was_sent and processor in _struct_processors(span) and _open.pop(span_id, None):
+        if other_was_sent and processor in _struct_processors(span):
+            _dropped(span_id)  # also to a second client's processor, which shuts down next
             vars(span.context).setdefault(_WITH_END, False)
-            processor.on_end(span)
 
 
 def _owners() -> list[Any]:

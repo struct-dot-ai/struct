@@ -222,11 +222,14 @@ def test_every_form_of_call_counts_once(backends: _Backends, form: str) -> None:
     assert b"struct_sdk" not in pickle.dumps([span.context for span in backends.host()])  # for a process without Struct
 
 
-def test_two_clients_each_count_a_dropped_call_once(connect: _Do) -> None:
+def test_two_clients_each_count_an_unfinished_call_once(connect: _Do) -> None:
     _, backends = connect(), connect()  # the second one's backend gets what both send
     _open_after_its_answer(_client())
     gc.collect()
-    assert backends.counted() == [(STRUCT, 360, 7)] * 2
+    left = _open_after_its_answer(_client())
+    trace.get_tracer_provider().shutdown()  # ty: ignore[missing-attribute]
+    left.__exit__(None, None, None)
+    assert backends.counted() == [(STRUCT, 360, 7)] * 4
 
 
 def test_what_no_chat_span_covers_keeps_its_fields(backends: _Backends) -> None:
