@@ -3,7 +3,8 @@
 Two packages make a span for each API call, next to the ``chat`` span that Struct or a framework makes for
 it: ``anthropic`` from 1.14.0, and ``botocore`` for Amazon Bedrock, through OpenTelemetry's instrumentation.
 Struct gets both, each when it ends and under its own ID. Only one keeps the labels that Struct counts calls
-and tokens by: the ``chat`` span, with the package's token counts if that span ended first.
+and tokens by: the ``chat`` span, with the package's token counts if that span ended first. What the ``chat``
+span doesn't say about the model, the provider or the kind of error is taken from the package's span too.
 
 If the ``chat`` span ended first, because the app reads a raw response later or a framework leaves a stream
 early, the package's span keeps the labels, with the tokens that the ``chat`` span's counts leave out. So does
@@ -22,7 +23,7 @@ import re
 import sys
 import time
 import weakref
-from typing import Any, Optional, Sequence
+from typing import Any, NamedTuple, Optional, Sequence
 
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
@@ -33,16 +34,26 @@ from opentelemetry.trace import StatusCode
 PACKAGE_SCOPES = ("com.anthropic.sdk.python", "opentelemetry.instrumentation.botocore")
 
 _OPERATION = "gen_ai.operation.name"
-_MODEL = "gen_ai.request.model"
+_PROVIDER, _MODEL, _ANSWERED_BY = "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"
 _SESSION = "gen_ai.conversation.id"
 _USAGE = "gen_ai.usage."
 _INPUT, _OUTPUT = "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"
 _WRITTEN = "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens"  # the package's name first
-_COUNTED_BY = frozenset({_OPERATION, "gen_ai.provider.name", "gen_ai.system", _MODEL, "gen_ai.response.model"})
+_COUNTED_BY = frozenset({_OPERATION, _PROVIDER, "gen_ai.system", _MODEL, _ANSWERED_BY})
 _GUESSED = re.compile(r"cohere\.command|mistral")  # botocore's: a token for every six characters
+_UNKNOWN = "_OTHER"  # the kind of error where a framework doesn't tell
 _CHAT = 0  # stands for the chat span's ID, which no span has
 CALL = "_struct_model_call"  # in the context that each span shares with its ended copy
 _WITH_END = "_struct_model_with_end"  # there too: whether the span had an end when it went out
+
+
+class _End(NamedTuple):
+    """What the end of one of a call's spans leaves for the others."""
+
+    counts: dict[str, int]
+    failure: Any  # its kind of error and status, if it failed
+    hidden: bool = False  # an answer's failure that the app sees no error for
+    names: dict[str, Any] = {}  # an answer's provider and models
 
 
 class _Call:
@@ -52,26 +63,30 @@ class _Call:
     what goes out for each depends only on those before it."""
 
     def __init__(self, chat: Any, package: Any) -> None:
-        self.session, self.model = chat.attributes.get(_SESSION), package.attributes.get(_MODEL)
+        self.session = chat.attributes.get(_SESSION)
         self.several_models = "," in str(chat.attributes.get(_MODEL))
+        self.names = {} if self.several_models else _names(package)
         self.one_request = _scope(chat) == "struct-sdk-anthropic"
         self.failed_try = False
         self.last_end: Optional[int] = None
-        self.ended: dict[int, tuple[dict[str, int], Any]] = {}  # the counts of each span, and the chat span's or an answer's failure
+        self.ended: dict[int, _End] = {}
 
     def __reduce__(self) -> Any:
         return str, ()  # an app can pickle a span's context for a process without Struct
 
     def chat_ended(self, chat: ReadableSpan) -> ReadableSpan:
-        if self.model and _MODEL not in (chat.attributes or {}):  # AG2 names none if the call fails
-            chat = _with(chat, {**(chat.attributes or {}), _MODEL: self.model})
         own, failure = {key: count for key, count in _counts(chat).items() if count}, _failure(chat)
-        self.ended.setdefault(_CHAT, (own, failure))
+        self.ended.setdefault(_CHAT, _End(own, failure))
         answers = self._before(_CHAT)
+        last = self.ended[answers[-1]] if answers else _End({}, None, names=self.names)
+        attributes = {**last.names, **(chat.attributes or {})}  # AG2 names neither if the call fails
         if not answers:
             # After a failed try it has another model's answer, or the last failure again.
-            return chat if (not failure if self.failed_try else own) else _uncounted(chat)
-        return _with(chat, {**(chat.attributes or {}), **self._total(answers)}, None if failure else self.ended[answers[-1]][1])
+            return _with(chat, attributes) if (not failure if self.failed_try else own) else _uncounted(chat)
+        shown = last.failure if last.hidden and not failure else None
+        if last.failure and failure and failure[0] == _UNKNOWN:
+            shown = last.failure[0], chat.status  # CrewAI and AG2 don't tell what went wrong
+        return _with(chat, {**attributes, **self._total(answers)}, shown)
 
     def package_ended(self, package: ReadableSpan) -> ReadableSpan:
         span_id, counts, failure = package.context.span_id, _counts(package), _failure(package)
@@ -81,14 +96,14 @@ class _Call:
             return self._counted(package, counts)
         # The app sees no error if the server ends a stream too early, even before its first event.
         cut_short = str(attributes.get("http.response.status_code")).startswith("2")
-        self.ended.setdefault(span_id, (counts, failure if cut_short else None))
+        self.ended.setdefault(span_id, _End(counts, failure, cut_short, {} if self.several_models else _names(package)))
         if _CHAT not in self.ended or _CHAT not in (earlier := self._before(span_id)):
             return _uncounted(package)  # its counts go on the chat span
         sent, total = self._total(earlier), self._total([*earlier, span_id])
         left = {key: total[key] - sent.get(key, 0) for key in counts}
         # Struct's own chat span is for one request, so its counts are this answer's.
         complete = self.one_request or not (left.get(_INPUT) or left.get(_OUTPUT))
-        own, chat_failure = self.ended[_CHAT]
+        own, chat_failure = self.ended[_CHAT][:2]
         if complete and (own or earlier[0] != _CHAT):
             return _uncounted(package)
         # The first answer after a chat span without counts stands for the whole call, with that span's failure.
@@ -100,7 +115,7 @@ class _Call:
     def _total(self, ends: list[int]) -> dict[str, int]:
         """The tokens of these answers, or the chat span's own counts where those are larger: before
         2.22.0 the package's leave out an attempt that a first model declined."""
-        own, answers = self.ended[_CHAT][0], [self.ended[end][0] for end in ends if end != _CHAT]
+        own, answers = self.ended[_CHAT].counts, [self.ended[end].counts for end in ends if end != _CHAT]
         keys = set().union(own, *answers)
         return {key: max(own.get(key, 0), sum(counts.get(key, 0) for counts in answers)) for key in keys}
 
@@ -232,9 +247,16 @@ def _uncounted(span: ReadableSpan) -> ReadableSpan:
     return _with(span, {k: v for k, v in attributes.items() if k not in _COUNTED_BY and not k.startswith(_USAGE)})
 
 
+def _names(package: Any) -> dict[str, Any]:
+    """The provider and the models of a request. botocore names the provider by the older ``gen_ai.system``."""
+    attributes = package.attributes or {}
+    names = {_PROVIDER: attributes.get("gen_ai.system"), **attributes}
+    return {key: names[key] for key in (_PROVIDER, _MODEL, _ANSWERED_BY) if names.get(key)}
+
+
 def _failure(span: ReadableSpan) -> Any:
-    """The error type and status of a failed call."""
-    return ((span.attributes or {}).get("error.type", "_OTHER"), span.status) if span.status.status_code is StatusCode.ERROR else None
+    """The kind of error and status of a failed call."""
+    return ((span.attributes or {}).get("error.type", _UNKNOWN), span.status) if span.status.status_code is StatusCode.ERROR else None
 
 
 def _with(span: ReadableSpan, attributes: dict[str, Any], failure: Any = None) -> ReadableSpan:

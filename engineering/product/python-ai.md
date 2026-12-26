@@ -613,10 +613,10 @@ Bedrock, through OpenTelemetry's instrumentation. When a `chat` span from Struct
 the call, send Struct both spans, each when it ends and under its own ID. Normally only one keeps the
 labels that count a model call: `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.system`,
 `gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`. That is the `chat` span, with the
-package's token counts if that span ended first, and the request's model if the `chat` span names none.
-Several requests under one `chat` span are one call with their tokens added, but each failed try of a
-pydantic-ai fallback model is a call of its own, on the package's span. The application's other
-exporters receive every span unchanged.
+package's token counts if that span ended first. It also gets the provider, the models and, if it failed,
+the kind of error that it doesn't name itself. Several requests under one `chat` span are one call with
+their tokens added, but each failed try of a pydantic-ai fallback model is a call of its own, on the
+package's span. The application's other exporters receive every span unchanged.
 
 If the `chat` span ends first, the package's span keeps the labels for the input and output tokens that
 the `chat` span leaves out, and gets its session. If the `chat` span has none, the package's also gets its

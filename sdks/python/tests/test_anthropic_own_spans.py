@@ -121,7 +121,8 @@ class _Backends:
 
     def one_counted(self, by: Optional[str], tokens: dict[str, Any] = TOKENS) -> ReadableSpan:
         """The span of scope ``by``, if that is known, and the only one that Struct counts. Struct has each span
-        that the host's backend has, once, and one that doesn't count has everything except the labels."""
+        that the host's backend has, once. One that doesn't count has everything except the labels, and the one
+        that counts has them all."""
         received = {span.context.span_id: span for span in self.struct()}
         [record] = _calls(self.struct())
         assert (_scope(record), _tokens(record), len(received)) == (by or _scope(record), tokens, len(self.struct()))
@@ -131,6 +132,7 @@ class _Backends:
             if sent is not record:
                 kept = {k: v for k, v in (made.attributes or {}).items() if k not in LABELS and not k.startswith("gen_ai.usage.")}
                 assert dict(sent.attributes or {}) == kept
+                assert set(made.attributes or {}) & LABELS <= set(record.attributes or {})
         return record
 
 
@@ -255,11 +257,13 @@ def test_a_stream_that_fails_partway_is_one_failed_call(backends: _Backends, ans
     assert (record.attributes or {})["error.type"] == (made.attributes or {}).get("error.type", "api_error")
 
 
-def test_ag2s_current_chat_span_covers_the_call(backends: _Backends) -> None:
-    """AG2's own tracing says nothing to Struct, and names the model only once it has answered."""
-    with trace.get_tracer(AG2_SCOPE).start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
-        _client().messages.parse(**CALL, output_format=int)
-    assert (backends.one_counted(AG2_SCOPE).attributes or {})["gen_ai.request.model"] == MODEL
+@pytest.mark.parametrize("model", [MODEL, "refused"])
+def test_ag2s_current_chat_span_covers_the_call(backends: _Backends, model: str) -> None:
+    """AG2's own tracing says nothing to Struct. If the call fails, its span says neither which model nor why."""
+    with contextlib.suppress(anthropic.BadRequestError), trace.get_tracer(AG2_SCOPE).start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
+        _client().messages.parse(**{**CALL, "model": model}, output_format=int)
+    record = backends.one_counted(AG2_SCOPE, tokens={} if model == "refused" else TOKENS)
+    assert (record.attributes or {}).get("error.type") == ("invalid_request_error" if model == "refused" else None)
 
 
 def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Backends) -> None:
@@ -280,6 +284,10 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         (["cut-short", MODEL], {INPUT: 999, OUTPUT: "?"}, [], [("framework", 999, 7)]),
         ([MODEL, "refused"], {}, [], [("framework", 360, 7)]),
         (["failing"], {}, [], [("framework", 360, None, "overloaded_error")]),
+        # CrewAI says that a call failed, but not why. Only the last answer can be the reason.
+        ([MODEL, "refused"], {"error.type": "_OTHER"}, [], [("framework", 360, 7, "invalid_request_error")]),
+        (["refused", MODEL], {"error.type": "_OTHER"}, [], [("framework", 360, 7, "_OTHER")]),
+        (["refused"], {"error.type": "blocked"}, [], [("framework", None, None, "blocked")]),
         ([], {}, ["failing"], [(PACKAGE, 360, None, "overloaded_error")]),
         ([], {"error.type": "blocked"}, ["failing"], [(PACKAGE, 360, None, "overloaded_error")]),
         ([], {"error.type": "blocked"}, ["5", "5"], [(PACKAGE, 5, 7, "blocked"), (PACKAGE, 5, 7)]),
@@ -326,6 +334,8 @@ def test_requests_under_one_chat_span_are_one_call(backends: _Backends, asks: li
         with contextlib.suppress(anthropic.APIStatusError):
             list(stream)
     assert backends.counted() == counted
+    # A fallback model's span gets its provider from pydantic-ai, once a model has answered.
+    assert {"gen_ai.provider.name" in (span.attributes or {}) for span in _calls(backends.struct()) if _scope(span) == "framework"} <= {"fallback" not in str(own)}
 
 
 def _langchain(ask: _Do) -> Any:

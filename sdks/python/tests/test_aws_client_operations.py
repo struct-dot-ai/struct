@@ -803,7 +803,7 @@ def test_a_frameworks_bedrock_call_counts_once(
 ) -> None:
     _init(sdk)
     client = _client("bedrock-runtime", aws.endpoint)
-    chat = {"gen_ai.operation.name": "chat", "gen_ai.provider.name": "aws.bedrock", **({"gen_ai.request.model": model} if model else {})}
+    chat = {"gen_ai.operation.name": "chat", **({"gen_ai.provider.name": "aws.bedrock", "gen_ai.request.model": model} if model else {})}
     with trace.get_tracer("framework").start_as_current_span("chat", attributes=chat):
         make(lambda: call(client))
     gc.collect()
@@ -811,7 +811,8 @@ def test_a_frameworks_bedrock_call_counts_once(
 
     tokens = (None, None) if counted_by == _BOTOCORE else _TOKENS  # its span has none of an answer that wasn't read to its end
     assert _counted(captured.spans) == [(counted_by, *tokens)]
-    assert [labels["gen_ai.request.model"] for span in captured.spans if "gen_ai.request.model" in (labels := span.attributes or {})] == [model or _CLAUDE]
+    [labels] = [labels for span in captured.spans if "gen_ai.request.model" in (labels := span.attributes or {})]
+    assert (labels["gen_ai.request.model"], labels.get("gen_ai.provider.name", labels.get("gen_ai.system"))) == (model or _CLAUDE, "aws.bedrock")
     assert len(captured.spans) == 2 and len(captured.aws_spans()) == 1
 
 
@@ -829,6 +830,21 @@ def test_a_bedrock_stream_that_the_app_stops_is_one_failed_call(sdk: StructSDK, 
     assert _counted(captured.spans) == [(_BOTOCORE, None, None)]
     [record] = [span for span in captured.spans if "gen_ai.operation.name" in (span.attributes or {})]
     assert record.status.status_code is StatusCode.ERROR and (record.attributes or {})["error.type"] == "blocked"
+
+
+@pytest.mark.parametrize("own", [{}, {"error.type": "_OTHER"}], ids=["AG2", "CrewAI"])
+def test_a_refused_bedrock_call_keeps_its_kind_of_error(sdk: StructSDK, captured: _Captured, aws: FakeAws, own: dict[str, Any]) -> None:
+    """These frameworks' spans say that a call failed, but not why. botocore's does."""
+    _init(sdk)
+    aws.fail("Converse", 400, code="AccessDeniedException")
+    client = _client("bedrock-runtime", aws.endpoint)
+    with pytest.raises(ClientError), trace.get_tracer("framework").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat", **own}):
+        _in_a_window(lambda: client.converse(**_ask(_CLAUDE)))
+    _flush(sdk)
+
+    assert _counted(captured.spans) == [("framework", None, None)]
+    [record] = [span for span in captured.spans if "gen_ai.operation.name" in (span.attributes or {})]
+    assert record.status.status_code is StatusCode.ERROR and (record.attributes or {})["error.type"] == "AccessDeniedException"
 
 
 def test_an_apps_bedrock_call_inside_a_strands_agent_counts_by_itself(
