@@ -736,7 +736,11 @@ export class ObservationsRuntime {
           for (let i = 0; i < this.modules.length; i++) this.register(this.modules[i]);
           const threads = peekThreads();
           if (threads !== undefined) {
-            this.workers = new Workers(threads, core, () => this.readWorkers());
+            this.workers = new Workers(threads, core, () => {
+              // The next pass takes the next step, however many workers call until then.
+              if (!this.waking) this.readWorkers(true);
+              this.wake();
+            });
             this.readWorkers();
           }
         }
@@ -1486,7 +1490,7 @@ export class ObservationsRuntime {
         const slots = await safe(inTurns(this.prepareSlots(plan), current));
         if (slots === SUPERSEDED || !current()) return SUPERSEDED;
         // As in `unbindAll`.
-        this.readWorkers(true);
+        this.readWorkers();
         this.inCore = true;
         try {
           if (!core.publishPrepared(plan)) continue;
@@ -1548,7 +1552,7 @@ export class ObservationsRuntime {
    */
   protected unbindAll(): boolean {
     // What worker threads measured until now belongs to the Observations that are still bound.
-    this.readWorkers(true);
+    this.readWorkers();
     const core = this.core;
     if (core === undefined || this.inCore) return false;
     if (this.empty === undefined || this.empty.incarnation !== this.incarnation) this.keepEmptyPackage();
@@ -1632,21 +1636,23 @@ export class ObservationsRuntime {
   }
 
   /**
-   * Takes what worker threads captured, refused and loaded into the core, as far as the queue has
-   * room, or `everything`. With `metrics`, also all they measured.
+   * Takes what worker threads captured, refused, loaded and measured into the core, as far as the
+   * queue has room, or `everything`. A `step` takes about 512 records and series, and `wake` the next,
+   * unless this comes so late that a worker could lose records by it.
    */
-  private readWorkers(metrics = false, everything = false): void {
+  private readWorkers(step = false, everything = false): void {
     const { workers, core } = this;
     if (workers === undefined || core === undefined || this.inCore) return;
     this.inCore = true;
     try {
-      workers.read(everything);
+      const most = step && !workers.late ? BATCH_RECORDS : Infinity;
+      workers.read(most, everything);
       if (workers.register()) {
         this.health.recover('process:transform');
         const bound = setItems(this.bound);
         for (let i = 0; i < bound.length; i++) this.refresh(bound[i]);
       }
-      workers.readMetrics(metrics || core.wanted > core.intervals);
+      workers.readMetrics(core.wanted > core.intervals ? Infinity : most);
     } catch {
       this.fault();
     } finally {
@@ -1654,12 +1660,15 @@ export class ObservationsRuntime {
     }
   }
 
-  /** Reads what worker threads passed on and ticks the core (metric intervals, expired spans), then drains
-   * one batch into delivery and leaves the rest to `wake`. A `pass` ticks only for the metric interval a
-   * flush asked for: that goes before any later event. */
+  /**
+   * Reads a step of what worker threads passed on and ticks the core (metric intervals, expired spans),
+   * then drains one batch into delivery and leaves the rest to `wake`. A `pass` ticks only for the metric
+   * interval a flush asked for: that goes before any later event.
+   */
   private drain(pass = false): void {
     if (this.inCore) return;
-    this.readWorkers(!pass);
+    if (!pass) this.workers?.askMetrics();
+    this.readWorkers(true);
     const core = this.core;
     if (core === undefined) return;
     let batch: Uint8Array | null = null;
@@ -1674,7 +1683,7 @@ export class ObservationsRuntime {
       const ownsCut = this.continuation === undefined;
       if (!pass) this.due = true;
       if (this.shouldSend(core)) batch = core.drain(MAX_RECORDS);
-      if (core.waiting === 0) this.due = false;
+      if (core.waiting === 0 && this.workers?.more !== true) this.due = false;
       if (batch !== null) this.delivery.offer(batch, core.contents);
       let prepared = batch === null ? 0 : 1;
       if (ownsCut) {
@@ -1684,7 +1693,7 @@ export class ObservationsRuntime {
     } finally {
       this.leaveCore();
     }
-    if (batch !== null) this.wake();
+    if (batch !== null || this.workers?.more === true) this.wake();
   }
 
   /**
@@ -1698,13 +1707,13 @@ export class ObservationsRuntime {
   }
 
   /**
-   * Sends a batch on the next pass of the event loop, when one should go: captures call this once
-   * enough waits, and delivery once a batch is sent. One batch a pass, so requests the app is
-   * serving run in between.
+   * Reads workers and sends a batch on the next pass of the event loop, when there is more to read or
+   * one should go: captures call this once enough waits, workers once theirs fill up, and delivery once
+   * a batch is sent. One step and one batch a pass, so requests the app is serving run in between.
    */
   private wake(): void {
     const core = this.core;
-    if (this.waking || core === undefined || this.stopped || !this.shouldSend(core)) return;
+    if (this.waking || core === undefined || this.stopped || !(this.workers?.more === true || this.shouldSend(core))) return;
     this.waking = true;
     onNextPass(() => this.inOwnContext(() => {
       this.waking = false;
@@ -1942,7 +1951,7 @@ export class ObservationsRuntime {
    */
   prepareFlush(): void {
     try {
-      this.readWorkers(true);
+      this.readWorkers();
       this.reportProcess();
       this.health.collect();
     } catch {
@@ -1958,7 +1967,7 @@ export class ObservationsRuntime {
     if (this.stopped) return false;
     const unsent = new SavedSet<string>();
     try {
-      this.readWorkers(true, true);
+      this.readWorkers(false, true);
       this.core?.addUnsent(unsent);
       this.delivery.addUnsent(unsent);
       const before = this.unsent.items();

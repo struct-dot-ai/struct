@@ -17,6 +17,7 @@ import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 
 import { getObservationsState } from '../../src/global-state.js';
 import { supportsLoadTimeTransform } from '../../src/observations/load-hook.js';
+import type { EventRecord } from '../../src/observations/runtime/core/codec.js';
 import { Core } from '../../src/observations/runtime/core/core.js';
 import { BATCH_PATH, Delivery } from '../../src/observations/runtime/delivery.js';
 import { Health } from '../../src/observations/runtime/health.js';
@@ -297,6 +298,127 @@ it('reports what a worker thread could not pass on, and one without memory, befo
   expect(f.health.records.map(({ observationId, code }) => [observationId, code])).toEqual([['queue', 'queue_full'], ['', 'worker_threads_not_captured']]);
   await f.runtime.forceFlush();
   expect(f.counters()).toEqual({ 'queue event queue_full': 2 });
+});
+
+it('takes what worker threads pass on in steps of 512 messages, one a pass of the event loop, until none is left', async () => {
+  const f = await fixture(), threads = peekThreads()!, offer = vi.spyOn(f.core, 'offer');
+  const workers = [f.worker(1), f.worker(2)], loading = new WorkerLink(threads, 3);
+  for (const capture of workers) capture(1_000);
+  for (let i = 0; i < 1_500; i++) loading.module('file ' + i, file, [], []);
+  const steps: number[] = [], step = () => steps.push(offer.mock.calls.splice(0).length);
+  // The first reading comes at once, but no other before the next pass, however many workers end or call.
+  for (let i = 0; i < 3; i++) threads.onEnded!();
+  for (step(); steps.length < 20; step()) await turn();
+  expect(Math.max(...steps)).toBeLessThanOrEqual(512);
+  expect(steps.reduce((sum, count) => sum + count)).toBe(2_000);
+  expect(Object.keys(threads.modules)).toHaveLength(1_501);
+  await f.runtime.forceFlush();
+  expect(f.batches().flat().sort((x, y) => x - y)).toEqual(numbers(2_000));
+  const read = vi.spyOn(Reflect.get(f.runtime, 'workers') as Workers, 'read');
+  // Nor does it look again while the queue has no room.
+  vi.spyOn(f.core, 'hasRoom', 'get').mockReturnValue(false);
+  for (const readings of [0, 1]) {
+    for (let i = 0; i < 20; i++) await turn();
+    expect(read).toHaveBeenCalledTimes(readings);
+    workers[0](1);
+    threads.onEnded!();
+  }
+});
+
+it('answers worker threads at once, but only ten times a second while the queue has no room: still soon enough for all they measure', async () => {
+  const f = await fixture({ ...SMALL, emit: { ...SMALL.emit, metrics: counters(1) } }), capture = f.worker(1), memory = new WorkerMemory(peekThreads()!);
+  const read = vi.spyOn(Reflect.get(f.runtime, 'workers') as Workers, 'read'), measured = vi.spyOn(f.core, 'measureWorkers');
+  const room = vi.spyOn(f.core, 'hasRoom', 'get').mockReturnValue(false);
+  const calls = async (count: number) => {
+    capture(count);
+    for (let i = 0; i < 50; i++) {
+      memory.callMain();
+      await turn();
+    }
+  };
+  const from = performance.now();
+  // The worker has room for 2,900 different values.
+  for (let round = 1; round <= 3; round++) {
+    await calls(1_500);
+    await until(() => measured.mock.calls.length === round * 1_500);
+  }
+  expect(read.mock.calls.length).toBeLessThan((performance.now() - from) / 90 + 2);
+  expect(f.core.waiting).toBe(0);
+  room.mockRestore();
+  read.mockClear();
+  await calls(100);
+  expect(read.mock.calls.length).toBeGreaterThan(10);
+  await f.runtime.forceFlush();
+  expect(f.batches().flat()).toEqual(numbers(4_600));
+  expect(f.runtime.coreHealth()!.refused.queue_full).toBeUndefined();
+});
+
+it('reads a worker thread that captured little, though another one always has more than a step takes', async () => {
+  const f = await fixture(), much = f.worker(1), little = f.worker(2), offer = vi.spyOn(f.core, 'offer');
+  little(1);
+  for (let step = 0; step < 3; step++) {
+    much(600);
+    if (step === 0) f.runtime.tickNow();
+    else await turn();
+  }
+  const times = offer.mock.calls.map(([record]) => (record as EventRecord).time);
+  expect(times.length).toBeLessThan(1_800);
+  // That of the first event of all.
+  expect(times).toContain(1);
+});
+
+it('adds what worker threads measured about 512 series at a time, one thread after the other', async () => {
+  const f = await fixture({ ...SMALL, emit: { metrics: counters(1) } }), measured = vi.spyOn(f.core, 'measureWorkers');
+  const steps: number[] = [], step = () => steps.push(measured.mock.calls.splice(0).length);
+  const workers = [f.worker(1), f.worker(2)];
+  for (let tick = 0; tick < 2; tick++) {
+    for (const measure of workers) measure(600);
+    f.runtime.tickNow();
+    step();
+  }
+  await turn();
+  step();
+  // The second tick went on with the thread that the first one left, which had measured twice by then.
+  expect(steps).toEqual([600, 1_200, 600]);
+  // A flush takes it all.
+  for (const measure of workers) measure(600);
+  await f.runtime.forceFlush();
+  const sums = f.decoded().flatMap((batch) => batch.metrics).map(({ value }) => Number((value as { sum: string }).sum));
+  expect(sums.reduce((sum, value) => sum + value)).toBe((3_599 * 3_600) / 2);
+});
+
+// A worker has room for seven large events or 6,000 small ones, and for 2,900 different values of a metric.
+it.each([[2, 600], [1, 1_400], [3, 1_000], [5, 600], [1, 2_700], [0, 1_400]])('loses nothing to the size of a step when each worker thread captures %i large events and %i others a turn', async (large, small) => {
+  const metrics = counters(1), f = await fixture({ ...LARGE, emit: large > 0 ? { ...LARGE.emit, metrics } : { metrics } });
+  const workers = [1, 2, 3].map((thread) => f.worker(thread));
+  for (let turns = 0; turns < 5; turns++) {
+    for (const capture of workers) {
+      capture(large);
+      capture(small, '');
+    }
+    f.runtime.tickNow();
+  }
+  await f.runtime.forceFlush();
+  // More different values than a metric keeps apart are still added up.
+  expect(f.runtime.coreHealth()!.refused.queue_full).toBeUndefined();
+});
+
+it('reads and frees the memory of worker threads that ended together in as many steps, without the tick', async () => {
+  const f = await fixture({ ...SMALL, emit: { metrics: counters(1) } }), threads = peekThreads()!, memory = new WorkerMemory(threads);
+  const measured = vi.spyOn(f.core, 'measureWorkers'), readings = vi.spyOn(Reflect.get(f.runtime, 'workers') as Workers, 'readMetrics');
+  const workers = numbers(3).map(() => new Worker('setInterval(() => undefined, 1_000)', { eval: true }));
+  await Promise.all(workers.map((worker) => once(worker, 'online')));
+  for (const { threadId } of workers) f.worker(threadId)(600);
+  // As if this thread were busy until all of them have ended.
+  const onEnded = threads.onEnded!;
+  threads.onEnded = () => undefined;
+  await Promise.all(workers.map((worker) => worker.terminate()));
+  threads.onEnded = onEnded;
+  onEnded();
+  await until(() => numbers(3).every((i) => memory.block(i).owner === 0));
+  const starts = readings.mock.invocationCallOrder, series = measured.mock.invocationCallOrder;
+  const steps = starts.map((from, i) => series.filter((at) => at > from && at < (starts[i + 1] ?? Infinity)).length);
+  expect(steps.filter((count) => count > 0)).toEqual([600, 600, 600]);
 });
 
 it('stops capture after ten errors in the SDK, in this thread and worker threads together', async () => {

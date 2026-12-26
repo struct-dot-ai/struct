@@ -296,7 +296,7 @@ describe('metrics from worker threads', () => {
     let known = 0, jobs = 0;
     const next = () => writer.add(action(0, [STRING], false), 1, ['job ' + ++jobs], 1000);
     // Whenever the main thread knows all, the worker adds the next one.
-    const knows = (_: Block, measured: readonly Measured[]) => measured.every(({ key }) => Number(key.at(-1)) <= known) && next();
+    const knows = (_: Block, measured: Readonly<Record<number, Measured>>) => Object.values(measured).every(({ key }) => Number(key.at(-1)) <= known) && next();
     const target = { knows, measure: ({ key }: Measured) => read.push(key), refuse: () => undefined };
     next();
     for (; known <= 3; known++) {

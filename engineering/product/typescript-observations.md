@@ -407,10 +407,18 @@ called very often then costs the main thread no more than one called once, and t
 set of points. When a worker has no room for a new series, drop the measurement and count it as
 `queue_full`.
 
+Read about 512 records and metric series a pass of the event loop, from all workers together, so that
+the app's other work runs in between, and let no worker wait for a busier one. A worker calls the main
+thread once three eighths of its room are in use. When more than half is, the main thread came late and
+may again, so read everything then: the size of a step never loses a record. While the main thread's
+queue has no room, answer workers ten times a second: otherwise each record would wake it for nothing.
+
 See the tests `captures though it never gets back to its event loop, as in a pool that freezes idle workers`,
 `takes a change of Observations in the middle of one synchronous job, and loses nothing when terminated`,
 `loads nothing in a library's worker, its capture code only once a function has an Observation, and never the network`,
-`adds what it measures to the main thread's metrics: from a frozen worker, a terminated one and one that ended` and
+`adds what it measures to the main thread's metrics: from a frozen worker, a terminated one and one that ended`,
+`takes what worker threads pass on in steps of 512 messages, one a pass of the event loop, until none is left`,
+`loses nothing to the size of a step when each worker thread captures %i large events and %i others a turn` and
 `captures once its file imports the SDK first: %s`.
 
 Verified by: [worker-capture.test.ts](../../sdks/node/test/observations/worker-capture.test.ts)

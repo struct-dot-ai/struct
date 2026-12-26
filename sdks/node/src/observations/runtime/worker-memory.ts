@@ -83,6 +83,13 @@ export const MESSAGE_HEAD_BYTES = 5;
 export const MODULE = 4;
 /** Kept free of records and modules, so what a count means can still be written once they no longer fit. */
 export const SPARE_BYTES = 16 * 1024;
+/**
+ * Shares of a worker's room for messages, and of a table. With more than `FILLING` in use the worker calls
+ * the main thread, which reads in steps. With more than `LATE` the main thread came late and may again, so
+ * it reads everything: as much again still fits.
+ */
+export const FILLING = 3 / 8;
+export const LATE = 1 / 2;
 
 /** What `publish` wrote, copied out. */
 export interface Publication {
@@ -157,9 +164,9 @@ export class Block {
     return true;
   }
 
-  /** Bytes written and not read yet. */
-  pending(): number {
-    return (load(this.words, TAIL) - load(this.words, HEAD)) | 0;
+  /** Bytes written, up to `end` if given, and not read yet. */
+  pending(end = load(this.words, TAIL)): number {
+    return (end - load(this.words, HEAD)) | 0;
   }
 
   /** `count` more guard slots, all set, so each function's first call asks for its Observations. */
@@ -219,15 +226,21 @@ export class Block {
     return load(this.words, MODULES);
   }
 
-  /** A copy of what was written up to `end` and not read yet: whole messages, in order. */
-  unread(end = this.written): Uint8Array {
-    const head = this.words[HEAD];
-    const count = (end - head) | 0;
+  /** A copy of the next `most` messages of those written up to `end`, in order. */
+  unread(end = this.written, most = Infinity): Uint8Array {
+    const { ring } = this, head = this.words[HEAD], all = this.pending(end);
+    let count = 0;
+    for (let i = 0; i < most && count < all; i++) {
+      let size = 0;
+      for (let b = 4; b > 0; b--) size = size * 256 + ring[(head + count + b) & (RING_BYTES - 1)];
+      // Past an impossible length, where the next message starts is unknown.
+      count = size < MESSAGE_HEAD_BYTES || size > all - count ? all : count + size;
+    }
     const out = new Bytes(count);
     const at = head & (RING_BYTES - 1);
     const first = min(count, RING_BYTES - at);
-    copy(this.ring, at, out, 0, first);
-    copy(this.ring, 0, out, first, count - first);
+    copy(ring, at, out, 0, first);
+    copy(ring, 0, out, first, count - first);
     return out;
   }
 
@@ -281,9 +294,9 @@ export class Block {
     return load(this.words, TABLE);
   }
 
-  /** Whether more than half of that one is in use. */
-  get filling(): boolean {
-    return this.used(this.table) > TABLE_BYTES / 16;
+  /** Whether more than that share of the room for messages, or of that table, is in use. */
+  fuller(share: number): boolean {
+    return this.pending() > share * (RING_BYTES - SPARE_BYTES) || this.used(this.table) > (share * TABLE_BYTES) / 8;
   }
 
   doubles(table: number): Float64Array {
