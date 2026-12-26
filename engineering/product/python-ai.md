@@ -617,9 +617,9 @@ the `chat` span, with the package's token counts if that span ended first. Sever
 is a call of its own, on the package's span. The application's other exporters receive every span unchanged.
 
 If the `chat` span ends first, the package's span keeps the labels for the input and output tokens that
-the `chat` span leaves out, and gets its session. If the `chat` span has none of them, the package's span
-gets its failure too. If it has some, the request is two counted calls. If it has all, missing cached
-tokens or a later failure aren't counted. A span that nothing ends goes out as it is once the application
+the `chat` span leaves out, and gets its session. If the `chat` span has none, the package's also gets its
+failure, unless it has its own. If it has some, the request is two counted calls. If it has all, missing
+cached tokens or a later failure aren't counted. A span that nothing ends goes out once the application
 drops it, or at shutdown if its other span was sent. A call isn't counted if the process is killed between
 the two ends or the second span ends during the shutdown. A span whose pairing fails goes out unchanged.
 
