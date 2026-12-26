@@ -1,14 +1,12 @@
 """Counts an Anthropic call once when the ``anthropic`` package traces it too.
 
-From 1.14.0 the package makes an OpenTelemetry span for each API call, next to the ``chat`` span that
-Struct or a framework makes for it. Struct gets both, each when it ends and under its own ID. It counts
-model calls and tokens by their labels, so only one of the two keeps those: the ``chat`` span, with the
-package's token counts if that span ended first.
+From 1.14.0 the package makes a span for each API call, next to the ``chat`` span that Struct or a framework
+makes for it. Struct gets both, each when it ends and under its own ID. Only one keeps the labels that Struct
+counts calls and tokens by: the ``chat`` span, with the package's token counts if that span ended first.
 
-A ``chat`` span can end while an answer is still being read, because the app reads a raw response later or
-a framework leaves a stream early. The package's span then keeps the labels, with the tokens that the
-``chat`` span's counts leave out. So does one that failed before a framework went on to its next model: the
-``chat`` span has only the outcome.
+If the ``chat`` span ended first, because the app reads a raw response later or a framework leaves a stream
+early, the package's span keeps the labels, with the tokens that the ``chat`` span's counts leave out. So does
+one that failed before a framework went on to its next model: the ``chat`` span has only the outcome.
 
 Nothing waits for the other span. One that nothing ends goes out as it is once the app drops it or shuts down.
 Only what Struct sends changes: the app's other exporters get both spans as they were made.
@@ -198,9 +196,9 @@ def _record(span: Any) -> Optional[ReadableSpan]:
             return _uncounted(span)
         return call.package_ended(span) if _from_package(span) else call.chat_ended(span)
     except Exception:
-        from struct_sdk.core import _suppressed
+        from struct_sdk.core import _contain_logged, _suppressed
 
-        _suppressed("anthropic_spans.record")
+        _contain_logged(lambda: _suppressed("anthropic_spans.record"), site="anthropic_spans.record.report")
         return span
 
 

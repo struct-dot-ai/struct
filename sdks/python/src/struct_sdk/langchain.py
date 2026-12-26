@@ -718,9 +718,12 @@ class _ModelCall:
         before: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
         self.before: Optional[_ModelCall] = before if isinstance(before, _ModelCall) else None
         call = self
+        looked_at = 0
         while (other := call.before) is not None:
             if other.key in other.runs:
                 call = other
+                if (looked_at := looked_at + 1) == 100:  # LangSmith's tracer keeps refused calls open for good
+                    call.before = None
             else:
                 call.before = other.before
 

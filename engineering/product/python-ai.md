@@ -83,7 +83,8 @@ runs an async call's callbacks in tasks of their own, unless they set `run_inlin
 those tasks, and from what they start, are the application's too.
 
 LangChain doesn't report the end of a call that a callback refused or, before 1.9.2, was cancelled. It
-is over once the application lets go of its error, unless a tracer keeps a refused one's ID, as LangSmith's does.
+is over once the application lets go of its error, unless a tracer keeps a refused one's ID, as LangSmith's
+does. Struct looks at the last 100 open calls at most, so these don't slow down later calls.
 
 An async call to a text-only model can also have a provider span, the only one with its tokens.
 
@@ -607,25 +608,25 @@ Verified by: [test_ag2.py](../../sdks/python/tests/test_ag2.py)
 
 From 1.14.0 the `anthropic` package makes its own span for each API call. When a `chat` span from
 Struct or a framework covers the call, send Struct both spans, each when it ends and under its own
-ID. Only one keeps the labels that count a model call: `gen_ai.operation.name`,
+ID. Normally only one keeps the labels that count a model call: `gen_ai.operation.name`,
 `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`. That is
 the `chat` span, with the package's token counts if that span ended first. Several requests under one
 `chat` span are one call with their tokens added, but each failed try of a pydantic-ai fallback model
-is a call of its own, on the package's span. If the `chat` span ends first, the package's span keeps
-the labels only for the tokens that the `chat` span's counts leave out, and gets its session. The
-application's other exporters receive every span unchanged.
+is a call of its own, on the package's span. The application's other exporters receive every span unchanged.
+
+If the `chat` span ends first, the package's span keeps the labels for the input and output tokens that
+the `chat` span's counts leave out, and gets its session. If the `chat` span has some of them, the request
+is two counted calls. If it has all, cached tokens that it leaves out or a later failure aren't counted.
 
 A framework's `chat` span covers only the requests that the framework makes, not the application's own
 between the pieces of a stream. A call that no `chat` span covers keeps the package's span as it is.
-Two kinds of call still count twice: through Google ADK or Strands Agents, which make a span of their own
-without telling Struct, and through a custom LangChain model that doesn't name the model it calls.
-Each prompt of a LangChain batch gets the token counts of its own request. If nothing shows which
-prompt a request is for, the `chat` spans keep the counts that LangChain reports.
+Calls through Google ADK or Strands Agents, which don't tell Struct about their own span, still count
+twice. So do those of a custom LangChain model that doesn't name its model. Each prompt of a LangChain
+batch gets its own request's token counts, or LangChain's if nothing shows which prompt a request is for.
 
 Neither span waits for the other. One that nothing ends goes out as it is once the application drops it,
-or at shutdown if its other span was sent. A call is missing from the counts only if the process is
-killed between the two ends, or if the second span ends during the shutdown. A span whose pairing
-fails goes out unchanged.
+or at shutdown if its other span was sent. A call isn't counted if the process is killed between the two
+ends or the second span ends during the shutdown. A span whose pairing fails goes out unchanged.
 
 See the test `test_every_form_of_call_counts_once`.
 

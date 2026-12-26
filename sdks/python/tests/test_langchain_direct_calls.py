@@ -452,6 +452,10 @@ async def test_a_call_langchain_never_answered_is_forgotten(app: _App, monkeypat
     await asyncio.sleep(0)  # the event loop has the last error until then
     gc.collect()
     assert len(handler._runs) == 1  # the open answer's
+    for n in range(150):  # a call whose ID is a string stays open, as a refused one does with LangSmith's tracer
+        handler.on_chat_model_start({}, [[]], run_id=str(n))
+    latest: Any = struct_langchain._ModelCall(handler._runs, "latest")
+    assert functools.reduce(lambda call, _: call.before, range(101), latest) is None  # it looks at 100
     assert [chunk async for chunk in answer]
 
 
@@ -705,8 +709,7 @@ async def test_a_request_keeps_its_own_span_when_langchains_cannot_be_made(
 
     assert app.provider.asked_for == ["hi", "unrecorded", "hi"]
     assert app.recorded() == {"langchain": 2, "unrecorded": 1}
-    spans = [span.attributes for span in app.exporter.get_finished_spans() if span.name == "chat unrecorded"]
-    assert spans[0]["gen_ai.usage.input_tokens"] == 10
+    assert [span.attributes["gen_ai.usage.input_tokens"] for span in app.exporter.get_finished_spans() if span.name == "chat unrecorded"] == [10]
     assert handler._runs == {}
 
 

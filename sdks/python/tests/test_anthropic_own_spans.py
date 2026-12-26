@@ -1,9 +1,7 @@
-"""The Anthropic package's own spans (``anthropic`` 1.14.0 and later) next to Struct's: both arrive, and
-only one has the labels that Struct counts model calls and tokens by.
+"""The Anthropic package's own spans (``anthropic`` 1.14.0 and later) next to Struct's, from the real client over
+a mocked HTTP transport. Both arrive, and only one has the labels that Struct counts model calls and tokens by.
 
-Drives the real client over a mocked HTTP transport. Skips with an older ``anthropic``, such as the
-locked one. test_anthropic_versions.py runs it on two releases that make these spans.
-"""
+The locked ``anthropic`` makes none. test_anthropic_versions.py runs this on two releases that do."""
 
 from __future__ import annotations
 
@@ -546,6 +544,7 @@ def test_a_fault_in_the_pairing_costs_only_that_calls_tokens(backends: _Backends
     package.end(), other_package.end()
     fails_once = mock.Mock(wraps=_anthropic_spans._with, side_effect=[TypeError("once"), *[mock.DEFAULT] * 9])
     monkeypatch.setattr(_anthropic_spans, "_with", fails_once)
+    monkeypatch.setattr(core.logger, "debug", mock.Mock(side_effect=OSError("the app's log handler")))
     if at_shutdown:
         provider.shutdown()
     chat.end(), other_chat.end()
