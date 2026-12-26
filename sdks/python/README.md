@@ -587,6 +587,7 @@ their tokens can count twice:
 - A model that makes several requests for one streamed answer, if your app reads
   the pieces on different threads, or starts the stream inside one of its own
   spans and finishes it after that span has ended.
+  On Python 3.11, also if your app opens over 100 streams on one task and reads the newest first.
 
 #### LiteLLM
 

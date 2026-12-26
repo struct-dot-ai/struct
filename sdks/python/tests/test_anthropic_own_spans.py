@@ -44,7 +44,6 @@ from struct_sdk.pydantic_ai import _GuardedTracer
 PACKAGE = pytest.importorskip("anthropic._tracing", reason="this release makes no spans").INSTRUMENTATION_SCOPE
 
 http: Any = getattr(_base_client, "httpx2", None) or _base_client.httpx  # 2.x uses httpx2
-
 _Do = Callable[..., Any]
 STRUCT, MODEL = "struct-sdk-anthropic", "claude-sonnet-5"
 CALL: dict[str, Any] = {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
@@ -184,8 +183,7 @@ async def _async_helper(client: Any) -> None:
 
 async def _async_raw_streamed(client: Any) -> None:
     parsed = (await client.messages.with_raw_response.create(stream=True, **CALL)).parse()
-    async for _ in await parsed if inspect.isawaitable(parsed) else parsed:
-        pass
+    [event async for event in (await parsed if inspect.isawaitable(parsed) else parsed)]
 
 
 FORMS: dict[str, tuple[_Do, Optional[str]]] = {
@@ -287,6 +285,7 @@ def test_a_frameworks_current_chat_span_covers_only_its_own_calls(backends: _Bac
         ([], {INPUT: 0, OUTPUT: 0}, [MODEL], [(PACKAGE, 360, 7)]),
         ([], {INPUT: 20, OUTPUT: 7}, [MODEL], [("framework", 20, 7), (PACKAGE, 340, 0)]),
         ([], {INPUT: 360, OUTPUT: 1}, [MODEL], [("framework", 360, 1), (PACKAGE, 0, 6)]),
+        ([], {INPUT: 360, OUTPUT: 1}, ["failing"], [("framework", 360, 1)]),  # the failure came too late to show
         ([], {INPUT: 20, OUTPUT: 7}, [MODEL], [(STRUCT, 20, 7)]),  # it covers one request, so that is this answer's count
         ([MODEL], {}, [MODEL], [("framework", 360, 7), (PACKAGE, 360, 7)]),
         (["5"], {INPUT: 360, OUTPUT: 7}, [MODEL], [("framework", 360, 7), (PACKAGE, 5, 7)]),
@@ -377,9 +376,7 @@ def test_a_langchain_call_that_the_app_cancels_counts_once(backends: _Backends) 
 @pytest.mark.parametrize("chat_span", ["another model's", "ended", "another provider's", "not sampled"])
 def test_a_chat_span_that_does_not_cover_the_call_hides_nothing(backends: _Backends, chat_span: str) -> None:
     """A task that was started under a chat span still has it as the current one after its end."""
-    provider: Any = trace.get_tracer_provider()
-    if chat_span == "another provider's":
-        provider = TracerProvider()
+    provider: Any = TracerProvider() if chat_span == "another provider's" else trace.get_tracer_provider()
     if chat_span == "not sampled":
         provider = TracerProvider(StaticSampler(Decision.RECORD_ONLY))
         provider.add_span_processor(core._span_processor("http://localhost:4318", {}))
@@ -484,8 +481,7 @@ def _start_again(connect: _Do) -> _Backends:
 
 
 def _start_before_the_app(connect: _Do) -> _Backends:
-    """A library the app imports can set up OpenTelemetry after Struct has its own tracers. The two spans
-    of a call are then on two providers."""
+    """A library can set up OpenTelemetry after Struct has its tracers. A call's two spans are then on two providers."""
     patch = struct_anthropic.patch
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(struct_anthropic, "patch", lambda sdk: (patch(sdk), trace.set_tracer_provider(TracerProvider())))
