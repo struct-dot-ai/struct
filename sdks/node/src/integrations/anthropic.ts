@@ -42,7 +42,7 @@ import {
 } from "../events.js";
 import { propagateUserPromptToParent as sharedPropagateUserPromptToParent } from "../genai-content.js";
 import { instrumentCall } from "../instrument.js";
-import { observeAnswer } from "../observe-answer.js";
+import { observeAnswer, warnUnhandled } from "../observe-answer.js";
 import { loadCopies, loadOptionalCopies } from "./load.js";
 import { createOwnershipSlot } from "./shared-ownership.js";
 import { getSharedRegistry } from "./weak-registry.js";
@@ -412,6 +412,7 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
       spanName: `chat ${model}`,
       spanKind: SpanKind.CLIENT,
       parentContext: childParentContext,
+      call: "Anthropic's messages.create()",
       sitePrefix: "anthropic.create",
       internalLogger: sdk.getInternalLogger(),
       onStart: (span) => setChatRequestAttrs(span, params, sdk, logger, provider),
@@ -649,9 +650,14 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         ee.on("finalMessage", (msg: unknown) => {
           finalize(msg as ResponseMessage, undefined);
         });
-        // A failure and an abort come before "end", whose listener below would
-        // otherwise finalize with OK status.
-        observeFailure(ee, (err) => {
+        ee.on("error", (err: unknown) => {
+          finalize(undefined, err);
+        });
+        // Abort fires before "end" on an aborted stream — without this
+        // listener the "end" handler below finalizes with OK status even
+        // though the request was aborted. `finalized` makes the subsequent
+        // "end" a no-op.
+        ee.on("abort", (err: unknown) => {
           finalize(undefined, err ?? new Error("aborted"));
         });
         // If the stream is created and never iterated / finalized, at least
@@ -661,6 +667,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
           // path for a healthy, fully-drained stream).
           finalize(undefined, undefined);
         });
+        warnIfUnhandled(ee);
       } else if (ee && typeof ee.then === "function") {
         // `create({stream:true})` shape: an APIPromise-like thenable that
         // resolves to a raw event Stream (no `.on`, no synchronous
@@ -694,7 +701,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
             failed: (err) => finalize(undefined, err),
           },
           "anthropic.stream",
-          internalLogger
+          internalLogger,
+          "Anthropic's messages.create()"
         );
         return stream;
       } else if (ee && typeof ee[Symbol.asyncIterator] === "function") {
@@ -709,21 +717,35 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       return stream;
     }
 
-    // The package reports a failure to Node only if nobody listens for it. A
-    // listener of Struct's would count, so Struct sees it on its way there.
-    function observeFailure(
-      target: { on?: (event: string, cb: (err?: unknown) => void) => unknown; _emit?: Function },
-      onFailure: (err?: unknown) => void
-    ): void {
-      const emit = target._emit;
-      const value = function (this: unknown, ...args: unknown[]): unknown {
-        if (args[0] === "error" || args[0] === "abort") onFailure(args[1]);
-        return Reflect.apply(emit as Function, this, args);
-      };
-      const property = { value, configurable: true, writable: true };
-      if (typeof emit === "function" && Reflect.defineProperty(target, "_emit", property)) return;
-      target.on?.("error", onFailure);
-      target.on?.("abort", onFailure);
+    // The package reports a failure to Node unless someone listens for its event
+    // or waits for the stream. Struct's own listeners count too, so Struct warns
+    // about a failure that the app has done neither for.
+    function warnIfUnhandled(stream: object): void {
+      safe(
+        () => {
+          const target = stream as Record<string, Function | undefined>;
+          const listen = target.on;
+          const handled = new Set<unknown>();
+          for (const method of ["on", "once", "emitted", "done", "withResponse"]) {
+            const original = target[method];
+            if (!original) continue;
+            const value = function (this: unknown, ...args: unknown[]): unknown {
+              if (method === "on" || method === "once") handled.add(args[0]);
+              else handled.add("error").add("abort");
+              return Reflect.apply(original, this, args);
+            };
+            Object.defineProperty(target, method, { value, configurable: true, writable: true });
+          }
+          for (const event of ["error", "abort"]) {
+            listen?.call(target, event, (err: unknown) => {
+              if (handled.has(event)) return;
+              warnUnhandled("Anthropic's messages.stream()", err, 'Add "error" and "abort" listeners to the stream.', internalLogger);
+            });
+          }
+        },
+        "anthropic.stream.warn_if_unhandled",
+        internalLogger
+      );
     }
 
     // Leaving the loop makes MessageStream abort its own request, so `onLeave`

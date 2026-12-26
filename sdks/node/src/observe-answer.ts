@@ -1,4 +1,7 @@
+import { setImmediate } from "node:timers";
+
 import { reportSuppressed, safe, type InternalLogger } from "./core.js";
+import { getGlobalState } from "./global-state.js";
 
 /** How a provider call ended. Exactly one of these runs, once. */
 export interface AnswerObserver {
@@ -41,14 +44,15 @@ const OWN_METHODS = new Set(["parseResponse", "asResponse", "withResponse", "_th
  * response, and stop retrying a body that was cut off.
  *
  * Node reports a failed call that nobody handles, and by default that stops the app. Struct's own
- * handler would hide the failure, so Struct then passes it on to Node. It doesn't if the app may have
- * handled it: that would stop an app that did nothing wrong.
+ * handler hides such a failure from Node, so Struct then warns about it. `call` is what the app's
+ * developer knows the call as; without it, Struct doesn't warn.
  */
 export function observeAnswer(
   answer: unknown,
   observer: AnswerObserver,
   site: string,
-  logger: InternalLogger
+  logger: InternalLogger,
+  call?: string
 ): void {
   // Cleared once the call has ended: the app may keep the promise, and the methods replaced below
   // would keep the finished record in memory with it.
@@ -82,11 +86,7 @@ export function observeAnswer(
   let rawTaken = false;
   // Whether anyone but Struct has the promise of the request, and so gets its failure.
   let taken = false;
-  let unhandled: Promise<never> | undefined;
-  const take = (): void => {
-    taken = true;
-    unhandled?.catch(() => undefined); // the app handles it after all, and Node reports that too
-  };
+  const take = (): void => void (taken = true);
   let latest: ProviderPromise; // what the app holds: `responses.parse()` makes a second promise
   const watch = (promise: ProviderPromise): void => {
     latest = promise;
@@ -128,6 +128,7 @@ export function observeAnswer(
       attempt(() => {
         if (!isProviderPromise(next)) return take();
         taken = before; // the package has only passed it on to `next`
+        call = call?.replace("create()", "parse()");
         watch(next);
       });
       return next;
@@ -156,13 +157,37 @@ export function observeAnswer(
         () => attempt(arrived),
         (err) => {
           settle((told) => told.failed(err));
-          if (!taken) unhandled = Promise.reject(err);
+          // Like Node, look only once the app's own code has had its turn.
+          setImmediate(() => taken || warnUnhandled(call, err, CATCH_IT, logger));
         }
       );
     } else {
       listen(answer as PromiseLike<unknown>); // an ordinary promise: listening reads nothing
     }
   });
+}
+
+const CATCH_IT = "Add a catch() to the call, or wait for calls that run at the same time with Promise.all().";
+
+/**
+ * Warn about a failure that nothing handled and Struct hides from Node, once in a process for each
+ * kind of `call`. The provider's message can repeat what a user typed, so it stays out.
+ */
+export function warnUnhandled(call: string | undefined, err: unknown, advice: string, logger: InternalLogger): void {
+  try {
+    const warned = (getGlobalState().unhandledCallsLogged ??= new Set());
+    if (!call || warned.has(call)) return;
+    warned.add(call);
+    const kind = err instanceof Error ? err.constructor.name : typeof err;
+    const status = (err as { status?: unknown } | undefined)?.status;
+    logger.warn(
+      `${call} failed (${typeof status === "number" ? `${kind}, HTTP ${status}` : kind}), and nothing was handling the failure when it happened. ` +
+        `A later version of Struct will pass such failures on to Node, which by default stops the app. ${advice} ` +
+        "Struct prints this once for each kind of call."
+    );
+  } catch {
+    // The app's console can throw, and that must not reach the call.
+  }
 }
 
 function isProviderPromise(value: unknown): value is ProviderPromise {

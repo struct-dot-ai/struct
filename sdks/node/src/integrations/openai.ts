@@ -513,6 +513,7 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
       spanName: `chat ${model}`,
       spanKind: SpanKind.CLIENT,
       parentContext: childParentContext,
+      call: "OpenAI's responses.create()",
       sitePrefix: "openai.create",
       internalLogger: sdk.getInternalLogger(),
       onStart: (span) => setChatRequestAttrs(span, params, sdk, logger, provider),
