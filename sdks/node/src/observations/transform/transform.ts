@@ -31,6 +31,7 @@ import {
   patternExtractsTracedApi,
   patternNames,
   resolveInScopes,
+  startsTracing,
   staticSpecifier,
   unwrapTypeExpr as unwrap,
   type ScopeFrame,
@@ -182,7 +183,9 @@ export interface TransformUnchanged {
  * redeclare or be shadowed by the app's own.
  */
 const RESERVED_PREFIX = '__struct_obs_';
-const M = '__struct_obs_m'; // the module's runtime handle
+const M = '__struct_obs_m'; // the module's object whose `enter` starts an observed call
+const X = '__struct_obs_x'; // the module's function that ends an observed call
+const H = '__struct_obs_h'; // the module's runtime handle
 const S = '__struct_obs_s'; // the module's slot array
 const G = '__struct_obs_g'; // the runtime or lazy registry, read once in the header
 const Y = '__struct_obs_y'; // the runtime symbol, in the header
@@ -206,7 +209,8 @@ const LONG_LOCALS: CallLocals = {
   error: '__struct_obs_e',
 };
 const SHORT_LOCALS: CallLocals = { token: '$t', kind: '$k', result: '$r', error: '$e' };
-const SHORT_NAMES = new Set(Object.values(SHORT_LOCALS));
+/** A short name as a guard writes it: numbered by its slot. */
+const SHORT_NAME = /^\$[tkre]\d+$/;
 
 const SEGMENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /**
@@ -303,8 +307,9 @@ function transformUnsafe(
   }
   // The text check above misses escaped spellings (`\u005f_struct_obs_t`); decoded
   // identifier names catch them.
-  const locals = callLocals(program);
-  if (locals === null) return { unchanged: true, reason: 'reserved_identifier' };
+  const survey = surveyNames(program);
+  if (survey === null) return { unchanged: true, reason: 'reserved_identifier' };
+  const { locals } = survey;
   // The header reads these globals by name, so a module binding of one would be
   // called or read instead.
   const moduleNames = moduleScopeNames(program);
@@ -335,7 +340,7 @@ function transformUnsafe(
 
   const helpers = compilerHelpers(program.body);
   const scopeTable: ScopeTable | null =
-    fileTracingMode !== 'off'
+    fileTracingMode !== 'off' && survey.mayTrace
       ? analyzeFileTracingScopes(program, moduleNames, loadsAtRunTime)
       : null;
   const runWalk = (exportNames: Map<t.Node, string | null> = new Map()): Walker => {
@@ -399,11 +404,13 @@ function transformUnsafe(
   );
 
   const ordered: { seq: number; apply: () => void }[] = [];
-  const tail = epilogue(locals);
   for (const [info, slot] of guarded) {
-    ordered.push({ seq: info.seq, apply: () => guardFunction(edits, source, info, slot, locals, tail) });
+    const own = numbered(locals, slot);
+    ordered.push({ seq: info.seq, apply: () => guardFunction(edits, source, info, slot, own) });
     for (const ret of info.returns) {
-      ordered.push({ seq: ret.seq, apply: () => recordReturn(edits, source, ret.node, locals.result) });
+      if (ret.node.argument || info.cancellableReturn) {
+        ordered.push({ seq: ret.seq, apply: () => recordReturn(edits, source, ret.node, own.result) });
+      }
     }
   }
   ordered.sort((a, b) => a.seq - b.seq);
@@ -490,6 +497,11 @@ interface FunctionInfo {
   container: t.Node | null;
   /** A return sits in a `finally` inside the protected part of another `try`/`finally`. */
   finallyReturn: boolean;
+  /**
+   * A return sits inside a `try`, so the call can go on after it: a `finally` breaks or continues,
+   * or a `catch` swallows what closing a `for...of` iterator throws.
+   */
+  cancellableReturn: boolean;
   /** The function body directly calls or references an NFT-traced Node API. */
   fileTracing: boolean;
 }
@@ -825,9 +837,9 @@ class Walker {
   private seq = 0;
   /**
    * Inside the current function: 'P' for the block or catch of a `try` that has a
-   * `finally`, 'F' for a `finally` block, outermost first.
+   * `finally`, 'F' for a `finally` block, 'C' for a `try` with only a catch, outermost first.
    */
-  private tries: ('P' | 'F')[] = [];
+  private tries: ('P' | 'F' | 'C')[] = [];
   /** Nearest enclosing named FunctionInfo, preserved across unnamed callbacks. */
   private tracingOwner: FunctionInfo | null = null;
 
@@ -1182,11 +1194,10 @@ class Walker {
       case 'TSTypeAliasDeclaration':
         return;
       case 'TryStatement': {
-        const protects = node.finalizer != null;
-        if (protects) this.tries.push('P');
+        this.tries.push(node.finalizer ? 'P' : 'C');
         this.visit(node.block, path, null, owner, ignored);
         this.visit(node.handler, path, null, owner, ignored);
-        if (protects) this.tries.pop();
+        this.tries.pop();
         if (node.finalizer) {
           this.tries.push('F');
           this.visit(node.finalizer, path, null, owner, ignored);
@@ -1202,6 +1213,7 @@ class Walker {
           if (finallyAt !== -1 && this.tries.indexOf('P', finallyAt + 1) !== -1) {
             owner.finallyReturn = true;
           }
+          if (this.tries.length > 0) owner.cancellableReturn = true;
         }
         if (owner) owner.returns.push({ node, seq: this.seq++ });
         this.visit(node.argument, path, null, owner, ignored);
@@ -1305,6 +1317,7 @@ class Walker {
         returns: [],
         container,
         finallyReturn: false,
+        cancellableReturn: false,
         fileTracing: this.scopeTable?.exhausted ?? false,
       };
       if (info.fileTracing) this.hasFileTracing = true;
@@ -1575,6 +1588,11 @@ function jsonLiteral(value: unknown): string {
   return JSON.stringify(value).replace(LINE_SEPARATORS, (c) => (c === LS ? '\\u2028' : '\\u2029'));
 }
 
+/** Text as a JavaScript string that leaves JSON's double quotes alone. */
+function stringLiteral(text: string): string {
+  return `'${text.replace(/[\\']/g, '\\$&')}'`;
+}
+
 /**
  * Large modules otherwise ask the bundler to parse and minify the same object
  * keys thousands of times. Emit only varying fields, packed into a single
@@ -1627,9 +1645,17 @@ export const REGISTRY_COMPACT_EVERY = 1024;
 /**
  * The per-module header (seam A). It runs once, after directives and any leading
  * annotated statements, and never throws: a faulty runtime leaves every guard
- * dormant. It reads only the globals in `HEADER_GLOBALS`, and creates no
- * function, so nothing it leaves in the registry keeps the module's scope alive.
+ * dormant. It reads only the globals in `HEADER_GLOBALS`. Its two functions are
+ * the guards' own, and nothing it leaves in the registry reaches them, so the
+ * registry doesn't keep the module's scope alive.
  *
+ * - The two functions hold what every guard would otherwise repeat. A guard calls
+ *   them only for a call that is observed. The first is a method: minifiers shorten
+ *   `${M}` but not `enter`, so where a guarded function's text runs in another
+ *   place, a guard can't take a function of that place for this one.
+ * - The record's lists are one JSON string, which a bundler reads as a single value.
+ *   Next.js's file tracing would also carry a literal record, or a new registry kept
+ *   in a variable of its own, through every expression of the app.
  * - A runtime with a `module()` function registers the module, as before.
  * - With no runtime yet, the header creates a lazy registry
  *   `{ v: 2, modules: [], skipped: {} }` on the global symbol. A module with
@@ -1652,7 +1678,7 @@ function header(
   skipped: SkippedFunction[]
 ): string {
   const table = siteTable(sites);
-  const zeros = sites.map(() => '0').join(', ');
+  const lists = `{"sites":${table.literal},"skipped":${jsonLiteral(skipped)},"slots":[${sites.map(() => 0)}]}`;
   // A newer copy of a module ID replaces the older copy's reasons, or clears them
   // when it has none.
   const recordSkipped =
@@ -1669,18 +1695,18 @@ function header(
         `if (${Q} === null || typeof ${Q} !== "object" || typeof ${Q}.deref !== "function" || ${Q}.deref() !== void 0) ${L}[${J}++] = ${Q}; } ` +
         `${L}.length = ${J}; ${Q} = void 0; } `;
   return (
-    `${GUARD_MARKER}var ${M}, ${S}; try { ` +
+    `${GUARD_MARKER}var ${H}, ${S}, ${M} = { enter(i, t, ...a) { var p = ${S}[i]; return typeof p === "object" ? p.enter() : ${H}.enter(i, t, a); } }; ` +
+    `function ${X}(t, k, v) { try { ${H}.exit(t, k | 0, v); } catch {} } try { ` +
     `var ${Y} = Symbol.for(${jsonLiteral(RUNTIME_SYMBOL_KEY)}), ${G} = globalThis[${Y}]; ` +
-    `if (${G} === void 0) { ${G} = { v: 2, modules: [], skipped: { __proto__: null } }; globalThis[${Y}] = ${G}; } ` +
-    `var ${D} = { id: ${jsonLiteral(moduleId)}, file: ${jsonLiteral(filename)}, sites: ${table.literal}, ` +
-    `skipped: ${jsonLiteral(skipped)}, slots: [${zeros}] }; ` +
+    `if (${G} === void 0) ${G} = globalThis[${Y}] = { v: 2, modules: [], skipped: { __proto__: null } }; ` +
+    `var ${D} = { id: ${jsonLiteral(moduleId)}, file: ${jsonLiteral(filename)}, ...globalThis.JSON.parse(${stringLiteral(lists)}) }; ` +
     table.expand +
     `if (typeof ${G} === "object" && ${G} !== null) { ` +
-    `if (typeof ${G}.module === "function") ${M} = ${G}.module(${D}.id, ${D}.file, ${D}.sites, ${D}.skipped); ` +
+    `if (typeof ${G}.module === "function") ${H} = ${G}.module(${D}.id, ${D}.file, ${D}.sites, ${D}.skipped); ` +
     `else if (${G}.v === 2 && typeof ${G}.modules === "object" && ${G}.modules !== null) { ` +
-    `${recordSkipped}${pushRecord}${M} = ${D}; } } ` +
-    `${S} = typeof ${M} === "object" && ${M} !== null && typeof ${M}.slots === "object" && ${M}.slots !== null ? ${M}.slots : void 0; } ` +
-    `catch (${LONG_LOCALS.error}) { ${M} = ${S} = void 0; } `
+    `${recordSkipped}${pushRecord}${H} = ${D}; } } ` +
+    `${S} = typeof ${H} === "object" && ${H} !== null && typeof ${H}.slots === "object" && ${H}.slots !== null ? ${H}.slots : void 0; } ` +
+    `catch (${LONG_LOCALS.error}) { ${H} = ${S} = void 0; } `
   );
 }
 
@@ -1693,10 +1719,34 @@ function enumMembers(node: t.TSEnumDeclaration): t.TSEnumMember[] {
   return shape.members ?? shape.body?.members ?? [];
 }
 
-/** Rejects reserved names; falls back to the long names if short ones could be observed. */
-function callLocals(program: t.Program): CallLocals | null {
+/**
+ * One guard's own names. Every guard numbers them, because a minifier that renames them compares
+ * a name with every other function that declares it.
+ */
+function numbered({ token, kind, result, error }: CallLocals, slot: number): CallLocals {
+  return { token: token + slot, kind: kind + slot, result: result + slot, error: error + slot };
+}
+
+/** `process.env`, which is never traced: a file that only reads it needs no tracing analysis. */
+function isProcessEnv(node: t.Node): boolean {
+  return (
+    node.type === 'MemberExpression' &&
+    !node.computed &&
+    node.object.type === 'Identifier' &&
+    node.object.name === 'process' &&
+    node.property.type === 'Identifier' &&
+    node.property.name === 'env'
+  );
+}
+
+/**
+ * Rejects reserved names; falls back to the long names if short ones could be observed.
+ * `mayTrace` is false when nothing in the file can start a traced value (see `startsTracing`).
+ */
+function surveyNames(program: t.Program): { locals: CallLocals; mayTrace: boolean } | null {
   const stack: unknown[] = [program];
   let compact = true;
+  let mayTrace = false;
   while (stack.length > 0) {
     const value = stack.pop();
     if (!value || typeof value !== 'object') continue;
@@ -1705,10 +1755,11 @@ function callLocals(program: t.Program): CallLocals | null {
       continue;
     }
     const node = value as Record<string, unknown>;
-    if (typeof node.type !== 'string') continue;
+    if (typeof node.type !== 'string' || isProcessEnv(value as t.Node)) continue;
+    mayTrace ||= startsTracing(value as t.Node);
     if ((node.type === 'Identifier' || node.type === 'JSXIdentifier') && typeof node.name === 'string') {
       if (node.name.startsWith(RESERVED_PREFIX)) return null;
-      if (compact && (SHORT_NAMES.has(node.name) || node.name === 'eval')) compact = false;
+      if (compact && (SHORT_NAME.test(node.name) || node.name === 'eval')) compact = false;
     }
     for (const key of Object.keys(node)) {
       if (key === 'loc' || key === 'extra' || key === 'range') continue;
@@ -1716,7 +1767,7 @@ function callLocals(program: t.Program): CallLocals | null {
       if (child && typeof child === 'object') stack.push(child);
     }
   }
-  return compact ? SHORT_LOCALS : LONG_LOCALS;
+  return { locals: compact ? SHORT_LOCALS : LONG_LOCALS, mayTrace };
 }
 
 /** The names the module scope binds at run time. */
@@ -1847,20 +1898,33 @@ function prologue(slot: number, info: FunctionInfo, { token, kind, result }: Cal
   const receiver = info.noThis ? 'void 0' : 'this';
   const args = info.node.params
     .flatMap((param) => paramName(param))
-    .map((name) => name ?? 'void 0')
-    .join(',');
+    .map((name) => `,${name ?? 'void 0'}`)
+    .join('');
   return (
-    `var ${token}=0,${kind}=0,${result};` +
+    `var ${token},${kind},${result};` +
     // The slot read sits inside the try too: a throwing slot (a getter, a Proxy)
-    // must leave the body running, unobserved.
-    `try{if(typeof ${S}==="object"&&(${result}=${S}[${slot}]))${token}=typeof ${result}==="object"?${result}.enter():${M}.enter(${slot},${receiver},[${args}])}catch{}try{`
+    // must leave the body running, unobserved. `typeof` keeps a call cheap where the
+    // slot array doesn't exist (a function's text run in another place). `<"u"` rules
+    // out "undefined": minifiers turn a comparison with "undefined" into a read of the
+    // array, which throws there.
+    `try{${token}=typeof ${S}<"u"&&${S}[${slot}]&&${M}.enter(${slot},${receiver}${args})}catch{}try{`
   );
 }
 
 function epilogue({ token, kind, result, error }: CallLocals): string {
   return (
-    `}catch(${error}){${kind}=1;${result}=${error};throw ${error}}` +
-    `finally{if(${token})try{${M}.exit(${token},${kind},${result})}catch{}}`
+    `}catch(${error}){throw ${kind}=1,${result}=${error}}` +
+    `finally{${token}&&${X}(${token},${kind},${result})}`
+  );
+}
+
+/** Whether assigning `node` to a name would name it: an anonymous function, arrow or class. */
+function takesName(node: t.Expression): boolean {
+  const value = unwrap(node);
+  return (
+    value?.type === 'ArrowFunctionExpression' ||
+    value?.type === 'FunctionExpression' ||
+    value?.type === 'ClassExpression'
   );
 }
 
@@ -1869,11 +1933,11 @@ function guardFunction(
   source: string,
   info: FunctionInfo,
   slot: number,
-  locals: CallLocals,
-  tail: string
+  locals: CallLocals
 ): void {
   const body = info.node.body;
   const head = prologue(slot, info, locals);
+  const tail = epilogue(locals);
   if (body.type === 'BlockStatement') {
     const directives = body.directives;
     const last = directives[directives.length - 1];
@@ -1885,9 +1949,9 @@ function guardFunction(
     } else {
       at = body.start! + 1;
     }
-    // Falling through to the end resets the candidate, so a return cancelled by a
-    // `finally` that breaks or continues never reports its stale value.
-    const closing = `;${locals.result}=void 0;${tail}`;
+    // Falling through to the end resets the candidate, so a cancelled return never
+    // reports its stale value.
+    const closing = info.cancellableReturn ? `;${locals.result}=void 0;${tail}` : tail;
     if (at === body.end! - 1) {
       // An empty body (`{}`, or only directives): opening and closing go in at one
       // position, in that order.
@@ -1898,13 +1962,14 @@ function guardFunction(
     }
   } else {
     const start = (body.extra?.parenthesized ? (body.extra.parenStart as number) : body.start)!;
-    edits.appendRight(start, `{${head}return ${locals.result}=(0,`);
-    edits.prependLeft(info.node.end!, `);${tail}}`);
+    const named = takesName(body);
+    edits.appendRight(start, `{${head}return ${locals.result}=${named ? '(0,' : ''}`);
+    edits.prependLeft(info.node.end!, `${named ? ')' : ''}${tail}}`);
   }
 }
 
 /**
- * Each return records its value as the candidate; the expression runs once. The
+ * Each return records its value as the candidate; the expression runs once. A
  * `(0, expr)` sequence keeps an anonymous function, arrow or class from taking
  * the candidate's name, as a direct assignment would.
  */
@@ -1915,8 +1980,9 @@ function recordReturn(
   result: string
 ): void {
   if (node.argument) {
-    edits.appendRight(node.argument.start!, `${result}=(0,`);
-    edits.prependLeft(node.argument.end!, ')');
+    const open = takesName(node.argument) ? '(0,' : node.argument.type === 'SequenceExpression' ? '(' : '';
+    edits.appendRight(node.argument.start!, `${result}=${open}`);
+    if (open !== '') edits.prependLeft(node.argument.end!, ')');
   } else {
     // A bare return can end at a line break (automatic semicolon insertion):
     // `return` then `(1);` on the next line returns undefined. Close the inserted

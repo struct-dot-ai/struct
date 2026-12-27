@@ -103,9 +103,9 @@ import { plan, fail } from "./planner.ts";
 const api = process.env.SMOKE_API!;
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 struct.init({ ingestKey: "sk-smoke", endpoint: api, apiUrl: api, serviceName: "${SERVICE}", environment: "${ENVIRONMENT}" });
-// Guard layers, counted by the one argument-free \`.enter()\` each has (a minifier renames the
-// guard locals).
-const layers = (fn: Function) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+// Guard layers, counted by the one \`.enter(n\` each has (a minifier renames the guard
+// locals).
+const layers = (fn: Function) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const guarded = (fn: Function) => layers(fn) > 0;
 async function main() {
   const registry = (globalThis as any)[Symbol.for("struct.observations.runtime/1")];
@@ -260,7 +260,7 @@ const late = readFileSync(join(app, "lib", "late.jsx"), "utf8").replace(/\/\/# s
 writeFileSync(join(app, "lib", "late.jsx"), late);
 writeFileSync(join(app, "lib", "late.ref.mjs"), late);
 const MAPS_BODY = (imports) => `${imports}
-const layers = (fn) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+const layers = (fn) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const at = (fn) => { try { fn(); } catch (e) { const frame = String(e.stack).split("\\n")[1]; return { message: e.message, at: frame.slice(frame.indexOf("(") + 1, -1) }; } };
 export const result = () => ({ errors: { fail: at(() => fail(1)), boom: at(() => boom(2)), multi: at(() => multiFail(3)), late: at(() => late(4)) }, layers: [fail, boom, multiFail, scale, late].map(layers) });
 `;
@@ -368,7 +368,7 @@ writeFileSync(join(app, "lib", "nameless.js"), `export function nameless(n) {\n 
 writeFileSync(join(app, "lib", "null-names.js"), 'export function nullNames(n) {\n  throw new Error("null names " + n);\n}\n//# sourceMappingURL=null-names.js.map\n');
 writeFileSync(join(app, "lib", "null-names.js.map"), JSON.stringify({ version: 3, sources: ["../orig/null-names.ts"], names: null, mappings: "AAAAA;AACA;AACA" }));
 const EDGE_BODY = (imports) => `${imports}
-const layers = (fn) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+const layers = (fn) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const at = (fn) => { try { fn(); } catch (e) { const frame = String(e.stack).split("\\n")[1]; return { message: e.message, at: frame.slice(frame.indexOf("(") + 1, -1) }; } };
 console.log("RESULT " + JSON.stringify({ errors: { hash: at(() => hashed(1)), sep: at(() => sepFail(2)), deco: at(() => deco.explode(3)), suffix: at(() => suffixed(4)), lone: at(() => lone(5)), sectioned: at(() => sectioned(6)), remote: at(() => remote(7)), packed: at(() => packed(8)), nameless: at(() => nameless(9)), nullNames: at(() => nullNames(10)) }, layers: [hashed, sepFail, deco.explode, suffixed, lone, sectioned, remote, packed, nameless, nullNames].map(layers) }));
 `;
@@ -409,7 +409,7 @@ for (const [tag, build] of [
 // (`builder.sharedPlugins`): environment `a` pauses in a later plugin's `load` of the indexed-map
 // file, after Struct's `load` has seen it, while environment `b` builds from start to end; then
 // `a` finishes. The indexed-map file must stay unguarded and the flat-map files keep one layer.
-const atFrame = 'const at = (fn) => { try { fn(); } catch (e) { const frame = String(e.stack).split("\\n")[1]; return frame.slice(frame.indexOf("(") + 1, -1); } return ""; };\nconst layers = (fn) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;';
+const atFrame = 'const at = (fn) => { try { fn(); } catch (e) { const frame = String(e.stack).split("\\n")[1]; return frame.slice(frame.indexOf("(") + 1, -1); } return ""; };\nconst layers = (fn) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;';
 writeFileSync(join(app, "src", "env-a.ts"), `// @ts-nocheck\nimport { sectioned } from "../lib/sectioned.jsx";\nimport { fail } from "../lib/failing.js";\n${atFrame}\nexport const done = true;\nconsole.log("RESULT " + JSON.stringify({ at: [at(() => sectioned(1)), at(() => fail(2))], layers: [sectioned, fail].map(layers) }));\n`);
 writeFileSync(join(app, "src", "env-b.ts"), `// @ts-nocheck\nimport { boom } from "../lib/boom.jsx";\n${atFrame}\nexport const done = true;\nconsole.log("RESULT " + JSON.stringify({ at: [at(() => boom(3))], layers: [boom].map(layers) }));\n`);
 const SHARED = (vite, plugin) => `import { createBuilder } from "${vite}";
@@ -480,7 +480,7 @@ writeFileSync(join(app, "lib", "typed-external.ts"), "export function typedExter
 writeFileSync(join(app, "lib", "typed-external.ts.map"), JSON.stringify({ version: 3, sources: ["../orig/typed-external.ts"], names: [], mappings: "AAAA;AACA;AACA;AACA" }));
 writeFileSync(join(app, "src", "typed.ts"), `import { typedInline } from "../lib/typed-inline";
 import { typedExternal } from "../lib/typed-external";
-const layers = (fn: Function): number => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+const layers = (fn: Function): number => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const at = (fn: () => void): string => { try { fn(); } catch (e) { const frame = String((e as Error).stack).split("\\n")[1]!; return frame.slice(frame.indexOf("(") + 1, -1); } return ""; };
 export function report(): void {
   console.log("RESULT " + JSON.stringify({ values: [typedInline(1), typedExternal(1)], at: [at(() => typedInline(-1)), at(() => typedExternal(-1))], layers: [typedInline, typedExternal, report].map(layers) }));

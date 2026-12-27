@@ -90,9 +90,9 @@ import { plan, fail } from "./planner";
 const api = process.env.SMOKE_API!;
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 struct.init({ ingestKey: "sk-smoke", endpoint: api, apiUrl: api, serviceName: "${SERVICE}", environment: "${ENVIRONMENT}" });
-// Guard layers, counted by the one argument-free \`.enter()\` each has (a minifier renames the
-// guard locals).
-const layers = (fn: Function) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+// Guard layers, counted by the one \`.enter(n\` each has (a minifier renames the guard
+// locals).
+const layers = (fn: Function) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const guarded = (fn: Function) => layers(fn) > 0;
 async function main() {
   const registry = (globalThis as any)[Symbol.for("struct.observations.runtime/1")];
@@ -221,7 +221,7 @@ const build = async (tag) => {
   const text = readFileSync("dist/racy.mjs", "utf8");
   writeFileSync("dist/racy-" + tag + ".mjs", text);
   const { bump } = await import("./dist/racy-" + tag + ".mjs");
-  results.push({ tag, stat: stat(), ids: [...text.matchAll(/id: "([^"]+)"/g)].map((m) => m[1]), guards: (text.match(/\\.enter\\(\\)/g) ?? []).length, value: bump(1) });
+  results.push({ tag, stat: stat(), ids: [...text.matchAll(/id: "([^"]+)"/g)].map((m) => m[1]), guards: (text.match(/\\.enter\\(\\d/g) ?? []).length, value: bump(1) });
 };
 await build("before");
 const { mtimeNs } = stat();

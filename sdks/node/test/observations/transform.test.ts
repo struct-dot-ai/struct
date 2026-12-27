@@ -633,6 +633,7 @@ export function breakCancels() { for (const i of [1, 2]) { try { return 'stale' 
 export function continueCancels() { for (let i = 0; i < 2; i++) { try { return 'stale' + i; } finally { continue; } } }
 export function labeledBreak() { outer: for (;;) { for (;;) { try { return 'stale'; } finally { break outer; } } } }
 export function bareReturnAfterCancel() { for (;;) { try { return 'stale'; } finally { break; } } return; }
+export function closeThrows() { try { for (const x of { [Symbol.iterator]: () => ({ next: () => ({ done: false, value: 'stale' }), return() { throw new Error('close'); } }) }) return x; } catch {} }
 export function early(a: boolean) { if (a) return 'early'; return 'late'; }
 export function fallThrough() { const x = 1; void x; }
 export function throwsValue() { throw 'a string'; }
@@ -662,6 +663,7 @@ describe('exactly one ending per call', () => {
     ['continueCancels', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
     ['labeledBreak', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
     ['bareReturnAfterCancel', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
+    ['closeThrows', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
     ['early', [true], { ok: true, value: 'early' }, { kind: 0, value: 'early' }],
     ['early', [false], { ok: true, value: 'late' }, { kind: 0, value: 'late' }],
     ['fallThrough', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
@@ -818,6 +820,21 @@ describe('exactly one ending per call', () => {
     expect(endings(runtime.calls)).toEqual([{ symbol: 'throwingArrow', kind: 1, value: thrown }]);
   });
 
+  it('reports the last value of a returned sequence', () => {
+    const runtime = installRuntime();
+    const m = run(
+      [
+        'let n = 0;',
+        'export function bare() { return n++, n * 10; }',
+        'export function wrapped() { return (n++, n * 10); }',
+        'export const concise = () => (n++, n * 10);',
+        '',
+      ].join('\n')
+    );
+    expect([m.bare(), m.wrapped(), m.concise()]).toEqual([10, 20, 30]);
+    expect(endings(runtime.calls).map((e) => e.value)).toEqual([10, 20, 30]);
+  });
+
   it('evaluates each return expression exactly once', () => {
     installRuntime();
     const m = run(ENDINGS);
@@ -922,6 +939,8 @@ describe('what stays the same', () => {
       'export const concise = () => () => 1;',
       'export const conciseClass = () => class {};',
       'export const parenthesized = () => (function () {});',
+      'export function asserted() { return (() => 1) as () => number; }',
+      'export const conciseAsserted = () => (class {}) as unknown as { name: string };',
       'export function named() { return function inner() {}; }',
       '',
     ].join('\n');
@@ -1172,6 +1191,27 @@ describe('dormant guards', () => {
     }
   });
 
+  it("let a throwing function's text throw its own error elsewhere", () => {
+    installRuntime();
+    const copy = vm.runInNewContext(`(${run(ENDINGS).throwsValue.toString()})`);
+    let thrown: unknown;
+    try {
+      copy();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBe('a string');
+  });
+
+  it("read the slot array through typeof first, so that a function's text throws nothing elsewhere", () => {
+    // Even a caught throw would add microseconds to every call there. SWC and Terser turn a
+    // comparison with "undefined" into a plain read, which throws.
+    installRuntime();
+    const text: string = run(ENDINGS).early.toString();
+    expect(text.indexOf('__struct_obs_')).toBe(text.indexOf('typeof __struct_obs_s') + 'typeof '.length);
+    expect(text).not.toContain('"undefined"');
+  });
+
   it('see an undefined slot array during an import cycle before the header runs', () => {
     // A hoisted function called before the module header ran (as in an ES module
     // import cycle) must run untouched: the slot array is a hoisted, still-undefined var.
@@ -1194,7 +1234,7 @@ describe('compact guards', () => {
     ).join('\n');
     const result = guard(source, 'src/large.mjs');
     expect(result.sites).toHaveLength(count);
-    expect(result.code.length - source.length).toBeLessThan(count * 320);
+    expect(result.code.length - source.length).toBeLessThan(count * 250);
   });
 
   it.each([15, 16, 100])('preserves %i sites and separate empty parameter arrays', (count) => {
@@ -1240,8 +1280,18 @@ describe('compact guards', () => {
     expect(new mod.Worker().run(3)).toBe(4);
   });
 
+  it('registers names with quotes, backslashes and line separators as they are', () => {
+    const source = String.raw`export const o = { 'it\'s "\\" \n \u2028'() { return 1; }, plain(it) { return it; } };`;
+    const result = guard(source);
+    const { modules } = installRuntime();
+    const m = evaluate(result.code, 'src/mod.ts');
+    expect(m.o.plain(2)).toBe(2);
+    expect(result.skipped[0]!.symbol).toContain('\u2028');
+    expect(modules[0]).toMatchObject({ sites: result.sites, skipped: result.skipped });
+  });
+
   it('does not shadow a compact name used through an escaped identifier', () => {
-    const source = String.raw`const \u0024r = 7; export function run() { return \u0024r; }`;
+    const source = String.raw`const \u0024r0 = 7; export function run() { return \u0024r0; }`;
     const runtime = installRuntime();
     const guarded = run(source);
     expect(guarded.run()).toBe(evaluate(source, 'src/mod.ts').run());
@@ -1252,7 +1302,7 @@ describe('compact guards', () => {
     const source = String.raw`export function run(code) { return \u0065val(code); }`;
     const runtime = installRuntime();
     const guarded = run(source);
-    const expression = 'typeof $t';
+    const expression = 'typeof $t0';
     expect(guarded.run(expression)).toBe(evaluate(source, 'src/mod.ts').run(expression));
     expect(endings(runtime.calls)).toEqual([{ symbol: 'run', kind: 0, value: 'undefined' }]);
   });
@@ -2015,9 +2065,9 @@ describe("'use server' Server Actions", () => {
       'makePage.inlineExpr',
     ]);
     // makePage uses `this`; inline Server Actions use `void 0`.
-    expect(result.code).toContain('enter(0,this,[])');
-    expect(result.code).toContain('enter(1,void 0,[name])');
-    expect(result.code).toContain('enter(2,void 0,[name])');
+    expect(result.code).toContain('.enter(0,this)');
+    expect(result.code).toContain('.enter(1,void 0,name)');
+    expect(result.code).toContain('.enter(2,void 0,name)');
 
     // Directives stay valid inside the inline action bodies.
     const ast = parse(result.code, { sourceType: 'module', plugins: ['typescript'] }).program;
@@ -3984,6 +4034,41 @@ describe('preserveFileTracing (NFT file-tracing protection)', () => {
     const offMode = guard(source, 'src/budget-exhausted.ts', { preserveFileTracing: false });
     expect(symbols(offMode)).toEqual(['setup', 'loadExhausted', 'exhaustedSibling']);
     expect(skippedAs(offMode)).toEqual({});
+  });
+
+  it('repeats only the steps that can still change while the alias graph settles', () => {
+    // Each pass carries `process` one name further, against the order of the statements.
+    const measure = (count: number): { calls: number; exhausted: boolean; first: number } => {
+      const shifts = Array.from({ length: count }, (_, i) => `a${i} = a${i + 1};`).join(' ');
+      const names = Array.from({ length: count + 1 }, (_, i) => `a${i}`);
+      const ast = parse(`let ${names.join(', ')}; ${shifts} a${count} = process;`, { sourceType: 'module' });
+      const stats = { classifyCalls: 0 };
+      const table = analyzeFileTracingScopes(ast.program, new Set(names), () => true, stats);
+      return { calls: stats.classifyCalls, exhausted: table.exhausted, first: table.program.get('a0')! };
+    };
+    const settled = measure(1022);
+    expect(settled).toMatchObject({ exhausted: false, first: measure(1).first });
+    expect(settled.first).not.toBe(0);
+    expect(settled.calls).toBeLessThan(1022 * 5);
+    expect(measure(1024)).toMatchObject({ exhausted: true });
+  });
+
+  it('finds a traced API however its module or name is spelled', () => {
+    for (const body of [
+      String.raw`return globalThis['pro\u0063ess'].cwd();`,
+      String.raw`return pro\u0063ess.cwd();`,
+      String.raw`return require('f\s').readFileSync('a');`,
+      'const { readFileSync } = require(`fs`); return readFileSync("a");',
+      'const env = process; return env.cwd();',
+      'return [process.env.HOME, process.cwd()];',
+      'return __dirname;',
+    ]) {
+      const result = guard(`export function f() { ${body} }\nexport function g() { return process.env.HOME; }\n`, 'src/spelled.ts', {
+        preserveFileTracing: 'function',
+      });
+      expect(symbols(result), body).toEqual(['g']);
+      expect(skippedAs(result), body).toEqual({ f: 'unsupported_capability:file_tracing' });
+    }
   });
 
   it('ignores noncomputed property keys in assignment loop patterns while still checking computed keys and defaults', () => {

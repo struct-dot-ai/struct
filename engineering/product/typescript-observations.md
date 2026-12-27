@@ -20,7 +20,12 @@ Identify each by lexical path so similarly named operations can be distinguished
 Large modules can store guard metadata compactly in the generated code. Both immediate and
 deferred registration must receive the same ordered sites and individual parameter arrays.
 
-See the tests `names every eligible function by its lexical path`, `keeps the emitted code small for many eligible functions`
+Bundlers parse and shrink the code added to every function, so keep it small and write what all
+guards share once per file. Only an observed call may use that shared code: an app can run a guarded
+function's text in another place, where nothing of its file exists.
+
+See the tests `names every eligible function by its lexical path`, `keeps the emitted code small for many eligible functions`,
+`let a toString()-serialized function run elsewhere without throwing`
 and `expands mixed sites before lazy CommonJS registration without calling module bindings`.
 
 Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.test.ts)

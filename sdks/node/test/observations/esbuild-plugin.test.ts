@@ -445,7 +445,7 @@ describe('the esbuild plugin', () => {
         'function g(n: number) {',
         '  return n + 1;',
         '}',
-        'console.log("RESULT " + JSON.stringify({ values: [g(1)], guarded: { g: /\\.enter\\(\\)/.test(String(g)) }, at: "" }));',
+        'console.log("RESULT " + JSON.stringify({ values: [g(1)], guarded: { g: /\\.enter\\(\\d/.test(String(g)) }, at: "" }));',
         '',
       ].join('\n')
     );
@@ -500,7 +500,7 @@ describe('the esbuild plugin', () => {
       [
         'import { typed } from "./typed.js";',
         'import { view } from "./view";',
-        'const guarded = (fn: Function) => /\\.enter\\(\\)/.test(String(fn));',
+        'const guarded = (fn: Function) => /\\.enter\\(\\d/.test(String(fn));',
         'console.log("RESULT " + JSON.stringify({ values: [typed(1), view(2)], guarded: { typed: guarded(typed), view: guarded(view) }, at: "" }));',
         '',
       ].join('\n')
@@ -579,7 +579,7 @@ describe('the esbuild plugin', () => {
         'import { refuse as external } from "../lib/external.js";',
         'import { refuse as inline } from "../lib/inline.js";',
         'const where = (fn: (o: { id: number }) => never) => { try { fn({ id: 1 }); } catch (e) { return String((e as Error).stack).split("\\n")[1]!.trim(); } return ""; };',
-        'console.log("RESULT " + JSON.stringify({ values: [where(external), where(inline)], guarded: { external: /\\.enter\\(\\)/.test(String(external)) }, at: "" }));',
+        'console.log("RESULT " + JSON.stringify({ values: [where(external), where(inline)], guarded: { external: /\\.enter\\(\\d/.test(String(external)) }, at: "" }));',
         '',
       ].join('\n')
     );
@@ -645,7 +645,7 @@ describe('the esbuild plugin', () => {
           '  function helper() {}',
           '  return arguments[0] === helper;',
           '}',
-          'console.log("RESULT " + JSON.stringify({ values: [f(1)], guarded: { f: /\\.enter\\(\\)/.test(String(f)) }, at: "" }));',
+          'console.log("RESULT " + JSON.stringify({ values: [f(1)], guarded: { f: /\\.enter\\(\\d/.test(String(f)) }, at: "" }));',
           '',
         ].join('\n')
       );
@@ -684,7 +684,7 @@ describe('the esbuild plugin', () => {
         '  function helper() {}',
         '  return arguments[0] === helper;',
         '}',
-        'console.log("RESULT " + JSON.stringify({ values: [f(1)], guarded: { f: /\\.enter\\(\\)/.test(String(f)) }, at: "" }));',
+        'console.log("RESULT " + JSON.stringify({ values: [f(1)], guarded: { f: /\\.enter\\(\\d/.test(String(f)) }, at: "" }));',
         '',
       ].join('\n')
     );
@@ -738,7 +738,7 @@ describe('the esbuild plugin', () => {
         'import { boom } from "../lib/watched.js";',
         'let at = "";',
         'try { boom({ id: 1 }); } catch (e) { at = String((e as Error).stack).split("\\n")[1]!.trim(); }',
-        'console.log("RESULT " + JSON.stringify({ values: [], guarded: { boom: /\\.enter\\(\\)/.test(String(boom)) }, at }));',
+        'console.log("RESULT " + JSON.stringify({ values: [], guarded: { boom: /\\.enter\\(\\d/.test(String(boom)) }, at }));',
         '',
       ].join('\n')
     );
@@ -802,7 +802,7 @@ describe('the esbuild plugin', () => {
         'import * as math from "./math";',
         'import text from "./math" with { type: "text" };',
         'import bytes from "./math" with { type: "bytes" };',
-        'const guarded = (fn: Function) => /\\.enter\\(\\)/.test(String(fn));',
+        'const guarded = (fn: Function) => /\\.enter\\(\\d/.test(String(fn));',
         'if (new TextDecoder().decode(bytes as Uint8Array) !== text) throw new Error("bytes differ from text");',
         'console.log("RESULT " + JSON.stringify({ values: [math.add(1, 2), text, Array.from(bytes as Uint8Array).length], guarded: { add: guarded(math.add) }, at: "" }));',
         '',
@@ -924,7 +924,7 @@ describe('the esbuild plugin', () => {
         '  function helper() {}',
         '  return arguments[0] === helper;',
         '}',
-        'console.log("RESULT " + JSON.stringify({ values: [f(1)], guarded: { f: /\\.enter\\(\\)/.test(String(f)) }, at: "" }));',
+        'console.log("RESULT " + JSON.stringify({ values: [f(1)], guarded: { f: /\\.enter\\(\\d/.test(String(f)) }, at: "" }));',
         '',
       ].join('\n')
     );
@@ -969,7 +969,7 @@ describe('the esbuild plugin', () => {
           'export function sibling(n) {',
           '  return n + 1;',
           '}',
-          `console.log("RESULT " + JSON.stringify({ values: [helper(${JSON.stringify(dataFile)}), sibling(41)], guarded: { helper: (String(helper).match(/\\.enter\\(\\)/g) ?? []).length, sibling: (String(sibling).match(/\\.enter\\(\\)/g) ?? []).length }, at: "" }));`,
+          `console.log("RESULT " + JSON.stringify({ values: [helper(${JSON.stringify(dataFile)}), sibling(41)], guarded: { helper: (String(helper).match(/\\.enter\\(\\d/g) ?? []).length, sibling: (String(sibling).match(/\\.enter\\(\\d/g) ?? []).length }, at: "" }));`,
           '',
         ].join('\n')
       );
