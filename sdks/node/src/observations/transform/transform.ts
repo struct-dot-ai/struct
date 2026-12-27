@@ -259,10 +259,10 @@ const COMPILER_HELPERS = new Set(
   ).split(' ')
 );
 /** Unprefixed helpers that Babel and SWC write only next to the helper that calls them. */
-const HELPER_COMPANIONS: Readonly<Record<string, readonly string[]>> = {
-  ownKeys: ['objectSpread', 'objectSpread2', 'objectSpreadProps'],
-  asyncGeneratorStep: ['asyncToGenerator'],
-};
+const HELPER_COMPANIONS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['ownKeys', ['objectSpread', 'objectSpread2', 'objectSpreadProps']],
+  ['asyncGeneratorStep', ['asyncToGenerator']],
+]);
 const TEMPORAL_WORKFLOW = '@temporalio/workflow';
 
 export { pathExclusion };
@@ -556,7 +556,7 @@ function compilerHelpers(body: t.Statement[]): Set<t.Node> {
   }
   const helpers = new Set<t.Node>();
   for (const node of declarations) {
-    const companions = HELPER_COMPANIONS[node.id!.name];
+    const companions = HELPER_COMPANIONS.get(node.id!.name);
     if (helperName(node.id!.name) !== null || companions?.some((name) => found.has(name))) {
       helpers.add(node);
     }

@@ -481,6 +481,20 @@ describe('symbols and ambiguity', () => {
     expect(symbols(guard(own))).toEqual(['ownKeys']);
   });
 
+  it.each(Object.getOwnPropertyNames(Object.prototype))(
+    'guards a top-level function named %s, and the function next to it',
+    (name) => {
+      const source = `function ${name}(x) { return x + 1; }\nfunction next(x) { return x + 2; }\nexport const both = [${name}, next];\n`;
+      const runtime = installRuntime();
+      const { both } = run(source);
+      expect(both.map((fn: (x: number) => number) => fn(1))).toEqual([2, 3]);
+      expect(endings(runtime.calls).map((e) => `${e.symbol}=${String(e.value)}`)).toEqual([
+        `${name}=2`,
+        'next=3',
+      ]);
+    }
+  );
+
   it('names CommonJS exports by the export name', () => {
     const source =
       "'use strict';\nexports.handler = async (event) => event;\nmodule.exports.other = function () { return 1; };\n";
