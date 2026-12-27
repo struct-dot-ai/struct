@@ -356,10 +356,13 @@ async function unhandledIn(use: () => Promise<void>): Promise<unknown[]> {
   const errors: unknown[] = [];
   const listeners = process.rawListeners("unhandledRejection") as NodeJS.UnhandledRejectionListener[];
   process.removeAllListeners("unhandledRejection").on("unhandledRejection", (error) => errors.push(error));
-  await use();
-  await wait(5);
-  process.removeAllListeners("unhandledRejection");
-  for (const listener of listeners) process.on("unhandledRejection", listener);
+  try {
+    await use();
+    await wait(5);
+  } finally {
+    process.removeAllListeners("unhandledRejection");
+    for (const listener of listeners) process.on("unhandledRejection", listener);
+  }
   return errors;
 }
 
@@ -410,6 +413,46 @@ describe.each<[string, typeof promised]>([
     expect(await unhandledIn(unawaited)).toEqual(reported);
   });
 
+  it.each<[string, () => unknown, unknown[]]>([
+    ["isn't a promise", () => ({ then: (_use: unknown, fail: any) => void fail(lost) }), []],
+    ["is a promise", () => Promise.reject(lost), [lost]],
+  ])("may give that to two calls, through two copies of Struct: Node reports it as without Struct if it %s", async (_what, next, reported) => {
+    const stream = streamOver(() => ({ ...newReader(), next: next as never }));
+    const create = createFrom(wrap(() => stream), [wrapCreate, otherCopy.wrapCreate]);
+    const unawaited = async () => {
+      await create();
+      void (await create())[Symbol.asyncIterator]().next();
+    };
+    expect(await unhandledIn(unawaited)).toEqual(reported);
+    await setupBoth();
+    expect(await unhandledIn(unawaited)).toEqual(reported);
+  });
+
+  it("may give something that is only like a promise: the app can use all it has", async () => {
+    class Query {
+      #answer = Promise.resolve(ended);
+      id = "query";
+      then(...uses: any[]) {
+        return this.#answer.then(...uses);
+      }
+      catch(use: any) {
+        return this.#answer.catch(use);
+      }
+      finally(use: any) {
+        return this.#answer.finally(use);
+      }
+    }
+    const create = createFrom(wrap(() => streamOver(() => newReader({ returns: new Query() }))));
+    const use = async () => {
+      const given: any = (await create())[Symbol.asyncIterator]().return!();
+      const last = vi.fn();
+      return [given instanceof Query, given.id, await given, await given.catch(broken), await given.finally(last), last.mock.calls];
+    };
+    const withoutStruct = await use();
+    await setupBoth();
+    expect(await use()).toEqual(withoutStruct);
+  });
+
   it.each<[string, PropertyDescriptor]>([
     ["is a number", { value: 5 }],
     ["gives a number", { value: () => 5 }],
@@ -451,29 +494,64 @@ it("a call whose stream won't open ends with that error, and the others on that 
   expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual([OK, ERROR, OK]);
 });
 
-/** What a `return()` may give, and the error the app gets if it awaits that. */
-const oddReturns: [string, object, Error?][] = [
-  ["an object whose then() can't be looked up", Object.defineProperty({}, "then", { get: broken }), new Error("broken")],
-  ["a promise of its own kind whose then() fails", new (class extends Promise<never> { override then = broken })(() => undefined), new Error("broken")],
-  ["an object whose then() answers and then fails", { then: (use: any) => (use({ done: true }), broken()) }],
+/** How often `then` was looked up and called on each object that `onlyOnce` made. */
+let asked: { lookUps: number; calls: number }[] = [];
+
+/** Gives `on` a `then()` that works only once. Without `then`, looking it up fails. */
+function onlyOnce(then?: (use: any, fail: any) => unknown, on: object = {}): object {
+  const count = { lookUps: 0, calls: 0 };
+  asked.push(count);
+  return Object.defineProperty(on, "then", {
+    get() {
+      if (count.lookUps++ || !then) return broken();
+      return (use: unknown, fail: unknown) => (count.calls++ ? broken() : then(use, fail));
+    },
+  });
+}
+
+/** What a `return()` may give. */
+const oddReturns: [string, () => object][] = [
+  ["an object whose then() can't be looked up", () => onlyOnce()],
+  ["a promise of its own kind whose then() fails", () => onlyOnce(broken, new OwnKind(() => undefined))],
+  ["an object whose then() answers and then fails", () => onlyOnce((use) => (use({ done: true }), broken()))],
+  ["an object whose then() gives an error and then fails", () => onlyOnce((_use, fail) => (fail(lost), broken()))],
 ];
 
-it.each(oddReturns)("calls that share a stream whose return() gives %s end as they do for the app", async (_what, returns, error) => {
-  const { spanExporter } = await setupBoth();
-  const stream = streamOver(() => newReader({ returns }));
-  const contexts: Array<WeakRef<object>> = [];
-  for (const [n, session] of sessions.entries()) {
-    contexts.push(await callIn(session, createFrom(async () => stream), async () => {
-      if (n % 2) return void expect(await read(stream, { leaveAfter: 1 })).toEqual([events[0], ...(error ? [error] : [])]);
-      const reader = stream[Symbol.asyncIterator]();
-      await reader.next();
-      expect(reader.return!()).toBe(returns);
-    }));
-  }
-  expect(left([stream], [stream.controller])).toBe(0);
-  stream.controller.abort();
-  expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual(sessions.map(() => (error ? SpanStatusCode.ERROR : SpanStatusCode.OK)));
-  await expectFreed(contexts);
+/** The app's reader of `stream`, once it has read one event. */
+async function readOne(stream: Stream): Promise<Reader> {
+  const reader = stream[Symbol.asyncIterator]() as Reader;
+  await reader.next();
+  return reader;
+}
+
+describe.each(oddReturns)("calls that share a stream whose return() gives %s", (_what, gives) => {
+  it.each<[string, (stream: Stream) => Promise<unknown>]>([
+    ["leaves a loop early", (stream) => read(stream, { leaveAfter: 1 })],
+    ["calls return() and awaits it", async (stream) => (await readOne(stream)).return!()],
+    ["calls return() and never awaits it", async (stream) => void (await readOne(stream)).return!()],
+  ])("end as they do for the app when it %s", async (_how, leave) => {
+    const stream = streamOver(() => newReader({ returns: gives() }));
+    const withoutStruct = await Promise.allSettled([leave(stream)]);
+    asked = [];
+    const [answer] = await Promise.allSettled([gives()]);
+    const [once] = asked.splice(0);
+    const { spanExporter } = await setupBoth();
+    const contexts: Array<WeakRef<object>> = [];
+    const unhandled = await unhandledIn(async () => {
+      for (const session of sessions) {
+        contexts.push(await callIn(session, createFrom(async () => stream), async () => {
+          expect(await Promise.allSettled([leave(stream)])).toEqual(withoutStruct);
+        }));
+      }
+    });
+    expect(unhandled).toEqual([]);
+    expect(asked).toEqual(sessions.map(() => once));
+    expect(left([stream], [stream.controller])).toBe(0);
+    stream.controller.abort();
+    const status = answer!.status === "rejected" ? SpanStatusCode.ERROR : SpanStatusCode.OK;
+    expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual(sessions.map(() => status));
+    await expectFreed(contexts);
+  });
 });
 
 it("leaves a stream alone whose request was aborted before the app got it", async () => {
@@ -716,7 +794,7 @@ const noReader: Way[] = [
   { how: "it won't open", options: { streamFrom: () => streamOver(broken) }, happens: ({ stream }) => read(stream) },
   { how: "its reader is a number", options: { streamFrom: () => readerless() }, happens: ({ stream }) => read(stream) },
 ];
-const cantAwait: Way = { how: "the app leaves early, and can't await what return() gives", behavior: { returns: oddReturns[0]![1] }, happens: ({ stream }) => read(stream, { leaveAfter: 1 }) };
+const cantAwait: Way = { how: "the app leaves early, and can't await what return() gives", behavior: { returns: oddReturns[0]![1]() }, happens: ({ stream }) => read(stream, { leaveAfter: 1 }) };
 const aborted: Way = { how: "it is aborted", happens: (_shared, controllers) => controllers.forEach((controller) => controller.abort()) };
 const lateEnd: Way = {
   how: "LangChain reports the end, after the last read",
@@ -898,6 +976,40 @@ describe("LangChain calls that share a stream", () => {
     const { handler, stream, generator, call } = sharedLangchain((await setupBoth()).sdk, { fails: ending.fails }, { chain: of === "chain" });
     const signal = { aborted: false, addEventListener: () => undefined, removeEventListener: broken };
     expect(await read(await call(signal), ending)).toEqual(expected(ending));
+    expect(handler.openRuns).toBe(0);
+    expect(left([stream, generator])).toBe(0);
+  });
+});
+
+/** `answer` in an object that isn't a promise. Node doesn't report an error in it that nobody awaits. */
+const unlikeAPromise = (answer: Promise<unknown>) => (answer.catch(() => undefined), onlyOnce((...uses) => void answer.then(...uses)));
+
+describe.each<[string, (answer: Promise<unknown>) => unknown, (answer: any) => unknown]>([
+  ["its generator's answer, which isn't a promise", unlikeAPromise, (answer) => answer],
+  ["its generator's answer, which isn't a promise, in a promise", unlikeAPromise, (answer) => Promise.resolve(answer)],
+  ["its generator's promise", (answer) => answer, (answer) => answer],
+])("a LangChain stream that hands on %s", (_what, gives, handOn) => {
+  it.each<[string, (stream: Stream) => Promise<unknown>]>([
+    ["awaits", async (stream) => (await read(stream)).map((got) => (got === lost ? "that very error" : got))],
+    ["never awaits", async (stream) => void (await readOne(stream)).next()],
+  ])("ends as without Struct when the app %s an error in it", async (_how, use) => {
+    const streamFrom = (generator: Reader) => {
+      const { next } = generator;
+      generator.next = () => gives(next()) as never;
+      return Object.assign(ReusableStream.fromAsyncGenerator(generator), { next: () => handOn(generator.next()) });
+    };
+    const outcome = async (stream: Stream) => {
+      let got: unknown;
+      const unhandled = await unhandledIn(async () => void (got = await use(stream)));
+      return { got, unhandled };
+    };
+    const withoutStruct = await outcome(streamFrom(newReader({ fails: true })));
+    const { sdk, spanExporter } = await setupBoth();
+    const { handler, stream, generator, call } = sharedLangchain(sdk, { fails: true }, { streamFrom });
+    asked = [];
+    expect(await outcome(await call())).toEqual(withoutStruct);
+    expect(asked).toEqual(asked.map(() => ({ lookUps: 1, calls: 1 })));
+    expect(spanExporter.getFinishedSpans().map((span) => span.status.code)).toEqual([SpanStatusCode.ERROR]);
     expect(handler.openRuns).toBe(0);
     expect(left([stream, generator])).toBe(0);
   });

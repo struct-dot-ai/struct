@@ -67,6 +67,7 @@ export function settle<T>(
   } catch (err) {
     onError(err);
   }
+  let settled: Promise<T>;
   try {
     const then = given?.then;
     if (typeof then !== "function") return onResult(given) as any;
@@ -75,21 +76,20 @@ export function settle<T>(
     // Any other then() may let an error crash the app, so it gets functions that never throw. If it
     // throws after it has answered, that answer counts, as for `await`.
     let threw = true;
-    const settled = new Promise<T>((...settlers) => {
+    settled = new Promise<T>((...settlers) => {
       Reflect.apply(then, given, settlers);
       threw = false;
     }).then(onResult, onError);
-    // Without Struct, Node reports an error the app never awaits only if this is a promise.
-    if (threw || !types.isPromise(given)) settled.catch(() => undefined);
-    return threw ? given : settled;
+    if (types.isPromise(given) && !threw) return settled;
   } catch (err) {
-    try {
-      onError(err);
-    } catch {
-      // The app gets this error too, if it awaits what the package gave.
-    }
-    return given;
+    settled = new Promise(() => onError(err));
   }
+  // The rest isn't a promise, or its then() fails. The app gets a stand-in for it that passes on what
+  // Struct was told, since a then() may work only once. The stand-in isn't a promise either: Node
+  // reports an error in one that the app never awaits.
+  settled.catch(() => undefined);
+  const own = { then: settled.then.bind(settled), catch: settled.catch.bind(settled), finally: settled.finally.bind(settled) };
+  return Object.create(given, Object.getOwnPropertyDescriptors(own));
 }
 
 /**
