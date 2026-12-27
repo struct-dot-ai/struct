@@ -1203,13 +1203,13 @@ describe('dormant guards', () => {
     expect(thrown).toBe('a string');
   });
 
-  it("read the slot array through typeof first, so that a function's text throws nothing elsewhere", () => {
-    // Even a caught throw would add microseconds to every call there. SWC and Terser turn a
-    // comparison with "undefined" into a plain read, which throws.
+  it("compare the slot array's type first, so that a function's text throws nothing elsewhere", () => {
+    // Even a caught throw would add microseconds to every call there. The comparison is with
+    // "object": SWC and Terser turn one with "undefined" into a plain read, which throws.
     installRuntime();
     const text: string = run(ENDINGS).early.toString();
-    expect(text.indexOf('__struct_obs_')).toBe(text.indexOf('typeof __struct_obs_s') + 'typeof '.length);
-    expect(text).not.toContain('"undefined"');
+    const first = text.indexOf('__struct_obs_') - 'typeof '.length;
+    expect(text.slice(first)).toMatch(/^typeof __struct_obs_s ?=== ?"object"/);
   });
 
   it('see an undefined slot array during an import cycle before the header runs', () => {

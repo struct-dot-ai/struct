@@ -1904,10 +1904,10 @@ function prologue(slot: number, info: FunctionInfo, { token, kind, result }: Cal
     `var ${token},${kind},${result};` +
     // The slot read sits inside the try too: a throwing slot (a getter, a Proxy)
     // must leave the body running, unobserved. `typeof` keeps a call cheap where the
-    // slot array doesn't exist (a function's text run in another place). `<"u"` rules
-    // out "undefined": minifiers turn a comparison with "undefined" into a read of the
+    // slot array doesn't exist (a function's text run in another place). It compares with
+    // "object", because minifiers turn a comparison with "undefined" into a read of the
     // array, which throws there.
-    `try{${token}=typeof ${S}<"u"&&${S}[${slot}]&&${M}.enter(${slot},${receiver}${args})}catch{}try{`
+    `try{typeof ${S}==="object"&&${S}[${slot}]&&(${token}=${M}.enter(${slot},${receiver}${args}))}catch{}try{`
   );
 }
 
