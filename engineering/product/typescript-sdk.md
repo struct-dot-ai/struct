@@ -143,8 +143,8 @@ Verified by: [openai.test.ts](../../sdks/node/test/integrations/openai.test.ts)
 
 ## SDK-TS-15 — An Anthropic stream's span ends when the stream ends
 
-Keep the Anthropic chat span open for raw and helper streams. End once on exhaustion, early exit,
-abort or failure. Abort and failure mark the span as an error.
+Keep the Anthropic chat span open for raw and helper streams. End once on the last event, exhaustion,
+early exit, abort or failure. Abort and failure mark the span as an error.
 
 See the test `create({stream:true}) ends the chat span when the raw Stream is consumed`.
 
@@ -482,3 +482,32 @@ integrations by default while honoring explicit options and environment opt-outs
 See the test `enables all AI integrations by default`.
 
 Verified by: [lazy-instrumentation.test.ts](../../sdks/node/test/lazy-instrumentation.test.ts)
+
+## SDK-TS-83 — A Claude call the app drops ends at its last piece
+
+An application can stop reading the stream of `messages.create({ stream: true })` without telling it.
+Its loop may wait for a visitor who has left, for example. Nobody reports an end then. Only the stream
+and the readers opened on it can still go on with the call, so once Node has cleared them all, end its
+span.
+
+Give it the time when the application got its last piece, or the stream if it has read none. Record the
+answer and the token counts up to there. Leave the status unset, because leaving early is not an error.
+Never end a call that the application can still read, however slowly it does.
+
+What Struct keeps until then must not lead to the stream, or Node never clears it. The application's
+arguments can, for example through its abort signal, so keep none of them.
+
+Follow the readers of `tee()` too. Up to 0.133, Anthropic's package opens them with `iterator()`, not
+with `[Symbol.asyncIterator]()`. Take that from the source of the stream's methods and never call one to
+find out. The stream may be the application's own, and the call could open or split it.
+
+Struct gets such a call later than it ended, because Node clears memory only when it needs to. If the
+process stops first, the call is lost.
+
+An application that reads by hand can stop at the last event, `message_stop`, without asking whether
+more is coming. So that event ends the call as a success, and a later abort or failure doesn't change it.
+
+See the tests `ends at its last piece if the app`, `isn't ended while the app` and
+`ends with its last event, even if the app doesn't read on to the end`.
+
+Verified by: [anthropic-dropped-streams.test.ts](../../sdks/node/test/integrations/anthropic-dropped-streams.test.ts)

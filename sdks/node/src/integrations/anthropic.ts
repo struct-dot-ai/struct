@@ -6,7 +6,7 @@ import {
   type Span,
   type Tracer,
 } from "@opentelemetry/api";
-import type { Logger } from "@opentelemetry/api-logs";
+import type { Logger, LogRecord } from "@opentelemetry/api-logs";
 
 import {
   ensurePendingToolCallsSlot,
@@ -475,9 +475,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     const liveCtx = ctx;
     const storeSnapshot = snapshotStore();
 
-    // What Anthropic has reported so far, recorded however the stream ends.
-    const usage: AnthropicUsage = {};
-    let fallbackModel: string | undefined;
+    const acc: AnswerSoFar = { usage: {} };
+    const { usage } = acc;
     const readEvent = (event: {
       message?: { usage?: AnthropicUsage };
       usage?: AnthropicUsage;
@@ -486,7 +485,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       updateUsage(usage, event?.message?.usage ?? event?.usage);
       // Another model takes over here. message_start named the one that declined.
       if (event?.content_block?.type === "fallback") {
-        fallbackModel = event.content_block.to?.model ?? fallbackModel;
+        acc.fallbackModel = event.content_block.to?.model ?? acc.fallbackModel;
       }
     };
     /** Takes the call off its stream, and off the stream's signal. Other calls may get that stream. */
@@ -519,7 +518,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                   sdk,
                   {
                     ...result,
-                    model: fallbackModel ?? result.model,
+                    model: acc.fallbackModel ?? result.model,
                     usage: result.usage && { ...result.usage, ...usage },
                   },
                   logger,
@@ -750,12 +749,9 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         finalize(undefined, undefined); // not iterable — end the span rather than leak it
         return raw;
       }
-      // A raw stream that is awaited but never iterated would otherwise leak
-      // its span — finalize() only fires through the iterator hooks below.
       // Anthropic's Stream carries an AbortController; close the span if the
-      // request is aborted before/without iteration. Residual (documented,
-      // accepted): a stream awaited, never iterated, AND never aborted stays
-      // open until process exit — no lifecycle signal exists to close it.
+      // request is aborted before/without iteration. A stream that the app
+      // drops without aborting it ends in endDropped().
       //
       // This whole section reads a `controller` getter and calls
       // `addEventListener` on whatever object the SDK (or a hostile/broken
@@ -797,15 +793,23 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         // fall through to installing the Symbol.asyncIterator override
         // below so normal iteration still drives accumulate()/finalize().
       }
-      const acc: {
-        id?: string;
-        model?: string;
-        stopReason?: string;
-      } = {};
       if (finalized) return raw; // aborted before the app got the stream
       try {
+        const call: OpenCall = {
+          span: liveSpan,
+          sdk,
+          logger,
+          provider: streamProvider,
+          store: storeSnapshot,
+          acc,
+          lastPiece: performance.now(),
+          sources: 0,
+          letGo: new WeakRef(letGo),
+        };
+        letGo.push(() => sources?.unregister(call));
+        watch(it, call);
         const follow = (reader: AsyncIterator<unknown>) =>
-          standIn(reader, (inner) => ({
+          standIn(reader, (inner) => (watch(inner, call), {
             next: (...args) =>
               runWithStore(storeSnapshot, () => {
                 iteratorCalls++;
@@ -820,9 +824,10 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                     // next(): on any instrumentation failure, degrade telemetry
                     // (finalize with no result) and return the original res.
                     try {
+                      call.lastPiece = performance.now();
                       if (!res.done) accumulate(acc, res.value);
                       if (abortReason !== undefined) finalize(undefined, abortReason);
-                      else if (res.done) finalize(accToResponseMessage(acc), undefined);
+                      else if (res.done || acc.complete) finalize(accToResponseMessage(acc), undefined);
                     } catch {
                       finalize(undefined, undefined);
                     }
@@ -867,7 +872,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
               }),
           }));
         const end = (err?: unknown) => finalize(undefined, err);
-        letGo.push(followStream(it as AsyncIterable<unknown>, { follow, end }));
+        letGo.push(followStream(it as AsyncIterable<unknown>, { follow, end }, openerOf(it)));
       } catch {
         // The resolved stream object is frozen/sealed or the property is
         // non-writable — assigning Symbol.asyncIterator threw. A successful
@@ -976,53 +981,53 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         }
       } else if (e?.type === "message_delta") {
         if (e.delta?.stop_reason) acc.stopReason = e.delta.stop_reason;
+      } else if (e?.type === "message_stop") {
+        acc.complete = true;
       }
     }
+  };
+}
 
-    // NOTE (parity, intentional divergence — self-audit round 5, item G):
-    // this synthesizes a FULL ResponseMessage (content, usage, stop_reason,
-    // id, model) from the raw SSE event stream, matching what the
-    // non-streaming `create()` path and `MessageStream`'s `finalMessage`
-    // event already carry. struct-sdk-python's `create(stream=True)` raw
-    // path does NOT do this reconstruction yet and emits none of these
-    // response-side attributes for that one call shape. This is TS being
-    // MORE complete than Python here, not a TS bug — do not remove it to
-    // "match" Python. Bringing Python's raw-stream path up to parity is a
-    // separate, independent follow-up.
-    function accToResponseMessage(
-      acc: Record<string, unknown>
-    ): ResponseMessage | undefined {
-      const blocks = acc.blocks as Record<number, RawBlock> | undefined;
-      if (acc.id === undefined && usage.input_tokens === undefined && !blocks) {
-        return undefined;
-      }
-      // Rebuild content in ascending block index, shaped like the SDK's own
-      // parsed message content so setChatResponseAttrs / iterToolUses read it
-      // identically to the non-streaming path.
-      let content: Array<Record<string, unknown>> | undefined;
-      if (blocks) {
-        content = Object.keys(blocks)
-          .map((k) => Number(k))
-          .sort((a, b) => a - b)
-          .map((i) => {
-            const b = blocks[i];
-            if (b.type === "tool_use") {
-              return { type: "tool_use", id: b.id, name: b.name, input: b.input ?? {} };
-            }
-            if (b.type === "text") {
-              return { type: "text", text: b.text ?? "" };
-            }
-            return { type: b.type };
-          });
-      }
-      return {
-        id: acc.id as string | undefined,
-        model: acc.model as string | undefined,
-        stop_reason: acc.stopReason as string | undefined,
-        content: content as ResponseMessage["content"],
-        usage,
-      };
-    }
+// NOTE (parity, intentional divergence — self-audit round 5, item G):
+// this synthesizes a FULL ResponseMessage (content, usage, stop_reason,
+// id, model) from the raw SSE event stream, matching what the
+// non-streaming `create()` path and `MessageStream`'s `finalMessage`
+// event already carry. struct-sdk-python's `create(stream=True)` raw
+// path does NOT do this reconstruction yet and emits none of these
+// response-side attributes for that one call shape. This is TS being
+// MORE complete than Python here, not a TS bug — do not remove it to
+// "match" Python. Bringing Python's raw-stream path up to parity is a
+// separate, independent follow-up.
+function accToResponseMessage(acc: AnswerSoFar): ResponseMessage | undefined {
+  const { blocks } = acc;
+  if (acc.id === undefined && acc.usage.input_tokens === undefined && !blocks) {
+    return undefined;
+  }
+  // Rebuild content in ascending block index, shaped like the SDK's own
+  // parsed message content so setChatResponseAttrs / iterToolUses read it
+  // identically to the non-streaming path.
+  let content: Array<Record<string, unknown>> | undefined;
+  if (blocks) {
+    content = Object.keys(blocks)
+      .map((k) => Number(k))
+      .sort((a, b) => a - b)
+      .map((i) => {
+        const b = blocks[i];
+        if (b.type === "tool_use") {
+          return { type: "tool_use", id: b.id, name: b.name, input: b.input ?? {} };
+        }
+        if (b.type === "text") {
+          return { type: "text", text: b.text ?? "" };
+        }
+        return { type: b.type };
+      });
+  }
+  return {
+    id: acc.id,
+    model: acc.fallbackModel ?? acc.model,
+    stop_reason: acc.stopReason,
+    content: content as ResponseMessage["content"],
+    usage: acc.usage,
   };
 }
 
@@ -1033,6 +1038,85 @@ interface RawBlock {
   text?: string;
   jsonBuf?: string;
   input?: unknown;
+}
+
+/** What Anthropic has sent so far, recorded however the stream ends. */
+type AnswerSoFar = {
+  usage: AnthropicUsage;
+  /** The model that took over when another one declined. */
+  fallbackModel?: string;
+  id?: string;
+  model?: string;
+  stopReason?: string;
+  blocks?: Record<number, RawBlock>;
+  /** The last event has arrived. */
+  complete?: boolean;
+};
+
+/**
+ * A call whose stream the app can drop: it just stops reading, because the visitor has left, say. Nobody
+ * reports an end then, so Struct ends the call once Node has cleared the stream.
+ *
+ * Struct keeps this until then. So nothing in it may lead to the stream, or Node never clears that. The app's
+ * arguments might, and so might any function made in `wrapStream`, because it keeps them.
+ */
+interface OpenCall {
+  span: Span;
+  sdk: StructSDK;
+  logger: Logger | undefined;
+  provider: string;
+  store: ReturnType<typeof snapshotStore>;
+  acc: AnswerSoFar;
+  /** When the app got the last piece, or the stream if it hasn't read any (`performance.now()`). */
+  lastPiece: number;
+  /** How many objects are left that the app can read the stream with. */
+  sources: number;
+  /** Takes the call off what may outlive the stream, such as the app's abort signal. */
+  letGo: WeakRef<Array<() => void>>;
+}
+
+/** What the app can read a call's stream with: the stream itself, and each reader it has opened. */
+const sources =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry<OpenCall>((call) => {
+        if (--call.sources === 0) safe(() => endDropped(call), "anthropic.stream.dropped", call.sdk.getInternalLogger());
+      })
+    : undefined;
+
+function watch(source: object, call: OpenCall): void {
+  if (!sources) return;
+  call.sources++;
+  sources.register(source, call, call);
+}
+
+/** Ends a call as if the app had left its loop at the last piece. Nobody said how it went, so the status stays unset. */
+function endDropped({ span, sdk, logger, provider, store, acc, lastPiece, letGo }: OpenCall): void {
+  const internalLogger = sdk.getInternalLogger();
+  for (const step of letGo.deref() ?? []) safe(step, "anthropic.stream.let_go", internalLogger);
+  const timestamp = Date.now() - (performance.now() - lastPiece);
+  const events: Logger | undefined = logger && {
+    enabled: (options) => logger.enabled(options),
+    emit: (event: LogRecord) => logger.emit({ ...event, timestamp }),
+  };
+  const setResponseAttrs = () => {
+    const message = accToResponseMessage(acc);
+    if (message) setChatResponseAttrs(span, sdk, message, events, provider);
+  };
+  // This comes too late for the tools it asked for. A later call's tool must not get their IDs.
+  runWithStore({ ...store, pendingToolCalls: {} }, () =>
+    safe(setResponseAttrs, "anthropic.stream.set_response_attrs", internalLogger)
+  );
+  safe(() => span.end(lastPiece), "anthropic.stream.span_end", internalLogger);
+}
+
+/**
+ * The method that opens `stream`, however the app reads it. In Anthropic's package `[Symbol.asyncIterator]()`
+ * only calls `iterator()`, and up to 0.133 `tee()` calls that itself. The source tells whether it is so:
+ * calling one of them to find out could open or split a stream that is the app's own.
+ */
+function openerOf(stream: any): PropertyKey {
+  const source = Function.prototype.toString.call(stream[Symbol.asyncIterator]);
+  return /\{\s*return this\.iterator\(\);?\s*\}$/.test(source) ? "iterator" : Symbol.asyncIterator;
 }
 
 function setChatRequestAttrs(
