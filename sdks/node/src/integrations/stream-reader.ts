@@ -67,29 +67,41 @@ export function settle<T>(
   } catch (err) {
     onError(err);
   }
-  let settled: Promise<T>;
+  let then: any;
   try {
-    const then = given?.then;
+    then = given?.then;
+  } catch (err) {
+    // An answer that can't be asked is a failed one, as for `await`.
+    then = () => {
+      throw err;
+    };
+  }
+  try {
     if (typeof then !== "function") return onResult(given) as any;
     // A package's promise may offer more than a plain one, and so does what this gives.
     if (types.isPromise(given) && then === Promise.prototype.then) return Reflect.apply(then, given, [onResult, onError]);
     // Any other then() may let an error crash the app, so it gets functions that never throw. If it
     // throws after it has answered, that answer counts, as for `await`.
     let threw = true;
-    settled = new Promise<T>((...settlers) => {
+    const settled = new Promise<T>((...settlers) => {
       Reflect.apply(then, given, settlers);
       threw = false;
     }).then(onResult, onError);
     if (types.isPromise(given) && !threw) return settled;
+    // The rest isn't a promise, or its then() fails. The app gets a stand-in for it that passes on
+    // what Struct was told, since a then() may work only once. The stand-in isn't a promise either:
+    // Node reports an error in one that the app never awaits.
+    settled.catch(() => undefined);
+    const own = { then: settled.then.bind(settled), catch: settled.catch.bind(settled), finally: settled.finally.bind(settled) };
+    return Object.create(given, Object.getOwnPropertyDescriptors(own));
   } catch (err) {
-    settled = new Promise(() => onError(err));
+    try {
+      onError(err);
+    } catch {
+      // Struct's own code failed, or a plain promise did. The app gets what the package gave.
+    }
+    return given;
   }
-  // The rest isn't a promise, or its then() fails. The app gets a stand-in for it that passes on what
-  // Struct was told, since a then() may work only once. The stand-in isn't a promise either: Node
-  // reports an error in one that the app never awaits.
-  settled.catch(() => undefined);
-  const own = { then: settled.then.bind(settled), catch: settled.catch.bind(settled), finally: settled.finally.bind(settled) };
-  return Object.create(given, Object.getOwnPropertyDescriptors(own));
 }
 
 /**

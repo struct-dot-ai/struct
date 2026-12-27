@@ -9,6 +9,7 @@ import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
+import { types } from "node:util";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
@@ -426,6 +427,18 @@ describe.each<[string, typeof promised]>([
     expect(await unhandledIn(unawaited)).toEqual(reported);
     await setupBoth();
     expect(await unhandledIn(unawaited)).toEqual(reported);
+  });
+
+  it("gives the app its answers even if Struct's own code for them fails", async () => {
+    await setupBoth();
+    const stream = await createFrom(wrap(() => streamOver(newReader)))();
+    const fault = vi.spyOn(types, "isPromise").mockImplementation(broken as never);
+    try {
+      expect(await read(stream)).toEqual(events);
+      expect(fault).toHaveBeenCalled();
+    } finally {
+      fault.mockRestore();
+    }
   });
 
   it("may give something that is only like a promise: the app can use all it has", async () => {
