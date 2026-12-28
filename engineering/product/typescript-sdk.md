@@ -238,9 +238,19 @@ registers after `diag.disable()` is contained from Struct's next step on.
 
 Run Struct's own work through `runOwnWork()`, `startOwnWork()` or `ownWorkIn()`, and print its messages
 through `safeConsole`. The application can register a logger while a send waits for its answer, so
-call `ownWorkAfterAnswer()` on every answer. One case stays open: Struct already holds a batch when the
-application registers an asynchronous logger, and the batch fails without an answer, for example
-because it can't be encoded. A rejected promise from that logger then reaches the application.
+call `ownWorkAfterAnswer()` on every answer. For the next nine microtasks, even an unrelated `diag`
+call by the application can lose its logger's error.
+
+Without a preload, work that starts without a logger has no ownership mark. Registering a logger
+during that work leaves three cases open:
+
+- A batch that Struct already holds fails without an answer, for example because it can't be encoded.
+- A gauge that Struct is waiting for fails, and OpenTelemetry reports the collection error.
+- The application's HTTP instrumentation logs about a pending export or Observation request before
+  Struct handles the answer.
+
+In these cases a logger that throws can interrupt the work, and an unhandled rejection from an
+asynchronous logger can stop the application.
 
 See the tests `doesn't stop later spans once the queue was full`, `doesn't stop a retry`,
 `doesn't stop Observations when the app's HTTP instrumentation uses it`,
