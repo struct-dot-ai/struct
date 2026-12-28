@@ -1117,6 +1117,161 @@ def test_a_converse_stream_isnt_recreated_without_a_hook_or_a_framework_owner(
     assert not host.spans and not captured.spans
 
 
+@pytest.mark.parametrize("method", ["converse", "invoke_model", "converse_stream", "invoke_model_with_response_stream"])
+@pytest.mark.parametrize("paired", [False, True], ids=["direct", "framework"])
+def test_aiobotocore_bedrock_counts_once_with_bedrocks_usage(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, method: str, paired: bool
+) -> None:
+    _init(sdk)
+    host = _InMemorySpanExporter()
+    assert sdk._tracer_provider is not None
+    sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(host))
+    aws.bedrock_tokens = (51, 7, 300, 40)
+    create = _async_client(aws.endpoint)
+    invoke = method.startswith("invoke")
+    model = _LLAMA if invoke else _CLAUDE
+    body = "body" if invoke else "stream"
+
+    async def call() -> None:
+        async with create("bedrock-runtime") as client:
+            response = await getattr(client, method)(**(_body(model) if invoke else _ask(model)))
+            if method.endswith("stream"):
+                _flush(sdk)
+                assert not captured.aws_spans()
+                assert len(host.spans) == 1  # the app's exporter gets the AWS request as soon as it is answered
+                assert [event async for event in response[body]]
+            elif invoke:
+                await response[body].read()
+
+    async def main() -> None:
+        if not paired:
+            await call()
+            return
+        attributes = {"gen_ai.operation.name": "chat", "gen_ai.provider.name": "aws.bedrock", "gen_ai.request.model": model}
+        with trace.get_tracer("framework").start_as_current_span("chat", attributes=attributes):
+            window = core.suppress_genai_token()
+            try:
+                await call()
+            finally:
+                core.reset_genai(window)
+
+    asyncio.run(main())
+    _flush(sdk)
+    [aws_span] = captured.aws_spans()
+    [host_aws] = [span for span in host.spans if (span.attributes or {}).get("rpc.service") == "Bedrock Runtime"]
+    assert aws_span.context == host_aws.context
+    assert host_aws.name.startswith("Bedrock Runtime.") and not any(k.startswith("gen_ai.") for k in host_aws.attributes or {})
+    [record] = [span for span in captured.spans if (span.attributes or {}).get("gen_ai.operation.name") == "chat"]
+    assert record is (captured.named("chat")[0] if paired else aws_span)
+    assert _usage(record) == ({**_COUNTS, "gen_ai.usage.cache_write.input_tokens": 40} if paired else _COUNTS)
+    assert (record.attributes or {})["gen_ai.provider.name"] == "aws.bedrock"
+    assert (record.attributes or {})["gen_ai.request.model"] == model
+
+
+@pytest.mark.parametrize("finish", ["drop", "close", "shutdown", "fault", "cancel"])
+def test_aiobotocore_bedrock_stream_that_does_not_finish_counts_once(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, finish: str
+) -> None:
+    _init(sdk)
+    aws.bedrock_tokens = (51, 7, 300, 40)
+    create = _async_client(aws.endpoint)
+
+    async def main() -> None:
+        async with create("bedrock-runtime") as client:
+            model = "meta.llama-damaged" if finish == "fault" else _LLAMA
+            stream = (await client.invoke_model_with_response_stream(**_body(model)))["body"]
+            if finish == "fault":
+                with pytest.raises(ChecksumMismatch):
+                    async for _ in stream:
+                        pass
+                return
+            reading = aiter(stream)
+            await anext(reading)
+            if finish == "cancel":
+                with pytest.raises(asyncio.CancelledError, match="stop"):
+                    await reading.athrow(asyncio.CancelledError("stop"))
+                return
+            await reading.aclose()
+            _flush(sdk)
+            assert not captured.aws_spans()  # it is still possible to read on
+            if finish == "shutdown":
+                sdk.shutdown()
+            elif finish == "close":
+                stream.close()
+                _flush(sdk)
+                assert len(captured.aws_spans()) == 1  # while the app still has the stream
+
+    asyncio.run(main())
+    gc.collect()
+    if finish != "shutdown":
+        _flush(sdk)
+
+    [record] = captured.aws_spans()
+    error = {"fault": "ChecksumMismatch", "cancel": "CancelledError"}.get(finish)
+    assert record.status.status_code is (StatusCode.ERROR if error else StatusCode.UNSET)
+    if finish == "cancel":
+        assert record.status.description == "CancelledError"
+    assert (record.attributes or {}).get("error.type") == error
+    assert _usage(record) == {}
+
+
+@pytest.mark.parametrize("connected", [True, False], ids=["refused", "no connection"])
+def test_async_aws_instrumentation_keeps_the_apps_hooks_and_failure(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, connected: bool
+) -> None:
+    seen: list[Any] = []
+
+    def request(span: Any, service: str, operation: str, params: dict[str, Any]) -> None:
+        seen.append((service, operation, params["modelId"]))
+
+    def response(span: Any, service: str, operation: str, result: dict[str, Any] | None) -> None:
+        seen.append((service, operation, result["Error"]["Code"] if result else None))
+        span.set_attribute("app.answered", True)
+
+    _init(sdk, instrumentation_options={"aiobotocore": {"request_hook": request, "response_hook": response}})
+    aws.fail("ConverseStream", 403, code="AccessDeniedException")
+    create = _async_client(aws.endpoint if connected else "http://127.0.0.1:9")
+
+    async def main() -> None:
+        async with create("bedrock-runtime") as client:
+            with pytest.raises(client.exceptions.AccessDeniedException if connected else EndpointConnectionError):
+                await client.converse_stream(**_ask(_CLAUDE))
+
+    asyncio.run(main())
+    _flush(sdk)
+    answer = "AccessDeniedException" if connected else None
+    assert seen == [("bedrock-runtime", "ConverseStream", _CLAUDE), ("bedrock-runtime", "ConverseStream", answer)]
+    [record] = captured.aws_spans()
+    assert record.status.status_code is StatusCode.ERROR
+    assert (record.attributes or {})["error.type"] == (answer or "EndpointConnectionError")
+    assert (record.attributes or {})["gen_ai.provider.name"] == "aws.bedrock"
+    assert (record.attributes or {})["app.answered"] is True
+
+
+def test_an_apps_own_aiobotocore_instrumentation_keeps_its_aws_span(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    provider, host = _host_provider()
+    AiobotocoreInstrumentor().instrument(tracer_provider=provider)
+    create = _async_client(aws.endpoint)
+
+    async def main() -> None:
+        async with create("bedrock-runtime") as client:
+            await client.converse(**_ask(_CLAUDE))
+
+    try:
+        _init(sdk)
+        asyncio.run(main())
+        provider.force_flush()
+    finally:
+        AiobotocoreInstrumentor().uninstrument()
+
+    [record] = captured.aws_spans()
+    [original] = host.spans
+    assert record.context == original.context and record.name == original.name == "Bedrock Runtime.Converse"
+    assert not any(key.startswith("gen_ai.") for key in record.attributes or {})
+
+
 def test_an_apps_hooks_on_the_aws_instrumentation_still_run(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:
     seen: list[Any] = []
 

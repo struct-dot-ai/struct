@@ -868,7 +868,7 @@ header AWS services propagate. When your OpenTelemetry setup owns traces, Struct
 turns on no trace instrumentor, so AWS operation spans reach Struct only if your
 setup instruments botocore itself.
 
-When a framework calls a Bedrock model through boto3, Struct gets the framework's `chat` span and
+When a framework calls a Bedrock model through boto3 or aiobotocore, Struct gets the framework's `chat` span and
 the AWS span, and normally counts the call once: only one of the two keeps the operation, provider,
 model and token fields. That is the `chat` span, unless it ends before the token counts are known.
 The other one keeps the rest, such as the AWS request ID. Your other OpenTelemetry exporters receive
@@ -887,6 +887,11 @@ the span when the stream is over or your code drops it. If your OpenTelemetry se
 direct `invoke_model_with_response_stream()` call goes out once your code drops it, with only what
 the instrumentation recorded. A direct `converse_stream()` call still depends on the instrumentation
 ending its span.
+
+When Struct sets up OpenTelemetry, direct Bedrock calls through `aioboto3` or `aiobotocore` also count as
+model calls. Struct's copy of the AWS span has the model and Bedrock's token counts. A streamed call
+goes out after the stream, not when the headers arrive. If you set up the AWS instrumentation yourself,
+these async calls still have only the fields your instrumentation records.
 
 Each instrumentor activates only when its library is installed.
 `instrumentation_options` disables or configures one by name; other keys are

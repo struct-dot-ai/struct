@@ -176,7 +176,7 @@ For example, 20 uncached tokens plus 300 read from cache and 40 written total 36
 includes its cached count. Keep reasoning as a subcount of output, adding it to xAI Chat Completions
 totals that exclude it.
 
-For a Bedrock call through `boto3`, take the counts that Bedrock sends: in the answer of `Converse`, in
+For a Bedrock call through `boto3` or `aiobotocore`, take the counts that Bedrock sends: in the answer of `Converse`, in
 the response headers of `InvokeModel` or in a stream's last event. Don't add to the count of
 OpenTelemetry's instrumentation, because a later release can include the cached tokens itself. In an
 application that sets up OpenTelemetry itself, Struct has only that count. Add the cached tokens that its
@@ -616,8 +616,8 @@ Verified by: [test_ag2.py](../../sdks/python/tests/test_ag2.py)
 
 ## SDK-PY-117 — A model call counts once when its package traces it too
 
-Two packages have their own span for each API call: `anthropic` from 1.14.0, and `botocore` for Amazon
-Bedrock, through OpenTelemetry's instrumentation. When a `chat` span from Struct or a framework covers
+Two sources have their own span for each API call: `anthropic` from 1.14.0, and OpenTelemetry's
+instrumentation of `botocore` and `aiobotocore` for Amazon Bedrock. When a `chat` span from Struct or a framework covers
 the call, send Struct both spans, each when it ends and under its own ID. Normally only one keeps the
 labels that count a model call: `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.system`,
 `gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`. That is the `chat` span, with the
@@ -655,6 +655,12 @@ thread that didn't get the call's context.
 The instrumentation doesn't name the kind of error for a stream that breaks off without an error event, or
 for a call that gets no answer. Struct's copy does, unless the application sets up OpenTelemetry itself.
 
+When Struct installs the `aiobotocore` instrumentation, add the model and operation to its copy of a
+generic AWS span for `Converse`, `InvokeModel` or their streaming forms. Pair it with any framework
+span that covers the call. For a stream, hold Struct's copy until the stream is over or dropped, even
+though the instrumentation sends its own span after the headers. If the instrumentation already
+names the model operation, use that span as it is instead of synthesizing these fields.
+
 Calls through Google ADK, Strands Agents' other models or a custom LangChain model that doesn't name its
 model still count twice. So does a Bedrock call on a thread that doesn't get OpenTelemetry's context,
 such as LlamaIndex's async streams in an application that sets up OpenTelemetry itself. The
@@ -664,7 +670,7 @@ OpenTelemetry itself. A guess never replaces the counts of a `chat` span.
 
 See the tests `test_every_form_of_call_counts_once`,
 `test_an_apps_own_bedrock_stream_counts_once_when_it_is_over` and
-`test_a_bedrock_stream_counts_once_in_an_apps_own_opentelemetry_setup`.
+`test_aiobotocore_bedrock_counts_once_with_bedrocks_usage`.
 
 Verified by: [test_anthropic_own_spans.py](../../sdks/python/tests/test_anthropic_own_spans.py)
 Verified by: [test_anthropic_versions.py](../../sdks/python/tests/test_anthropic_versions.py)

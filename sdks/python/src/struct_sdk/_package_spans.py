@@ -26,6 +26,7 @@ import re
 import sys
 import time
 import weakref
+from asyncio import CancelledError
 from typing import Any, NamedTuple, Optional, Sequence
 
 from opentelemetry import trace
@@ -54,6 +55,9 @@ _BEDROCK_COUNTS = "_struct_bedrock_counts"  # there too: the tokens as Bedrock i
 _LEFT = "_struct_stream_left"  # there too: when the app stopped reading a stream
 _OVER = "_struct_stream_over"  # there too: that the stream has nothing more to read
 _FAILED = "_struct_stream_failed"  # there too: the kind of error and status of a stream that broke off
+_HELD = "_struct_stream_held"  # there too: whether the stream outlives the package's span
+_ASKED = "_struct_bedrock_request"  # there too: which model call the span of ``aiobotocore`` is for
+_OWNERS = "_struct_model_owners"  # on the live span until the request hook calls ``asked``
 # Releases of botocore's instrumentation whose input count leaves out cached tokens. A later one may include them.
 _WITHOUT_CACHED = frozenset({"0.66b1", "0.66b2", "0.66b3", "0.67b0", "0.67b1", "0.67b2"})
 
@@ -149,9 +153,24 @@ if hasattr(os, "register_at_fork"):
 def started(span: Any) -> None:
     """Pair a package span with the ``chat`` span that covers it, as it starts. Without a pair or Struct's
     response hook, watch ``InvokeModelWithResponseStream``: some models never end that span, even when read in full."""
-    if not _from_package(span) or span.attributes.get(_OPERATION) not in ("chat", "text_completion"):
+    if not _from_package(span):
         return
-    spans = [getattr(owner, "_span", owner) for owner in _owners()]  # pydantic-ai's are wrapped
+    attributes = span.attributes
+    if attributes.get(_OPERATION) in ("chat", "text_completion"):
+        _pair(span, _owners())
+    elif attributes.get("rpc.service") == "Bedrock Runtime" and not attributes.get(_OPERATION):
+        vars(span)[_OWNERS] = _owners()  # the AWS span isn't current yet
+
+
+def asked(span: Any, labels: dict[str, Any]) -> None:
+    """Fill in the model call of a generic ``aiobotocore`` span on Struct's copy."""
+    if not span.attributes.get(_OPERATION):
+        vars(span.context)[_ASKED] = labels
+        _pair(span, vars(span).pop(_OWNERS, []))
+
+
+def _pair(span: Any, owners: list[Any]) -> None:
+    spans = [getattr(owner, "_span", owner) for owner in owners]  # pydantic-ai's are wrapped
     chats = [chat for chat in spans if _covers(chat, span)]
     if not chats:
         if span.attributes.get("rpc.method") == "InvokeModelWithResponseStream":
@@ -188,18 +207,33 @@ def _dropped(span_id: int) -> None:
             processor.on_end(span)
 
 
+def hold(span: Any) -> bool:
+    """Defer Struct's record of an async stream until it ends, not when its headers arrive."""
+    if not hasattr(span.context, _ASKED):
+        return False
+    watch(span)
+    vars(span.context)[_HELD] = True
+    return True
+
+
 def left(span: Any) -> None:
     """The app has stopped reading a stream. It can still read on."""
     vars(span.context)[_LEFT] = time.time_ns()
+
+
+def failed(span: Any, error: BaseException) -> None:
+    """Keep a failure for Struct's copy, not the app's span."""
+    kind = type(error).__qualname__
+    message = kind if isinstance(error, CancelledError) else str(error) or kind
+    vars(span.context)[_FAILED] = kind, Status(StatusCode.ERROR, message)
 
 
 def over(span: Any, error: BaseException | None = None) -> None:
     """A stream has no more events, or ``error`` broke it off. End Struct's copy of its span if nothing has ended it."""
     left(span)
     vars(span.context)[_OVER] = True
-    if error:
-        kind = type(error).__qualname__
-        vars(span.context)[_FAILED] = kind, Status(StatusCode.ERROR, str(error) or kind)
+    if error is not None:
+        failed(span, error)
     _dropped(span.context.span_id)
 
 
@@ -240,6 +274,8 @@ def _strands_model_asks() -> bool:
 def sent(span: ReadableSpan) -> ReadableSpan | None:
     """The ended ``span`` as Struct gets it, or None if a shutdown or the end of a stream has just sent it. Each of
     Struct's processors asks, and a provider has two of them once Struct has started again: the answer is the same."""
+    if span.end_time and hasattr(span.context, _HELD):
+        return None
     return _record(span) if span.end_time or hasattr(span.context, _OVER) else span
 
 
@@ -252,7 +288,7 @@ def _record(span: Any) -> ReadableSpan | None:
     """What goes out for ``span``. It goes out once, with or without an end, so the call can't count twice.
     After a fault it is the span as it is."""
     paired = hasattr(span.context, CALL)
-    bedrock = _scope(span).startswith(_BOTOCORE) and "gen_ai.system" in (span.attributes or {})
+    bedrock = _scope(span).startswith(_BOTOCORE) and _attributes(span).get("gen_ai.system") == "aws.bedrock"
     if not paired and not bedrock:
         return span
     call, with_end = vars(span.context).get(CALL), bool(span.end_time)
@@ -281,12 +317,15 @@ def _completed(span: ReadableSpan) -> ReadableSpan:
     """A Bedrock call's span with what ``botocore``'s instrumentation leaves out: the provider by the name that Struct
     reads, and the counts that Bedrock sent. In an app that sets up OpenTelemetry itself Struct doesn't have those.
     The input count then gets the cached tokens that the span has, if this release leaves them out."""
-    attributes: Any = span.attributes
+    attributes = _attributes(span)
     counts = vars(span.context).get(_BEDROCK_COUNTS) or {}
     if not counts and getattr(span.instrumentation_scope, "version", None) in _WITHOUT_CACHED:
         cached = sum(attributes.get(name, 0) for name in _CACHED)
         counts = {_INPUT: attributes.get(_INPUT, 0) + cached} if cached else {}
-    return _with(span, {**attributes, **_names(span), **counts}, vars(span.context).get(_FAILED))
+    changed = _with(span, {**attributes, **_names(span), **counts}, vars(span.context).get(_FAILED))
+    if hasattr(span.context, _ASKED):
+        changed._name = f"{attributes[_OPERATION]} {attributes[_MODEL]}"
+    return changed
 
 
 def _counts(span: ReadableSpan) -> dict[str, int]:
@@ -304,9 +343,15 @@ def _uncounted(span: ReadableSpan) -> ReadableSpan:
     return _with(span, {k: v for k, v in attributes.items() if k not in _COUNTED_BY and not k.startswith(_USAGE)})
 
 
+def _attributes(span: Any) -> dict[str, Any]:
+    labels = vars(span.context).get(_ASKED)
+    attributes = span.attributes or {}
+    return {**labels, **attributes} if labels else attributes
+
+
 def _names(package: Any) -> dict[str, Any]:
     """The provider and the models of a request. botocore names the provider by the older ``gen_ai.system``."""
-    attributes = package.attributes or {}
+    attributes = _attributes(package)
     names = {_PROVIDER: attributes.get("gen_ai.system"), **attributes}
     return {key: names[key] for key in _NAMES if names.get(key)}
 
@@ -338,7 +383,7 @@ def _covers(chat: Any, package: Any) -> bool:
     # AG2 names no model until the response names one. pydantic-ai's fallback model names all of its
     # models until one answers. A framework can name the model behind an AWS inference profile, whose
     # ARN is in the request.
-    named, model = str(attributes.get(_MODEL) or "").replace("fallback:", ""), str(package.attributes.get(_MODEL))
+    named, model = str(attributes.get(_MODEL) or "").replace("fallback:", ""), str(_attributes(package).get(_MODEL))
     return attributes.get(_OPERATION) == "chat" and (not named or model.startswith("arn:") or model in named.split(","))
 
 
