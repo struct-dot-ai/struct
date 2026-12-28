@@ -356,7 +356,7 @@ function ensureCjsHook(sdk: StructSDK): void {
       parent: { filename?: string } | undefined,
       isMain: boolean
     ): unknown {
-      const exports = originalLoad.call(this, request, parent, isMain);
+      const exports = (originalLoad as Function).apply(this, arguments) as unknown;
       if (typeof request === "string") {
         try {
           const target = resolveCjsTarget(request, parent, isMain, mod);

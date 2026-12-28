@@ -12,6 +12,11 @@ const decode = (body: Buffer) => itemsOf(decodeLogs(body));
 const healthOf = (sdk: StructSDK) => new Health(() =>
   (sdk as unknown as { _healthLogger(): HealthLogger })._healthLogger()
 );
+const msOf = async (work: () => Promise<void>) => {
+  const began = performance.now();
+  await work();
+  return performance.now() - began;
+};
 
 it("retries the original health batch without putting fresh state or ordinary logs behind it", async () => {
   const sink = await OtlpSink.start({ actions: ["503:2"] });
@@ -46,6 +51,69 @@ it("retries the original health batch without putting fresh state or ordinary lo
     expect(requests[3].body.equals(first.body)).toBe(true);
   } finally {
     await sdk.shutdown(100);
+    await sink.close();
+  }
+});
+
+it("ends a flush at once when the waiting report is due after it, and still sends that report on time", async () => {
+  const sink = await OtlpSink.start({ actions: ["503:3"] });
+  const sdk = new StructSDK();
+  sdk.init({ ...target, endpoint: sink.endpoint, observations: false, instrumentations: false });
+  const debug = vi.spyOn(sdk.getInternalLogger(), "debug");
+  try {
+    const health = healthOf(sdk);
+    health.report("configuration", "http_503", "configuration_unavailable");
+    health.collect();
+    expect(await msOf(() => sdk.flush(2_000))).toBeLessThan(1_000);
+    sdk.getLogger("app").emit({ body: "ordinary" });
+    expect(await msOf(() => sdk.flush(2_000))).toBeLessThan(1_000);
+    const waited = debug.mock.calls.map(([line]) => Number(/flush stopped waiting after (\d+)ms/.exec(line)?.[1]));
+    expect(waited).toHaveLength(2);
+    expect(Math.max(...waited)).toBeLessThan(1_000);
+    expect(sink.to("/v1/logs")).toHaveLength(2);
+    const [first, ordinary, retry] = await sink.waitFor("/v1/logs", 3);
+    expect(decode(ordinary.body)[0].body).toBe("ordinary");
+    expect(retry.at - first.at).toBeGreaterThanOrEqual(2.99);
+    expect(retry.body.equals(first.body)).toBe(true);
+  } finally {
+    await sdk.shutdown(100);
+    await sink.close();
+  }
+});
+
+it("keeps a flush waiting for a report that is due before it ends", async () => {
+  const sink = await OtlpSink.start({ actions: ["503:1"] });
+  const sdk = new StructSDK();
+  sdk.init({ ...target, endpoint: sink.endpoint, observations: false, instrumentations: false });
+  try {
+    const health = healthOf(sdk);
+    health.report("configuration", "http_503", "configuration_unavailable");
+    health.collect();
+    await sdk.flush(4_000);
+    const [first, retry] = sink.to("/v1/logs");
+    expect(retry.answeredAt).toBeDefined();
+    expect(retry.at - first.at).toBeGreaterThanOrEqual(0.99);
+    expect(retry.body.equals(first.body)).toBe(true);
+  } finally {
+    await sdk.shutdown(100);
+    await sink.close();
+  }
+});
+
+it("ends shutdown without waiting for a report that is due after its deadline", async () => {
+  const sink = await OtlpSink.start({ actions: ["503:3"] });
+  const sdk = new StructSDK();
+  sdk.init({ ...target, endpoint: sink.endpoint, observations: false, instrumentations: false });
+  try {
+    const health = healthOf(sdk);
+    health.report("configuration", "http_503", "configuration_unavailable");
+    health.collect();
+    await sdk.flush(500);
+    expect(sink.to("/v1/logs")).toHaveLength(1);
+    sdk.getLogger("app").emit({ body: "ordinary" });
+    expect(await msOf(() => sdk.shutdown(2_000))).toBeLessThan(1_000);
+    expect(sink.to("/v1/logs")).toHaveLength(2);
+  } finally {
     await sink.close();
   }
 });

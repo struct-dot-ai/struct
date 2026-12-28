@@ -2645,6 +2645,47 @@ describe("lazy AI-library auto-instrumentation (real child processes)", () => {
     }
   }, 30_000);
 
+  it("loads CommonJS modules through an app's own import hooks as it does without Struct", async () => {
+    const script = `
+      import { registerHooks } from "node:module";
+      const asked = [];
+      let running = false;
+      registerHooks({
+        resolve(specifier, context, next) {
+          if (!running) return next(specifier, context);
+          asked.push(specifier);
+          if (specifier === "app-config") return { url: "virtual:config", format: "commonjs", shortCircuit: true };
+          if (specifier === "ms") return next(specifier, context);
+          throw new Error("the app imports no " + specifier);
+        },
+        load(url, context, next) {
+          if (url !== "virtual:config") return next(url, context);
+          return { format: "commonjs", source: "module.exports = 'from the hook';", shortCircuit: true };
+        },
+      });
+      if (process.argv[1] === "with Struct") {
+        const { StructSDK } = await import(${JSON.stringify(esmEntry)});
+        const sdk = new StructSDK();
+        sdk.init({ ingestKey: "pk-test", endpoint: "http://127.0.0.1:1" });
+        await sdk.ready;
+      }
+      running = true;
+      const load = (name) => import(name).then((m) => m.default, String);
+      const config = await load("app-config");
+      const ms = await load("ms");
+      console.log(JSON.stringify({ config, ms: typeof ms === "function" ? ms("1s") : ms, asked }));
+    `;
+    const outcome = async (mode: string) => {
+      const run = await runChild(["--input-type=module", "-e", script, mode]);
+      expect(run.status, run.stderr).toBe(0);
+      return JSON.parse(run.stdout) as { config: string; ms: unknown; asked: string[] };
+    };
+    const withoutStruct = await outcome("without Struct");
+
+    expect(withoutStruct.config).toBe("from the hook");
+    expect(await outcome("with Struct")).toEqual(withoutStruct);
+  }, 30_000);
+
   it("respects opt-out via InitOptions.instrumentations and STRUCT_DISABLED_INSTRUMENTATIONS", async () => {
     const script = `
       const { Module } = require("node:module");

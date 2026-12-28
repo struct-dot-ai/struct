@@ -1,4 +1,11 @@
-export { CliQuickstartLink, CliSetupButton, CliSetupDialog } from './CliSetup';
+export {
+  CliConflictNote,
+  CliQuickstartLink,
+  CliSetupButton,
+  CliSetupDialog,
+  selfHostedCli,
+  selfHostedCliPrompt,
+} from './CliSetup';
 export { ServicesList } from './ServicesList';
 export { ServiceView } from './ServiceView';
 export {

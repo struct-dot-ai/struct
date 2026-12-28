@@ -1,4 +1,4 @@
-import { args, prepare, registerProfiles } from '../config/target.js';
+import { args, prepare, registerProfiles, selectedCommand } from '../config/target.js';
 import { type Command, CommanderError } from 'commander';
 import { commanderErrorMessage, failingCommand, StructCommand } from '../cli/commander-errors.js';
 import { ExitCode, isJsonOutput, reportError, result, usageError } from '../cli/runtime.js';
@@ -83,7 +83,7 @@ export function runProgram(program: Command): void {
           const child = node.commands.find((command) => command.name() === word);
           if (!child) {
             if (!help && node.registeredArguments.length) break;
-            throw usageError('Unknown command for this mode. Run struct --help.');
+            throw usageError(`Unknown command for this mode. Run ${selectedCommand()} --help.`);
           }
           node = child;
         }

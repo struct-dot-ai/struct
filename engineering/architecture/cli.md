@@ -305,9 +305,9 @@ the package sources.
 Check the package identity, version, license and single `struct` entry pointing to `dist/index.js`.
 
 Install the tarball offline with lifecycle scripts disabled in a temporary directory. Run the
-doctor, profile, generated client and skill source suites through the installed executable using
-`STRUCT_TEST_BIN`, temporary homes and loopback servers. Check offline help, both modes at
-one origin, separate Cloud routing, credential isolation and logout. Verify generation
+doctor, profile, generated client, Observations and skill source suites through the installed
+executable using `STRUCT_TEST_BIN`, temporary homes and loopback servers. Check offline help, both
+modes at one origin, separate Cloud routing, credential isolation and logout. Verify generation
 conflicts and incomplete Markdown exports. The larger command suite runs against the local build.
 
 See `one executable, explicit selection and offline guides for each mode` and

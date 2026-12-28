@@ -60,6 +60,11 @@ handles and let Node exit naturally to drain both pipelines. Calling
 `await struct.shutdown()` drains only SDK-owned telemetry. Calling
 `process.exit()` skips the conventional drain.
 
+Docker, Kubernetes and most other platforms stop an app with SIGTERM. Without a
+handler for it, your app loses its last data on every stop.
+[Stop your app without losing data](https://docs.struct.ai/observability/instrumentation/typescript#stop-your-app-without-losing-data)
+has one for each setup.
+
 For custom initialization options such as redaction, keep the individual
 preloads and initialize the SDK in your own startup module. A second
 `struct.init()` after `start` is ignored. The example masks emitted Observation
@@ -723,7 +728,7 @@ Emits attributes per the OTel GenAI semantic conventions:
 - `gen_ai.provider.name` — the GenAI provider on inference spans (`anthropic`, `openai`, …); platform-routed calls report the platform value (`aws.bedrock`, `gcp.vertex_ai`, `azure.ai.openai`) when detectable from the client. `invoke_agent` spans inherit the provider from their first child inference call (omitted when no model is reached); `execute_tool`/`retrieval` spans carry no provider.
 - `gen_ai.request.{model, max_tokens, temperature, top_p, top_k, stop_sequences}`
 - `gen_ai.response.{model, id, finish_reasons}`
-- `gen_ai.usage.{input_tokens, output_tokens, cache_read.input_tokens, cache_creation.input_tokens}`
+- `gen_ai.usage.{input_tokens, output_tokens, cache_read.input_tokens, cache_creation.input_tokens, reasoning.output_tokens}`
 - `gen_ai.conversation.id`
 - `gen_ai.tool.{name, call.id, call.arguments, call.result}`
 - `error.type` + `StatusCode.ERROR` on failures
@@ -748,7 +753,8 @@ while excluding failures the model already saw and can recover from.
 
 Note: `gen_ai.usage.input_tokens` for Anthropic is the TRUE total — we add back
 `cache_read_input_tokens + cache_creation_input_tokens` (which Anthropic's raw
-response excludes). Matches the Python SDK.
+response excludes). Matches the Python SDK. When a model declines and a fallback
+model answers, the counts add up every attempt.
 
 ## Development
 

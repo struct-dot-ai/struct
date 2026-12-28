@@ -315,14 +315,14 @@ test('keys list uses one unified page with effective scopes and explicit read mo
   });
   const text = await run(args, { json: false });
   assert.match(text.stdout, /key-1 .* reads every service and environment/);
-  assert.match(text.stdout, /key-2 .* reads no pairs .*struct keys api grant/);
+  assert.match(text.stdout, /key-2 .* reads no pairs .*struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ keys api grant/);
   assert.match(
     text.stdout,
-    /key-3 .* scopes telemetry:write {2}reads no configuration .*struct keys ingest/
+    /key-3 .* scopes telemetry:write {2}reads no configuration .*struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ keys ingest/
   );
   assert.match(
     text.stdout,
-    /key-4 .* reads checkout-api:production \(grant-1\).*struct keys ingest/
+    /key-4 .* reads checkout-api:production \(grant-1\).*struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ keys ingest/
   );
   assert.match(text.stderr, /--page 2/);
 });
@@ -381,7 +381,7 @@ test('keys api create permits every pair only by explicit choice, including cust
   assert.equal(all.stdout, `${SIGNED}\n`);
   assert.ok(!all.stderr.includes(SIGNED));
   assert.match(all.stderr, /STRUCT_INGEST_KEY/);
-  assert.match(all.stderr, /struct keys api revoke key-1/);
+  assert.match(all.stderr, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ keys api revoke key-1/);
   const selected = await run([...sdk, '--grant', 'orders:v2:staging']);
   assert.equal(selected.code, 0, selected.stderr);
   assert.equal(selected.data.observationReads, 'granted_pairs');
@@ -786,7 +786,7 @@ test('keys ingest grant and ungrant change one pair, and a key made without pair
   const missing = await run(['keys', 'ingest', 'grant', 'missing', 'checkout-api:production']);
   assert.equal(missing.code, 1);
   assert.match(missing.stdout, /key_not_found/);
-  assert.match(missing.stdout, /struct keys ingest list/);
+  assert.match(missing.stdout, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ keys ingest list/);
 });
 
 test('keys api create --help groups scopes by category and notes disjoint runtime and automation rules', async () => {

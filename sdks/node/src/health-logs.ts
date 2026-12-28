@@ -114,8 +114,8 @@ export class HealthLogProcessor implements LogRecordProcessor {
         this.records -= batch.records.length;
         this.bytes -= batch.bytes;
         removeAt(this.queue, indexOfItem(this.queue, batch));
-        this.notify();
       }
+      this.notify();
       this.pump();
     };
     void chain(this.attempt(batch, deadline, controller), finish, () => finish(0));
@@ -150,15 +150,20 @@ export class HealthLogProcessor implements LogRecordProcessor {
   flushWithin(timeoutMs: number): Promise<boolean> {
     if (!this.queue.length) return resolved(true);
     const through = this.nextId;
+    const limit = this.now() + timeoutMs;
     for (let i = 0; i < this.queue.length; i++) {
       if (this.queue[i].deadline === undefined) this.queue[i].due = 0;
     }
     return new saved.SafePromise<boolean>((resolve) => {
       const check = () => {
-        if (this.queue.length && this.queue[0].id <= through) return;
+        let dueLater = false;
+        for (let i = 0; i < this.queue.length && this.queue[i].id <= through; i++) {
+          if (this.queue[i].due <= limit) return;
+          dueLater = true;
+        }
         stopTimer(timer);
         this.waits.delete(check);
-        resolve(!this.closed);
+        resolve(!dueLater && !this.closed);
       };
       const timer = startTimer(() => {
         this.waits.delete(check);
@@ -166,6 +171,7 @@ export class HealthLogProcessor implements LogRecordProcessor {
       }, timeoutMs, { unref: false });
       this.waits.add(check);
       this.pump();
+      check();
     });
   }
 

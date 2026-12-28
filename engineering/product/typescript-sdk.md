@@ -150,10 +150,56 @@ See the test `create({stream:true}) ends the chat span when the raw Stream is co
 
 Verified by: [anthropic-stream.test.ts](../../sdks/node/test/integrations/anthropic-stream.test.ts)
 
+Leaving the loop early is not an error, although Anthropic's package then aborts its own request.
+When reading fails, record that error instead of the abort that follows it.
+
+Report the last count Anthropic sent for each kind of token, however the stream ends. A server tool
+such as web search can raise the input total after the stream has started. If reading stops before
+the final usage update, the latest reported output count may be lower than the eventual total. After
+that update, the final count is retained.
+
+See the tests `uses the last counts Anthropic sends` and
+`leaving the loop early is not an error and keeps the counts so far`.
+
+Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
+
+All of this needs the application to read the stream through the package. If it takes the raw response
+with `.asResponse()`, Struct can't see the stream end. End the span when the headers arrive, as a
+success and without token counts. A later abort or failure doesn't change it.
+
+See the test `records a streamed call whose raw response the app takes`.
+
+Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
+
 ## SDK-TS-16 — The host call runs once and its outcome is unchanged
 
 Execute the application callback exactly once. Even if span creation fails, return the original
 value or propagate the same application exception. Retrying the callback could repeat side effects.
+
+A model provider's response belongs to the application, and its body can be read only once. When the
+headers arrive, act on what the application has asked for:
+
+- **The parsed answer:** record that same answer. The call is a success even if the application's own
+  parser, such as a schema check in `responses.parse()`, then rejects it.
+- **Only the raw response, with `.asResponse()`:** leave the body unread. Record a success that ends at
+  the headers, without token counts. A later failure to read the body doesn't change it.
+- **Nothing yet:** ask for the parsed answer, so that a call awaited late or never used is recorded in
+  full. This has the same effects as the application awaiting the call. The application's own parser
+  in `responses.parse()` runs as soon as the answer is complete, before the application awaits it,
+  and only once. It runs even if the application never uses the result. An application that first
+  calls `.asResponse()` after this can't read the body.
+
+If Struct can't follow the promise, end the span as a success without token counts and leave the
+promise alone. Once the span has ended, the methods Struct replaced on the promise must not keep it
+in memory.
+
+See the tests `lets responses.parse() read the body`,
+`hands over the raw response before its body arrives, unread`,
+`records a call in full when its answer arrives, though the app comes for it later`,
+`runs the app's parser once, when the whole answer is here` and
+`frees a finished call's record while the app keeps the promise`.
+
+Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
 
 See the test `tracer.startSpan throws — falls through to the original (no span)`.
 
@@ -200,6 +246,15 @@ subcounts of the inclusive total so consumers need no provider-specific correcti
 See the test `corrects input_tokens to include cache read + creation tokens`.
 
 Verified by: [anthropic.test.ts](../../sdks/node/test/integrations/anthropic.test.ts)
+
+When a model declines and a fallback model answers, Anthropic's main counts cover only the model
+that answered. Add up every `message` and `fallback_message` entry in `usage.iterations` instead,
+under the name of the model that answered. Report thinking tokens as a subcount of the output when
+there are any. The counts are the same through LangChain.
+
+See the test `adds up every attempt when a fallback model answers`.
+
+Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
 
 ## SDK-TS-21 — The reported SDK version matches the package version
 
@@ -329,12 +384,19 @@ Verified by: [otel-factories.test.ts](../../sdks/node/test/otel-factories.test.t
 ## SDK-TS-32 — Factory batching and attempt limits
 
 Batch spans and logs with a queue of 10,000, a maximum batch of 100 and a 1,000 ms interval.
+At `struct.shutdown()`, send what `struct.init()` still holds ten requests at a time. Put as many
+batches in a request as fit in 100 KiB, and double that size after each answer within a second, up
+to 1 MiB. Send a larger batch alone. A backlog then takes a few round trips instead of one for
+every 100 records. Starting at 100 KiB can reduce timeouts on slower connections; very slow uploads
+may still trigger retries and outlast the app's stop deadline.
 For each attempt, set the connected socket's inactivity timeout to the smaller of three seconds
 and the remaining export budget. Incoming data restarts the timer, so the attempt can last longer.
 
 See the test `each signal's first attempt gives up after 3 s, and the next one delivers it`.
 
 Verified by: [otel-factories.test.ts](../../sdks/node/test/otel-factories.test.ts)
+
+Verified by: [final-send.test.ts](../../sdks/node/test/final-send.test.ts)
 
 Verified by: [attempt timeouts](../../sdks/node/src/export-attempts.ts)
 

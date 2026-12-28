@@ -24,7 +24,7 @@ function formatUserCode(value: string): string {
 
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError && error.status === 400) {
-    return 'That code is not valid, has expired or was already used. Check the code in your terminal, or run struct login again.';
+    return 'That code is not valid, has expired or was already used. Check the code in your terminal, or run the same sign-in command again.';
   }
   if (error instanceof ApiError && error.status === 429) {
     return 'Too many attempts. Wait a few minutes, then try again.';
@@ -150,7 +150,7 @@ export function DevicePage() {
   return (
     <Frame>
       <Header title="Connect a device">
-        Enter the code shown by <code>struct login --device</code> in your terminal.
+        Enter the code the Struct CLI shows in your terminal.
       </Header>
       <div className="p-6">
         <AuthForm

@@ -36,6 +36,16 @@ column, so rows written before it read empty arrays and nothing is rewritten. It
 source reads each Observation span contribution's fields once, in one projection that its spans of
 one contribution and of several both read.
 
+`migrations/0043_minute_timestamp_bounds.sql` gives the span and log refreshes and their hourly
+sweeps the same nanosecond precision as `Timestamp`. A minute includes its last nanosecond but
+not the start of the next minute, even when the final fraction of a second is stored separately.
+Only the queries change. The schedules, previous refresh times and stored counts stay in place.
+
+`migrations/0045_log_count_join_order.sql` keeps the Observation encoding and resource catalogs
+on the right of the joins in the minute log refresh and its hourly sweep. ClickHouse builds the
+lookup tables from those catalogs instead of buffering the events. Other queries keep their
+usual join planning.
+
 The raw tables hold the columns the exporter of OpenTelemetry Collector contrib 0.165.0 inserts,
 plus Struct's own: `CaptureCompletion` and `IngestedAt` on spans, `IngestedAt`, `EventName` and
 `CaptureEventId` on logs, and `SeriesHash` on gauge, sum, histogram and exponential histogram

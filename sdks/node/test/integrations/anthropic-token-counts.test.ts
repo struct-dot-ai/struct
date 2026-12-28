@@ -1,0 +1,273 @@
+import Anthropic from "@anthropic-ai/sdk";
+import { ChatAnthropic } from "@langchain/anthropic";
+import { SpanStatusCode, type AttributeValue } from "@opentelemetry/api";
+import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { describe, expect, it } from "vitest";
+
+import { setupBoth } from "../helpers/e2e-setup.js";
+import { findSpans, getAttr } from "../helpers/span-assertions.js";
+
+type Usage = Record<string, unknown>;
+type Event = { type: string } & Record<string, unknown>;
+
+const params = {
+  model: "claude-x",
+  max_tokens: 64,
+  messages: [{ role: "user" as const, content: "hi" }],
+};
+
+const message = {
+  id: "msg_counts",
+  type: "message",
+  role: "assistant",
+  model: "claude-x",
+  content: [{ type: "text", text: "Hello there" }],
+  stop_reason: "end_turn",
+  stop_sequence: null,
+};
+
+const opening: Event[] = [
+  {
+    type: "message_start",
+    message: {
+      ...message,
+      content: [],
+      stop_reason: null,
+      usage: { input_tokens: 11, output_tokens: 1 },
+    },
+  },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello there" } },
+];
+
+const whole = (usage: Usage): Event[] => [
+  ...opening,
+  { type: "content_block_stop", index: 0 },
+  { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage },
+  { type: "message_stop" },
+];
+
+/** Answers one call. `hold` sends a ping and leaves the response open until the client aborts it. */
+function answering(answer: Event[] | Usage, { hold = false } = {}) {
+  const respond = (signal?: AbortSignal | null): Response => {
+    if (!Array.isArray(answer)) return Response.json({ ...message, usage: answer });
+    const events = hold ? [...answer, { type: "ping" }] : [...answer];
+    const body = new ReadableStream({
+      start(controller) {
+        signal?.addEventListener("abort", () =>
+          controller.error(new DOMException("This operation was aborted", "AbortError"))
+        );
+      },
+      pull(controller) {
+        const event = events.shift();
+        if (event) {
+          controller.enqueue(
+            new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+          );
+          return undefined;
+        }
+        if (hold) return new Promise<void>(() => {});
+        controller.close();
+        return undefined;
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  };
+  return { fetch: (async (_url: unknown, init?: RequestInit) => respond(init?.signal)) as never };
+}
+
+const clientFor = (...answer: Parameters<typeof answering>): Anthropic =>
+  new Anthropic({ apiKey: "test-key", maxRetries: 0, ...answering(...answer) });
+
+const counts = (span: ReadableSpan): Record<string, AttributeValue | undefined> => ({
+  input: getAttr(span, "gen_ai.usage.input_tokens") as AttributeValue | undefined,
+  output: getAttr(span, "gen_ai.usage.output_tokens") as AttributeValue | undefined,
+});
+
+const fallback = {
+  input_tokens: 11,
+  output_tokens: 7,
+  iterations: [
+    { type: "message", model: "claude-declined", input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 2, cache_creation_input_tokens: 0 },
+    { type: "fallback_message", model: "claude-x", input_tokens: 11, output_tokens: 7, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+  ],
+};
+
+const streams = {
+  "create({ stream: true })": (client: Anthropic) => client.messages.create({ ...params, stream: true }),
+  "stream()": (client: Anthropic) => client.messages.stream(params),
+};
+
+describe("Anthropic token counts — whole responses", () => {
+  it("adds up every attempt when a fallback model answers", async () => {
+    const { spanExporter } = await setupBoth();
+    await clientFor(fallback).messages.create(params);
+    const [span] = findSpans(spanExporter, "chat claude-x");
+    expect(counts(span)).toEqual({ input: 5 + 2 + 11, output: 7 });
+    expect(getAttr(span, "gen_ai.usage.cache_read.input_tokens")).toBe(2);
+  });
+
+  it("records thinking tokens as part of the output", async () => {
+    const { spanExporter } = await setupBoth();
+    await clientFor({ input_tokens: 11, output_tokens: 7, output_tokens_details: { thinking_tokens: 3 } }).messages.create(params);
+    const [span] = findSpans(spanExporter, "chat claude-x");
+    expect(counts(span)).toEqual({ input: 11, output: 7 });
+    expect(getAttr(span, "gen_ai.usage.reasoning.output_tokens")).toBe(3);
+  });
+
+  it("leaves thinking tokens out when there are none", async () => {
+    const { spanExporter } = await setupBoth();
+    await clientFor({ input_tokens: 11, output_tokens: 7, output_tokens_details: { thinking_tokens: 0 } }).messages.create(params);
+    const [span] = findSpans(spanExporter, "chat claude-x");
+    expect(getAttr(span, "gen_ai.usage.reasoning.output_tokens")).toBeUndefined();
+  });
+});
+
+describe.each(Object.entries(streams))("Anthropic token counts — %s", (_form, open) => {
+  it("uses the last counts Anthropic sends", async () => {
+    const { spanExporter } = await setupBoth();
+    const final = { input_tokens: 40, cache_read_input_tokens: 3, cache_creation_input_tokens: 5, output_tokens: 7 };
+    for await (const _ of await open(clientFor(whole(final))));
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans).toHaveLength(1);
+    expect(counts(spans[0])).toEqual({ input: 40 + 3 + 5, output: 7 });
+    expect(getAttr(spans[0], "gen_ai.usage.cache_read.input_tokens")).toBe(3);
+    expect(getAttr(spans[0], "gen_ai.usage.cache_creation.input_tokens")).toBe(5);
+  });
+
+  it("keeps the opening input count when the last event has none", async () => {
+    const { spanExporter } = await setupBoth();
+    for await (const _ of await open(clientFor(whole({ input_tokens: null, output_tokens: 7 }))));
+    const [span] = findSpans(spanExporter, "chat claude-x");
+    expect(counts(span)).toEqual({ input: 11, output: 7 });
+  });
+
+  it("adds up every attempt and records thinking tokens", async () => {
+    const { spanExporter } = await setupBoth();
+    const final = { ...fallback, output_tokens_details: { thinking_tokens: 3 } };
+    for await (const _ of await open(clientFor(whole(final))));
+    const [span] = findSpans(spanExporter, "chat claude-x");
+    expect(counts(span)).toEqual({ input: 5 + 2 + 11, output: 7 });
+    expect(getAttr(span, "gen_ai.usage.reasoning.output_tokens")).toBe(3);
+  });
+
+  it("leaving the loop early is not an error and keeps the counts so far", async () => {
+    const { spanExporter } = await setupBoth();
+    for await (const event of await open(clientFor(opening, { hold: true }))) {
+      if (event.type === "content_block_delta") break;
+    }
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans).toHaveLength(1);
+    expect(spans[0].status.code).toBe(SpanStatusCode.OK);
+    expect(getAttr(spans[0], "error.type")).toBeUndefined();
+    expect(counts(spans[0])).toEqual({ input: 11, output: 1 });
+  });
+
+  it.each(["message_delta", "message_stop"])("leaving the loop at %s keeps the full counts", async (last) => {
+    const { spanExporter } = await setupBoth();
+    for await (const event of await open(clientFor(whole({ output_tokens: 7 }), { hold: true }))) {
+      if (event.type === last) break;
+    }
+    const [span] = findSpans(spanExporter, "chat claude-x");
+    expect(span.status.code).toBe(SpanStatusCode.OK);
+    expect(counts(span)).toEqual({ input: 11, output: 7 });
+    expect(getAttr(span, "gen_ai.response.finish_reasons")).toEqual(["end_turn"]);
+  });
+
+  it("cancelling is an error and keeps the counts so far", async () => {
+    const { spanExporter } = await setupBoth();
+    const stream = await open(clientFor(opening, { hold: true }));
+    const read = (async () => {
+      for await (const event of stream) {
+        if (event.type === "content_block_delta") setTimeout(() => stream.controller.abort(), 5);
+      }
+    })();
+    await read.catch(() => undefined);
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans).toHaveLength(1);
+    expect(spans[0].status.code).toBe(SpanStatusCode.ERROR);
+    expect(counts(spans[0])).toEqual({ input: 11, output: 1 });
+  });
+
+  it("cancelling and then leaving the loop is still an error", async () => {
+    const { spanExporter } = await setupBoth();
+    const stream = await open(clientFor(opening, { hold: true }));
+    for await (const event of stream) {
+      if (event.type !== "content_block_delta") continue;
+      stream.controller.abort();
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans).toHaveLength(1);
+    expect(spans[0].status.code).toBe(SpanStatusCode.ERROR);
+    expect(counts(spans[0])).toEqual({ input: 11, output: 1 });
+  });
+
+  it("a failure partway through records the error the app gets", async () => {
+    const { spanExporter } = await setupBoth();
+    const overloaded = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+    let caught: unknown;
+    try {
+      for await (const _ of await open(clientFor([...opening, overloaded])));
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans).toHaveLength(1);
+    expect(spans[0].status.code).toBe(SpanStatusCode.ERROR);
+    expect(getAttr(spans[0], "error.type")).toBe((caught as Error).constructor.name);
+    expect(counts(spans[0])).toEqual({ input: 11, output: 1 });
+  });
+});
+
+describe("Anthropic token counts — a model that declines partway through a stream", () => {
+  it.each(Object.entries(streams))("%s names the model that answered and counts both", async (_form, open) => {
+    const { spanExporter } = await setupBoth();
+    const takeover = { type: "fallback", from: { model: "claude-x" }, to: { model: "claude-fallback" } };
+    const events = [
+      ...opening,
+      { type: "content_block_stop", index: 0 },
+      { type: "content_block_start", index: 1, content_block: takeover },
+      { type: "content_block_stop", index: 1 },
+      { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: fallback },
+      { type: "message_stop" },
+    ];
+    for await (const _ of await open(clientFor(events)));
+    const [span] = findSpans(spanExporter, "chat claude-x");
+    expect(getAttr(span, "gen_ai.response.model")).toBe("claude-fallback");
+    expect(counts(span)).toEqual({ input: 5 + 2 + 11, output: 7 });
+  });
+});
+
+describe("Anthropic token counts — through LangChain", () => {
+  const calls = {
+    "invoke()": (model: ChatAnthropic) => model.invoke("hi"),
+    "stream()": async (model: ChatAnthropic) => {
+      for await (const _ of await model.stream("hi"));
+    },
+  };
+
+  it.each(Object.entries(calls))("%s adds up every attempt and records thinking tokens", async (form, call) => {
+    const { spanExporter } = await setupBoth();
+    const usage = { ...fallback, output_tokens_details: { thinking_tokens: 3 } };
+    const clientOptions = answering(form === "stream()" ? whole(usage) : usage);
+    await call(new ChatAnthropic({ model: "claude-x", apiKey: "test-key", maxRetries: 0, clientOptions }));
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans).toHaveLength(1);
+    expect(counts(spans[0])).toEqual({ input: 5 + 2 + 11, output: 7 });
+    expect(getAttr(spans[0], "gen_ai.usage.cache_read.input_tokens")).toBe(2);
+    expect(getAttr(spans[0], "gen_ai.usage.reasoning.output_tokens")).toBe(3);
+  });
+
+  it.each(Object.entries(calls))("%s records thinking tokens for a single attempt", async (form, call) => {
+    const { spanExporter } = await setupBoth();
+    const usage = { input_tokens: 11, output_tokens: 7, output_tokens_details: { thinking_tokens: 3 } };
+    const clientOptions = answering(form === "stream()" ? whole(usage) : usage);
+    await call(new ChatAnthropic({ model: "claude-x", apiKey: "test-key", maxRetries: 0, clientOptions }));
+    const [span] = findSpans(spanExporter, "chat claude-x");
+    expect(counts(span)).toEqual({ input: 11, output: 7 });
+    expect(getAttr(span, "gen_ai.usage.reasoning.output_tokens")).toBe(3);
+  });
+});
