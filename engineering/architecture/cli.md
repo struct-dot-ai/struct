@@ -227,11 +227,12 @@ Verified by: [Core scope handling](../../cli/tests/core.test.mjs)
 ## CLI-API-3 — Route Cloud calls by method and path
 
 Generate the Cloud observability table from the [endpoint inventory](../../crates/struct-api/contract/endpoints.json).
-Select `first_release` routes in the hosted groups for API keys, dashboards, ingest keys,
+Select `first_release` routes in the hosted groups for API keys, dashboards, Explore, ingest keys,
 monitors, notification groups, Observations, SLOs and telemetry. Review new groups before
 routing their requests to a separate origin. The two client contracts cover different
 subsets of those routes. For example, the Cloud client exposes six dashboard operations
-that the self-hosted CLI does not expose.
+that the self-hosted CLI does not expose. The table includes Explore's four saved-query
+routes even though neither CLI client exposes them.
 
 Apply the table per request relative to `/api`. Ignore query strings and a trailing
 slash. Match a parameter to one nonempty segment, except that an Observation detail read allows
