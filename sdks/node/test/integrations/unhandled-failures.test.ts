@@ -196,13 +196,14 @@ describe.each([
 
 it("isn't reported if the app gets a stream's failure from withResponse(), which Anthropic's package did before 0.71.2", async () => {
   class OlderStream {
-    listeners = 0;
-    on(event: string) {
-      if (event === "error") this.listeners++;
+    listeners: ((error: Error) => void)[] = [];
+    on(event: string, listener: (error: Error) => void) {
+      if (event === "error") this.listeners.push(listener);
       return this;
     }
     _emit(_: string, error: Error) {
-      if (this.listeners === 0) void Promise.reject(error);
+      if (this.listeners.length === 0) void Promise.reject(error);
+      for (const listener of this.listeners) listener(error);
     }
     async withResponse() {
       const error = new Error("refused");
