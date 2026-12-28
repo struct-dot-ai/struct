@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::ThreadId;
 
+use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -56,16 +57,6 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct WaitingSpan(Arc<Mutex<Waiting>>);
 
 impl WaitingSpan {
-    fn new(py: Python<'_>, waiting: Arc<Mutex<Waiting>>) -> PyResult<Py<Self>> {
-        let entry = Py::new(py, Self(waiting))?;
-        // PyO3's classes are always tracked. This one has nothing the collector could use: it
-        // can't follow what the entry holds, and then only ever sees a reference from outside.
-        // SAFETY: `entry` is a live object of a type with `Py_TPFLAGS_HAVE_GC`, and the GIL is
-        // held. Untracking an object twice is allowed, and its deallocator does it again.
-        unsafe { ffi::PyObject_GC_UnTrack(entry.as_ptr().cast()) };
-        Ok(entry)
-    }
-
     pub(crate) fn contents(&self, py: Python<'_>) -> Waiting {
         locked(&self.0).clone_ref(py)
     }
@@ -73,6 +64,21 @@ impl WaitingSpan {
 
 #[pymethods]
 impl WaitingSpan {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match &*locked(&self.0) {
+            Waiting::Span(span) => visit.call(span),
+            Waiting::Encoded(encoded) => {
+                visit.call(&encoded.resource)?;
+                visit.call(&encoded.scope)
+            }
+        }
+    }
+
+    fn __clear__(&self, py: Python<'_>) {
+        let old = std::mem::replace(&mut *locked(&self.0), Waiting::Span(py.None()));
+        drop(old);
+    }
+
     /// The span, or None once it is encoded.
     #[getter]
     fn span(&self, py: Python<'_>) -> Option<Py<PyAny>> {
@@ -123,6 +129,18 @@ impl WaitingSpans {
         Self::default()
     }
 
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for holder in locked(&self.checked).iter() {
+            visit.call(holder)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let checked = std::mem::take(&mut *locked(&self.checked));
+        drop(checked);
+    }
+
     /// The queue entry for `span`, which has just ended. If it ends a request (it has no parent in
     /// this process), this also encodes earlier spans on this thread that only the queue holds.
     /// `span` itself waits for this thread's next request, because a span
@@ -153,7 +171,7 @@ impl WaitingSpans {
             });
             Ok(())
         });
-        WaitingSpan::new(py, waiting)
+        Py::new(py, WaitingSpan(waiting))
     }
 }
 

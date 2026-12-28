@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import builtins
 import copy
+import gc
 import os
 import subprocess
 import sys
 import textwrap
 import threading
+import weakref
+from collections import deque
 from typing import Any, Callable, Iterator
 
 import pytest
@@ -48,7 +51,10 @@ class _Calls(SpanProcessor):
     """A span processor of the app's."""
 
     def __init__(self, on_end: Callable[[Any], None]) -> None:
-        self.on_end = on_end  # type: ignore[method-assign]
+        self._on_end = on_end
+
+    def on_end(self, span: ReadableSpan) -> None:
+        self._on_end(span)
 
 
 class _App:
@@ -138,7 +144,8 @@ def _spans(message: Any) -> list[Any]:
 
 def _as_spans(spans: list[ReadableSpan]) -> list[Any]:
     """What an upload of the spans themselves sends."""
-    return _spans(core._encode_spans(core._span_views(spans)))  # type: ignore[misc]
+    assert core._encode_spans is not None
+    return _spans(core._encode_spans(core._span_views(spans)))
 
 
 def test_every_span_arrives_as_it_ended(make_app: Any) -> None:
@@ -225,6 +232,97 @@ def test_a_span_the_encoder_refuses_arrives_with_the_encoded_ones(make_app: Any)
     assert app.processor.force_flush()
     assert len(app.server.bodies) == 1
     assert app.sent() == _as_spans(app.ended)
+
+
+@pytest.mark.parametrize("evict", [False, True], ids=["flush", "evict"])
+def test_a_processor_cannot_leave_a_cycle_after_the_queue_drops_a_span(make_app: Any, evict: bool) -> None:
+    originals: list[weakref.ReferenceType[Any]] = []
+
+    def cycle(span: Any) -> None:
+        if span.name != "first":
+            originals.append(weakref.ref(span))
+            span._attributes = {"entry": batch._queue[0]}
+
+    app = make_app(after=cycle).warm()
+    batch = app.processor._batch_processor
+    if evict:
+        batch._queue = deque(maxlen=4)
+    for _ in range(3):
+        for i in range(12):
+            app.tracer.start_span(str(i)).end()
+        app.ended.clear()
+        gc.collect()
+        assert sum(ref() is not None for ref in originals) == (4 if evict else 12)
+        assert app.processor.force_flush()
+        assert app.sent_names() == [str(i) for i in range(8 if evict else 0, 12)]
+        app.server.clear()
+        gc.collect()
+        assert not any(ref() is not None for ref in originals)
+
+
+@pytest.mark.parametrize("fail_on_extra_call", [False, True])
+def test_fallback_groups_custom_resources_only_once(make_app: Any, fail_on_extra_call: bool) -> None:
+    class Counted(Resource):
+        calls = 0
+        limit: int | None = None
+
+        def __hash__(self) -> int:
+            Counted.calls += 1
+            if Counted.limit is not None and Counted.calls > Counted.limit:
+                raise RuntimeError("resource grouped twice")
+            return super().__hash__()
+
+    resource = Counted({"service.name": "other", **core._export_identity})
+
+    def customize(span: Any) -> None:
+        if span.name == "custom":
+            span._resource = resource
+
+    app = make_app(before=customize).warm()
+    app.serve("checkout", "query", "custom")
+    app.provider.get_tracer("other").start_span("task").end()
+    app.serve("last", "read")
+    assert app.waiting() == ["bytes", "custom", "bytes", "bytes", "bytes", "last"]
+    core._with_identity.cache_clear()
+    Counted.calls = 0
+    assert app.exporter.export(app.ended).name == "SUCCESS"
+    expected = app.sent()
+    app.server.clear()
+    assert Counted.calls > 0
+    expected_calls = Counted.calls
+    if fail_on_extra_call:
+        Counted.limit = expected_calls
+    Counted.calls = 0
+    core._with_identity.cache_clear()
+    assert app.processor.force_flush()
+    assert Counted.calls == expected_calls
+    assert app.sent() == expected
+    assert app.sent_names() == ["query", "checkout", "read", "last", "task", "custom"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate"])
+def test_fallback_never_sends_an_unrestored_placeholder(
+    make_app: Any, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    app = make_app().warm()
+    app.serve("checkout", "query")
+    assert app.waiting() == ["bytes", "checkout"]
+    encode = core._encode_spans
+
+    def broken(views: Any) -> Any:
+        assert encode is not None
+        request = encode(views)
+        spans = request.resource_spans[0].scope_spans[0].spans
+        if fault == "missing":
+            spans[0].name = ""
+        else:
+            spans.append(spans[0])
+        return request
+
+    core._set_redaction(["*.token"])
+    monkeypatch.setattr(core, "_encode_spans", broken)
+    assert app.processor.force_flush()
+    assert not app.server.bodies
 
 
 @pytest.mark.parametrize("failure", ["encoder", "redaction"])

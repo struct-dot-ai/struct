@@ -1356,7 +1356,7 @@ def test_a_span_another_processor_still_holds_stays_editable() -> None:
     assert first.span is held and second.span is None
 
 
-def test_the_collector_sees_no_waiting_span_and_an_encoded_one_is_gone() -> None:
+def test_the_collector_sees_waiting_references_and_an_encoded_span_is_gone() -> None:
     waiting = native.WaitingSpans()
     resource = Resource({"service.name": "api"})
 
@@ -1372,14 +1372,31 @@ def test_the_collector_sees_no_waiting_span_and_an_encoded_one_is_gone() -> None
 
     step, step_span = end(SpanContext(1, 3, False))
     dropped, dropped_span = end(SpanContext(1, 3, False))
-    assert not gc.is_tracked(step) and step.span is step_span()
+    assert gc.is_tracked(step) and step.span is step_span()
+    assert any(ref is step_span() for ref in gc.get_referents(step))
     del dropped  # as a full queue drops its oldest entry
     assert dropped_span() is None
     request, request_span = end(None)
     assert step.span is None and step_span() is None
+    assert any(ref is resource for ref in gc.get_referents(step))
+    assert any(ref is resource for ref in gc.get_referents(waiting))
     assert request.span is request_span()
     del request
     assert request_span() is None
+
+
+def test_the_collector_can_release_a_cycle_through_the_checked_resource() -> None:
+    waiting = native.WaitingSpans()
+    resource = Resource({"service.name": "api"})
+    original = weakref.ref(resource)
+    fields = {"context": SpanContext(1, 2, False), "resource": resource, "end_time": 7}
+    step = waiting.add(ReadableSpan("step", **fields))
+    waiting.add(ReadableSpan("next", **fields))
+    assert step.span is None
+    vars(resource)["cycle"] = (step, waiting)
+    del resource, fields, waiting, step
+    gc.collect()
+    assert original() is None
 
 
 def test_a_request_encodes_at_most_one_upload_of_the_newest_spans() -> None:

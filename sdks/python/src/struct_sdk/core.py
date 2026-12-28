@@ -1165,7 +1165,8 @@ def _encode_refused(batch: Any) -> bytes:
     """Let OpenTelemetry group the batch and encode the remaining spans. A placeholder keeps
     each encoded span in its original position, even when the native encoder failed outright."""
     spans = []
-    packed: dict[int, bytes] = {}
+    packed: dict[str, bytes] = {}
+    prefix = ""
     for item in batch:
         if not isinstance(item, _native_entry):
             spans.append(item)
@@ -1173,21 +1174,22 @@ def _encode_refused(batch: Any) -> bytes:
             spans.append(span)
         else:
             resource, scope, data = item.encoded
-            packed[len(spans)] = data
+            if not prefix:
+                prefix = f"{uuid.uuid4().hex}:"
+            marker = f"{prefix}{len(packed)}"
+            packed[marker] = data
             spans.append(ReadableSpan(
-                "", context=trace.INVALID_SPAN_CONTEXT, resource=resource, instrumentation_scope=scope
+                marker, context=trace.INVALID_SPAN_CONTEXT, resource=resource, instrumentation_scope=scope
             ))
-    views = _span_views(spans)
-    request = _encode_spans(views)  # type: ignore[misc]  # ty: ignore[call-non-callable]
+    request = _encode_spans(_span_views(spans))  # type: ignore[misc]  # ty: ignore[call-non-callable]
     if packed:
-        groups: dict[Any, dict[Any, list[int]]] = {}
-        for i, view in enumerate(views):
-            groups.setdefault(view.resource, {}).setdefault(view.instrumentation_scope or None, []).append(i)
-        for resource_group, scopes in zip(request.resource_spans, groups.values(), strict=True):
-            for scope_group, indices in zip(resource_group.scope_spans, scopes.values(), strict=True):
-                for message, i in zip(scope_group.spans, indices, strict=True):
-                    if i in packed:
-                        _restore_span(message, packed[i])
+        for resource_group in request.resource_spans:
+            for scope_group in resource_group.scope_spans:
+                for message in scope_group.spans:
+                    if message.name.startswith(prefix):
+                        _restore_span(message, packed.pop(message.name))
+        if packed:
+            raise ValueError("OpenTelemetry omitted a packed span")
     return request.SerializePartialToString()
 
 

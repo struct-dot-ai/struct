@@ -117,10 +117,13 @@ Python's batch processor owns each queue entry. The compiled module watches at m
 entries through weak references. When a span with no local parent ends, encode up to 100
 earlier spans from that thread, keeping their resource and instrumentation scope for grouping
 at upload. Pack only when the queue holds the sole reference to the readable span. Leave shared,
-unfinished or unsupported spans for the worker. If native grouping fails,
-OpenTelemetry groups the batch and Struct restores the encoded messages in their original slots.
+unfinished or unsupported spans for the worker. Python's collector can follow references from
+each entry and the checked resource and scope cache, so cycles can be collected after eviction
+or upload. If native grouping fails, OpenTelemetry groups the batch once. Struct replaces
+marked placeholders in that request without calling the application's grouping methods again.
 
-See `test_waiting_spans_go_out_as_the_same_bytes` and `test_fallback_keeps_the_encoded_spans_in_place`.
+See `test_waiting_spans_go_out_as_the_same_bytes`, `test_fallback_groups_custom_resources_only_once`
+and `test_a_processor_cannot_leave_a_cycle_after_the_queue_drops_a_span`.
 
 Verified by: [test_otlp_encode.py](../../sdks/native/tests/test_otlp_encode.py)
 
