@@ -82,6 +82,8 @@ runs an async call's callbacks in tasks of their own, unless they set `run_inlin
 those tasks, and from what they start, are the application's too.
 
 An async call to a text-only model can also have a provider span, the only one with its tokens.
+Other LangChain calls in the same context can hide it: one that is still open, an async one that has
+ended, or several that were made at once, such as the prompts of one `generate()`.
 
 Two kinds of custom model are exceptions. Some of their requests have spans of their own, and tokens
 can count twice:
@@ -94,10 +96,7 @@ can count twice:
 
 See the tests `test_struct_agent_wrap_yields_single_invoke_agent`,
 `test_an_apps_own_call_is_recorded_next_to_langchains`,
-`test_an_apps_own_call_from_a_callback_is_recorded`,
-`test_a_langchain_models_request_is_recorded_once`,
-`test_a_second_request_in_a_streamed_answer_is_langchains`,
-`test_two_streamed_answers_at_once_are_two_calls` and
+`test_a_langchain_models_request_is_recorded_once` and
 `test_a_models_own_worker_has_spans_of_its_own_once_that_call_has_ended`.
 
 Verified by: [test_langchain.py](../../sdks/python/tests/test_langchain.py)
