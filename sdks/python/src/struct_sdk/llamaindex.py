@@ -408,18 +408,19 @@ def _abandoned_chat(sid: str) -> None:
         _contain(lambda: _end_chat(sid, chat, None, ok=False), "llamaindex.abandoned_stream")
 
 
-def _hold_suppression() -> Any:
+def _hold_suppression(owner: Any = None) -> Any:
     """``struct.suppress_genai`` for one step of a returned stream.
 
     LlamaIndex's OpenAI stream opens its provider request lazily, on the first
     step, after the LLM method returned and the chat window closed; Struct's
     OpenAI patch would then add a second ``chat`` span for that request. The
     key is held only while the stream's own step runs, never across the
-    caller's code between chunks, and is released on the same task."""
+    caller's code between chunks, and is released on the same task. For an
+    async Bedrock request, name its chat span even though it is no longer current."""
     from struct_sdk.core import suppress_genai_token
 
     pair: list[Any] = []
-    _contain(lambda: pair.append(suppress_genai_token()), "llamaindex.stream_suppress")
+    _contain(lambda: pair.append(suppress_genai_token(owner=owner)), "llamaindex.stream_suppress")
     return pair[0] if pair else None
 
 
@@ -479,7 +480,8 @@ class _AsyncChatStream(_StreamState):
         return self
 
     async def _step(self, method: str, *args: Any) -> Any:
-        pair = _hold_suppression()
+        chat = self._self_chat
+        pair = _hold_suppression(chat.span if chat is not None else None)
         try:
             return await getattr(self.__wrapped__, method)(*args)
         except BaseException as error:

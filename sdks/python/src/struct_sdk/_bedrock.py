@@ -7,13 +7,14 @@ aren't on the span at all, and the counts for Mistral and Cohere models are gues
 Bedrock itself sends exact counts: in the answer of ``converse()``, in the headers of ``invoke_model()`` and in the
 last event of a stream. Struct reads them through the instrumentation's response hook and leaves them with the span,
 for the copy that ``_package_spans`` sends. The span itself stays as the instrumentation makes it.
+For ``aiobotocore``, which doesn't name the model, a request hook also gives Struct's copy the model and operation.
 """
 
 from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from functools import partial
 from typing import Any
 
@@ -25,6 +26,9 @@ from struct_sdk._package_spans import (
     _INPUT,
     _OUTPUT,
     _READ,
+    asked,
+    failed,
+    hold,
     left,
     over,
     watch,
@@ -41,26 +45,51 @@ _HEADERS = {
 _METRICS = "amazon-bedrock-invocationMetrics"
 
 
-def response_hook(app_hook: Any) -> Callable[[Any, str, str, Any], None]:
-    """Struct's ``response_hook`` for the instrumentation, which then calls the app's own if there is one."""
+def with_hooks(package: str, options: dict[str, Any]) -> dict[str, Any]:
+    """Add Struct's hooks to the AWS instrumentation, without replacing the app's own hooks."""
+    asynchronous = package == "aiobotocore"
+    response = partial(_answered, asynchronous=asynchronous)
+    result = {**options, "response_hook": _hook("response_hook", response, options.get("response_hook"))}
+    if asynchronous:
+        result["request_hook"] = _hook("request_hook", _asked, options.get("request_hook"))
+    return result
 
-    def hook(span: Any, service: str, operation: str, result: Any) -> None:
+
+def _hook(name: str, fn: Callable[[Any, str, Any], None], app_hook: Any) -> Callable[[Any, str, str, Any], None]:
+    site = f"bedrock.{name}"
+
+    def hook(span: Any, service: str, operation: str, data: Any) -> None:
         if service == "bedrock-runtime" and span.is_recording():
-            _contain_logged(lambda: _answered(span, operation, result), site="bedrock.answer")
+            _contain_logged(lambda: fn(span, operation, data), site=site)
         if callable(app_hook):
-            app_hook(span, service, operation, result)
+            app_hook(span, service, operation, data)
 
     return hook
 
 
-def _answered(span: Any, operation: str, result: Any) -> None:
-    if not result:
-        if operation in _EVENTS:
-            watch(span)
-        over(span, sys.exc_info()[1])
+def _asked(span: Any, operation: str, params: Any) -> None:
+    model = params.get("modelId")
+    if isinstance(model, str) and model and operation in ("Converse", "InvokeModel", *_EVENTS):
+        kind = "text_completion" if operation.startswith("InvokeModel") and "amazon.titan" in model else "chat"
+        asked(span, {"gen_ai.system": "aws.bedrock", "gen_ai.operation.name": kind, "gen_ai.request.model": model})
+
+
+def _answered(span: Any, operation: str, result: Any, *, asynchronous: bool) -> None:
+    error = sys.exc_info()[1]
+    if not result or getattr(error, "response", None) is result:
+        if asynchronous:
+            if error is not None:
+                failed(span, error)
+        else:
+            if operation in _EVENTS:
+                watch(span)
+            over(span, error)
     elif operation not in _EVENTS:
         headers = (result.get("ResponseMetadata") or {}).get("HTTPHeaders") or {}
         _keep(span, result.get("usage") or {name: headers.get(header) for name, header in _HEADERS.items()})
+    elif asynchronous:
+        if hasattr(events := result.get(_EVENTS[operation]), "__aiter__") and hold(span):
+            result[_EVENTS[operation]] = _AsyncEvents(events, span)
     elif hasattr(events := result.get(_EVENTS[operation]), "__wrapped__"):
         watch(span)
         events.__wrapped__ = _Events(events.__wrapped__, span)
@@ -98,6 +127,24 @@ class _Events(wrapt.ObjectProxy):
             for event in self.__wrapped__:
                 got(event)
                 yield event
+
+
+class _AsyncEvents(wrapt.ObjectProxy):
+    """``aiobotocore``'s events on their way to the app."""
+
+    def __init__(self, events: Any, span: Any) -> None:
+        super().__init__(events)
+        self._self_span = span
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        with _Reading(self._self_span) as got:
+            async for event in self.__wrapped__:
+                got(event)
+                yield event
+
+    def close(self) -> Any:
+        with _Reading(self._self_span):
+            return self.__wrapped__.close()
 
 
 def _read(span: Any, event: Any) -> None:

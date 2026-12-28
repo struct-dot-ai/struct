@@ -712,10 +712,10 @@ def _instrument_one(
         instrumentor.__init__(config=_process_metrics_config())
     else:
         instrumentor.__init__()
-    if entry_point.name == "botocore":
+    if entry_point.name in ("botocore", "aiobotocore"):
         from struct_sdk import _bedrock
 
-        kwargs = {**kwargs, "response_hook": _bedrock.response_hook(kwargs.get("response_hook"))}
+        kwargs = _bedrock.with_hooks(entry_point.name, kwargs)
     instrumentor.instrument(
         skip_dep_check=True,
         tracer_provider=tracer_provider,

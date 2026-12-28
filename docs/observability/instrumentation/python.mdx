@@ -223,6 +223,12 @@ Until you upgrade, add a filter to correct a query:
 
 **If your app sets up OpenTelemetry itself,** Struct sends unfinished records of `invoke_model_with_response_stream()` calls after your code lets go of the stream. It has only what your instrumentation recorded, so the call may lack token counts or a failure label. Direct `converse_stream()` calls still rely on your instrumentation finishing the record.
 
+## Bedrock calls through aioboto3
+
+**Up to `struct-sdk` 0.5.35, direct calls through `aioboto3` or `aiobotocore` arrive as AWS requests, not model calls.** The AWS record has no model or token counts.
+
+**From the release after 0.5.35, when Struct sets up OpenTelemetry,** `converse()`, `converse_stream()`, `invoke_model()` and `invoke_model_with_response_stream()` count as model calls with Bedrock's token counts. For a stream, the record arrives when your code finishes reading, closes it, or lets it go. Without the final event, there's no token count to report. Your other exporters still receive the original AWS record. If you set up OpenTelemetry yourself, Struct still has only the fields your AWS instrumentation records.
+
 ## Running next to Datadog (ddtrace)
 
 Struct runs beside ddtrace. It leaves the libraries ddtrace traces to ddtrace, and it sends Struct no copy of what ddtrace already sends to Datadog through OpenTelemetry. With `DD_LOGS_OTEL_ENABLED=true` or `DD_METRICS_OTEL_ENABLED=true`, ddtrace exports your app's Python logs or OpenTelemetry metrics to the Datadog Agent, and from `struct-sdk` 0.5.31 Struct no longer uploads a second copy of them from your process. With ddtrace's defaults these settings are off and nothing changes: Struct sends your app's logs itself.
