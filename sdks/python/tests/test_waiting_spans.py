@@ -9,6 +9,7 @@ STRUCT_SDK_NATIVE_REQUIRE_ADAPTER, where a skip would hide a failure.
 from __future__ import annotations
 
 import builtins
+import copy
 import os
 import subprocess
 import sys
@@ -18,12 +19,14 @@ from typing import Any, Callable, Iterator
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.context import Context
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 from opentelemetry.trace import SpanContext, SpanKind, TraceFlags
 
 from struct_sdk import core
+from struct_sdk._auto import _HostAttachedSpanProcessor
 
 from ._loopback import LoopbackServer
 
@@ -52,19 +55,26 @@ class _App:
     """Struct's span processor between two of the app's, sending to a loopback receiver. It uploads
     when asked, or once 100 spans wait. `ended` holds each span as it was when Struct got it."""
 
-    def __init__(self, before: Callable[[Any], None] = _nothing, after: Callable[[Any], None] = _nothing) -> None:
+    def __init__(
+        self, before: Callable[[Any], None] = _nothing, after: Callable[[Any], None] = _nothing, *, host: bool = False
+    ) -> None:
         self.server = LoopbackServer()
         self.ended: list[ReadableSpan] = []
         self.exporter = core._StructSpanExporter(endpoint=f"{self.server.url}/v1/traces")
         self.processor = core._StructBatchSpanProcessor(
             self.exporter, max_export_batch_size=100, schedule_delay_millis=60_000
         )
-        self.provider = TracerProvider(
-            resource=Resource({"service.name": "checkout"}),
-            active_span_processor=core._FaultIsolatedSpanProcessors(),
-            shutdown_on_exit=False,
-        )
-        for processor in (_Calls(before), self.processor, _Calls(after), _Calls(self.ended.append)):
+        resource = Resource({"service.name": "checkout"})
+        if host:
+            self.provider = TracerProvider(resource=resource, shutdown_on_exit=False)
+            sender: SpanProcessor = _HostAttachedSpanProcessor(self.processor, 5, exports=True)
+        else:
+            self.provider = TracerProvider(
+                resource=resource, active_span_processor=core._FaultIsolatedSpanProcessors(), shutdown_on_exit=False
+            )
+            sender = self.processor
+        capture = _Calls(lambda span: self.ended.append(copy.copy(span)))
+        for processor in (_Calls(before), sender, _Calls(after), capture):
             self.provider.add_span_processor(processor)
         self.tracer = self.provider.get_tracer("app", "1.0")
 
@@ -165,13 +175,14 @@ def test_a_redacted_value_never_leaves(make_app: Any) -> None:
     assert values == {"[REDACTED]"} and body.count(b"card.token") == 2
 
 
-def test_a_change_by_a_processor_that_runs_after_structs_arrives(make_app: Any) -> None:
+@pytest.mark.parametrize("host", [False, True], ids=["struct", "app"])
+def test_a_change_by_a_processor_that_runs_after_structs_arrives(make_app: Any, host: bool) -> None:
     """With Struct's own tracer provider, an app's processors always run after Struct's."""
 
     def scrub(span: Any) -> None:
         span._attributes = {**span._attributes, "user.token": "scrubbed", "rows": 0}
 
-    app = make_app(after=scrub).warm()
+    app = make_app(after=scrub, host=host).warm()
     for _ in range(3):
         app.serve("GET /", "query")
     assert app.waiting() == ["bytes"] * 5 + ["GET /"]
@@ -180,6 +191,22 @@ def test_a_change_by_a_processor_that_runs_after_structs_arrives(make_app: Any) 
     for _, _, span in app.sent():
         attributes = {a.key: a.value for a in span.attributes}
         assert attributes["user.token"].string_value == "scrubbed" and attributes["rows"].int_value == 0
+
+
+@pytest.mark.parametrize("host", [False, True], ids=["struct", "app"])
+def test_a_later_processor_can_end_an_independent_root_before_scrubbing(make_app: Any, host: bool) -> None:
+    def scrub(span: Any) -> None:
+        if span.name == "outer":
+            app.tracer.start_span("nested", context=Context()).end()
+            span._attributes = {"user.token": "scrubbed"}
+
+    app = make_app(after=scrub, host=host).warm()
+    app.serve("outer", "query")
+    assert app.waiting() == ["bytes", "outer", "nested"]
+    assert app.processor.force_flush()
+    assert app.sent_names() == ["query", "outer", "nested"]
+    _, _, outer = app.sent()[1]
+    assert [(a.key, a.value.string_value) for a in outer.attributes] == [("user.token", "scrubbed")]
 
 
 class _Route(str):

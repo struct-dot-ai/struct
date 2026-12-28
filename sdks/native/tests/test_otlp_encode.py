@@ -4,6 +4,7 @@ Needs the compiled module, `opentelemetry-sdk` and `opentelemetry-exporter-otlp-
 
 from __future__ import annotations
 
+import copy
 import gc
 import logging
 import os
@@ -1185,7 +1186,7 @@ def test_keys_with_a_lone_surrogate_refuse_the_batch() -> None:
 
 
 class Queue(SpanProcessor):
-    """Struct's span processor reduced to its upload queue, beside the spans as they were."""
+    """Keep a snapshot of each prior span for comparison, not a second owner of that span."""
 
     def __init__(self, redact: tuple[str, ...] | None = None) -> None:
         self.waiting, self.redact = native.WaitingSpans(), redact
@@ -1193,6 +1194,8 @@ class Queue(SpanProcessor):
         self.entries: list[Any] = []
 
     def on_end(self, span: ReadableSpan) -> None:
+        if self.spans:
+            self.spans[-1] = copy.copy(self.spans[-1])
         self.spans.append(span)
         self.entries.append(self.waiting.add(span, redact=self.redact))
 
@@ -1325,9 +1328,11 @@ def test_a_span_an_upload_could_not_send_encoded_stays_a_span(
     }
     waiting = native.WaitingSpans()
     span = ReadableSpan("refused", **{**fields, **refused})
+    original = weakref.ref(span)
     entries = [waiting.add(span), waiting.add(ReadableSpan("sound", **fields))]
+    del span
     waiting.add(ReadableSpan("request", context=SpanContext(1, 3, False), end_time=8))
-    assert entries[0].span is span
+    assert original() is not None and entries[0].span is original()
     assert entries[1].span is None
 
 
@@ -1335,6 +1340,20 @@ def test_a_redaction_pattern_only_python_can_match_leaves_every_span_a_span() ->
     queue = Queue(("[z-a!]pi_key",))
     serve(queue_tracer(queue), "GET /", 1, "query")
     assert queue.encoded() == []
+
+
+def test_a_span_another_processor_still_holds_stays_editable() -> None:
+    waiting = native.WaitingSpans()
+    fields = {
+        "context": SpanContext(1, 2, False),
+        "resource": Resource({"service.name": "api"}),
+        "end_time": 7,
+    }
+    held = ReadableSpan("held", **fields)
+    first = waiting.add(held)
+    second = waiting.add(ReadableSpan("free", **fields))
+    waiting.add(ReadableSpan("next", **fields))
+    assert first.span is held and second.span is None
 
 
 def test_the_collector_sees_no_waiting_span_and_an_encoded_one_is_gone() -> None:

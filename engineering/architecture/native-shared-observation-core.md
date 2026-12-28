@@ -116,7 +116,8 @@ attributes. This path exports ordinary spans and logs independently of compact O
 Python's batch processor owns each queue entry. The compiled module watches at most 1,000
 entries through weak references. When a span with no local parent ends, encode up to 100
 earlier spans from that thread, keeping their resource and instrumentation scope for grouping
-at upload. Leave unfinished or unsupported spans for the worker. If native grouping fails,
+at upload. Pack only when the queue holds the sole reference to the readable span. Leave shared,
+unfinished or unsupported spans for the worker. If native grouping fails,
 OpenTelemetry groups the batch and Struct restores the encoded messages in their original slots.
 
 See `test_waiting_spans_go_out_as_the_same_bytes` and `test_fallback_keeps_the_encoded_spans_in_place`.

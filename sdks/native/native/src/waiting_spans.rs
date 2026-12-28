@@ -124,7 +124,7 @@ impl WaitingSpans {
     }
 
     /// The queue entry for `span`, which has just ended. If it ends a request (it has no parent in
-    /// this process), this also encodes the spans that finished before it on this thread.
+    /// this process), this also encodes earlier spans on this thread that only the queue holds.
     /// `span` itself waits for this thread's next request, because a span
     /// processor that runs after Struct's can still change it.
     ///
@@ -193,8 +193,19 @@ impl WaitingSpans {
             return Ok(());
         };
         for waiting in finished {
-            let Waiting::Span(span) = locked(&waiting).clone_ref(py) else {
-                continue;
+            let span = {
+                let entry = locked(&waiting);
+                let Waiting::Span(span) = &*entry else {
+                    continue;
+                };
+                // A processor can finish another request before it edits this span. Its caller
+                // still owns the readable span, even when the nested call is on the same thread.
+                // SAFETY: the entry owns a live reference and the GIL is held. This is a
+                // conservative eligibility check, not a grant of exclusive mutable access.
+                if unsafe { ffi::Py_REFCNT(span.as_ptr()) } != 1 {
+                    continue;
+                }
+                span.clone_ref(py)
             };
             let encoded = encode_ended(&encoder, span.bind(py), |resource, scope| {
                 self.check(&encoder, resource, scope)
