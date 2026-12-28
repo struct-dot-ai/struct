@@ -50,6 +50,7 @@ from struct_sdk.core import (
     StructSDK,
     _patched_integrations,
     _pending_tool_calls,
+    genai_owner,
     is_genai_suppressed,
     reset_genai,
     suppress_genai_token,
@@ -1267,6 +1268,27 @@ async def test_async_stream_facade_preserves_generator_protocol_and_values(
         await stream.__anext__()
     await stream.aclose()
     assert len(span_exporter.get_finished_spans()) == 1
+
+
+@pytest.mark.asyncio
+async def test_only_async_stream_steps_own_the_lazy_provider_request(make_sdk: Any) -> None:
+    sdk = make_sdk()
+    span = sdk.get_tracer().start_span("chat bedrock")
+    stream_owners: list[Any] = []
+
+    async def answer() -> AsyncIterator[str]:
+        stream_owners.append(genai_owner())
+        try:
+            yield "first"
+        finally:
+            stream_owners.append(genai_owner())
+
+    stream = struct_llamaindex._AsyncChatStream(answer(), "returned stream", struct_llamaindex._Chat(span, "aws.bedrock", None))
+    assert await stream.__anext__() == "first"
+    assert not genai_owner()
+    await stream.aclose()
+    assert not genai_owner()
+    assert stream_owners == [span, span]
 
 
 def test_cached_stream_reference_keeps_native_event_tracing(
