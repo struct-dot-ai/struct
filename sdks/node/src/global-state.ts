@@ -54,7 +54,6 @@ export interface StructGlobalState {
   requestFlush?: boolean;
   requestFlushScheduled?: WeakSet<object>;
   contentCaptureNoticeLogged?: boolean;
-  unhandledCallsLogged?: Set<string>;
   contextStorage?: unknown;
   register?: { active: boolean; esmHook: boolean };
   nodeStart?: {

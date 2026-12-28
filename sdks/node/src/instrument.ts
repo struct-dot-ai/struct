@@ -23,8 +23,6 @@ export interface CallInstrumentation {
   spanKind: SpanKind;
   /** Resolves the parent context for the span (e.g. the enclosing agent span). */
   parentContext: () => Context;
-  /** What an app's developer knows the call as, e.g. `"OpenAI's responses.create()"`. */
-  call: string;
   /** Prefix for `safe()` telemetry-failure sites, e.g. `"openai.create"`. */
   sitePrefix: string;
   internalLogger: InternalLogger;
@@ -219,8 +217,7 @@ function observeResult(
       failed: (err) => finalizeError(span, err, inst, store),
     },
     sitePrefix,
-    internalLogger,
-    inst.call
+    internalLogger
   );
   return rawResult;
 }
