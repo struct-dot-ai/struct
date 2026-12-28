@@ -821,8 +821,20 @@ model answers, the counts add up every attempt.
   events of a stream from Anthropic's `messages.stream()`, also listen for
   `error`, and for `abort` if your app calls `stream.abort()`, for example when a
   visitor leaves. Node.js stops the app before Struct can send the failed call, so
-  look for the error in your app's own log. To keep the app running until you have
-  found the call, log such errors yourself with
+  look for the error in your app's own log. To see the call in Struct too, let the
+  app stop itself, after Struct has sent it:
+
+  ```js
+  process.on("unhandledRejection", async (error) => {
+    console.error(error);
+    await struct.flush();
+    process.exit(1);
+  });
+  ```
+
+  If Struct can't be reached, the app keeps running for up to 2 seconds, until
+  `struct.flush()` gives up. To keep the app running until you have found the call,
+  log such errors yourself with
   `process.on("unhandledRejection", (error) => console.error(error))`.
 - **Duplicate chat spans:** Ownership of the `chat` span is fixed (manual >
   framework > provider): when you call
