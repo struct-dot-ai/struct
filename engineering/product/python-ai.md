@@ -171,14 +171,22 @@ Verified by: [test_provider_detection.py](../../sdks/python/tests/test_provider_
 
 ## SDK-PY-17 — Input tokens are always the inclusive total
 
-Count cached tokens once. Add Anthropic cache reads and writes to uncached input. For example, 20
-uncached tokens plus 300 read from cache and 40 written total 360. OpenAI already includes its
-cached count. Keep reasoning as a subcount of output, adding it to xAI Chat Completions totals that
-exclude it.
+Count cached tokens once. Add Anthropic and Amazon Bedrock cache reads and writes to uncached input.
+For example, 20 uncached tokens plus 300 read from cache and 40 written total 360. OpenAI already
+includes its cached count. Keep reasoning as a subcount of output, adding it to xAI Chat Completions
+totals that exclude it.
 
-See the test `test_early_break_then_close_ends_once_with_what_arrived`.
+For a Bedrock call through `boto3`, take the counts that Bedrock sends: in the answer of `Converse`, in
+the response headers of `InvokeModel` or in a stream's last event. Don't add to the count of
+OpenTelemetry's instrumentation, because a later release can include the cached tokens itself. In an
+application that sets up OpenTelemetry itself, Struct has only that count. Add the cached tokens that its
+span names for the releases known to leave them out, and keep the count of any other release.
+
+See the tests `test_early_break_then_close_ends_once_with_what_arrived` and
+`test_an_apps_own_bedrock_call_has_its_provider_and_the_tokens_that_bedrock_counted`.
 
 Verified by: [test_anthropic_raw_stream.py](../../sdks/python/tests/test_anthropic_raw_stream.py)
+Verified by: [test_aws_client_operations.py](../../sdks/python/tests/test_aws_client_operations.py)
 
 ## SDK-PY-18 — Claude Agent telemetry environment
 
@@ -627,16 +635,18 @@ sent. A call isn't counted if the process is killed between the two ends or the 
 the shutdown. A span whose pairing fails goes out unchanged.
 
 A framework's `chat` span covers only the requests that the framework itself makes. A call that no
-`chat` span covers keeps the package's span as it is. Strands Agents doesn't tell Struct that it makes a
-call. For Bedrock, the nearest code of its own on the call stack shows it: one of its models, not the
-application's hook or middleware. Each prompt of a LangChain batch gets its own request's token counts,
-or LangChain's if nothing shows which prompt a request is for.
+`chat` span covers keeps the package's span. Struct's copy of a Bedrock one has the provider as
+`gen_ai.provider.name` too, because the instrumentation has only the older `gen_ai.system`. Strands
+Agents doesn't tell Struct that it makes a call. For Bedrock, the nearest code of its own on the call
+stack shows it: one of its models, not the application's hook or middleware. Each prompt of a LangChain
+batch gets its own request's token counts, or LangChain's if nothing shows which prompt a request is for.
 
 Calls through Google ADK, Strands Agents' other models or a custom LangChain model that doesn't name its
 model still count twice. So does a Bedrock call on a thread that doesn't get OpenTelemetry's context,
 such as LlamaIndex's async streams in an application that sets up OpenTelemetry itself. The
 instrumentation of `botocore` guesses the tokens of Cohere and Mistral models that are called through
-`InvokeModel`. A guess never replaces the counts of a `chat` span.
+`InvokeModel`. Struct sends Bedrock's own counts instead (SDK-PY-17), unless the application sets up
+OpenTelemetry itself. A guess never replaces the counts of a `chat` span.
 
 See the test `test_every_form_of_call_counts_once`.
 
