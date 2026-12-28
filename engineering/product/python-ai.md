@@ -641,6 +641,17 @@ Agents doesn't tell Struct that it makes a call. For Bedrock, the nearest code o
 stack shows it: one of its models, not the application's hook or middleware. Each prompt of a LangChain
 batch gets its own request's token counts, or LangChain's if nothing shows which prompt a request is for.
 
+The instrumentation of `botocore` ends a stream's span only at the last event of a model that it knows, at
+an error event or when the application closes the stream. For any other stream that the application reads
+itself, send Struct's copy of the span when the stream ends or breaks off. If the application stops reading,
+send it once the application drops the stream or shuts down. It then ends when the application stopped. The
+instrumentation can still end the span later, but the call goes out only once. In an application that sets
+up OpenTelemetry itself, Struct doesn't see the stream end. Send the copy once the application drops the
+stream, with what the instrumentation recorded.
+
+The instrumentation doesn't name the kind of error for a stream that breaks off without an error event, or
+for a call that gets no answer. Struct's copy does, unless the application sets up OpenTelemetry itself.
+
 Calls through Google ADK, Strands Agents' other models or a custom LangChain model that doesn't name its
 model still count twice. So does a Bedrock call on a thread that doesn't get OpenTelemetry's context,
 such as LlamaIndex's async streams in an application that sets up OpenTelemetry itself. The
@@ -648,7 +659,9 @@ instrumentation of `botocore` guesses the tokens of Cohere and Mistral models th
 `InvokeModel`. Struct sends Bedrock's own counts instead (SDK-PY-17), unless the application sets up
 OpenTelemetry itself. A guess never replaces the counts of a `chat` span.
 
-See the test `test_every_form_of_call_counts_once`.
+See the tests `test_every_form_of_call_counts_once`,
+`test_an_apps_own_bedrock_stream_counts_once_when_it_is_over` and
+`test_a_bedrock_stream_counts_once_in_an_apps_own_opentelemetry_setup`.
 
 Verified by: [test_anthropic_own_spans.py](../../sdks/python/tests/test_anthropic_own_spans.py)
 Verified by: [test_anthropic_versions.py](../../sdks/python/tests/test_anthropic_versions.py)

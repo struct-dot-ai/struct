@@ -11,8 +11,9 @@ early, the package's span keeps the labels, with the ``chat`` span's names for t
 the tokens that its counts leave out. So does one that failed before a framework went on to its next model,
 under its own names: the ``chat`` span has only the outcome.
 
-Nothing waits for the other span. One that nothing ends goes out as it is once the app drops it or shuts down.
-A Bedrock call's span also gets what ``botocore``'s instrumentation leaves out, with a ``chat`` span or without.
+Nothing waits for the other span. One that nothing ends goes out as it is once the app drops it or shuts down,
+or when its Bedrock stream is over. A Bedrock call's span also gets what ``botocore``'s instrumentation leaves
+out, with a ``chat`` span or without.
 Only what Struct sends changes: the app's other exporters get both spans as they were made.
 """
 
@@ -30,7 +31,7 @@ from typing import Any, NamedTuple, Optional, Sequence
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace import Span as SdkSpan
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import Status, StatusCode
 
 # Each package's instrumentation scope. It adds the platform or the AWS service after it.
 _BOTOCORE = "opentelemetry.instrumentation.botocore"
@@ -50,6 +51,9 @@ _CHAT = 0  # stands for the chat span's ID, which no span has
 CALL = "_struct_model_call"  # in the context that each span shares with its ended copy
 _WITH_END = "_struct_model_with_end"  # there too: whether the span had an end when it went out
 _BEDROCK_COUNTS = "_struct_bedrock_counts"  # there too: the tokens as Bedrock itself counted them
+_LEFT = "_struct_stream_left"  # there too: when the app stopped reading a stream
+_OVER = "_struct_stream_over"  # there too: that the stream has nothing more to read
+_FAILED = "_struct_stream_failed"  # there too: the kind of error and status of a stream that broke off
 # Releases of botocore's instrumentation whose input count leaves out cached tokens. A later one may include them.
 _WITHOUT_CACHED = frozenset({"0.66b1", "0.66b2", "0.66b3", "0.67b0", "0.67b1", "0.67b2"})
 
@@ -141,12 +145,15 @@ if hasattr(os, "register_at_fork"):
 
 
 def started(span: Any) -> None:
-    """Pair a model call's package span, as it starts, with the ``chat`` span that covers the call."""
+    """Pair a model call's package span, as it starts, with the ``chat`` span that covers the call. Without one,
+    ``botocore``'s span of a stream still needs watching: it gets no end if the instrumentation misses the stream's."""
     if not _from_package(span) or span.attributes.get(_OPERATION) not in ("chat", "text_completion"):
         return
     spans = [getattr(owner, "_span", owner) for owner in _owners()]  # pydantic-ai's are wrapped
     chats = [chat for chat in spans if _covers(chat, span)]
     if not chats:
+        if str(span.attributes.get("rpc.method")).endswith("Stream"):
+            _watch(span)
         return
     call = None  # for one prompt of a batch: each of their spans has its own counts
     if len(chats) == 1:
@@ -162,7 +169,7 @@ def _watch(span: Any) -> None:
 
     span_id = span.context.span_id
     copied = _open[span_id] = span._readable_span()
-    copied._span_processor = span._span_processor
+    copied._span_processor, copied._state = span._span_processor, vars(span)
     copied._live = weakref.ref(span, lambda _: _safe(lambda: _dropped(span_id), site="package_spans.dropped"))
 
 
@@ -171,17 +178,33 @@ def _dropped(span_id: int) -> None:
     reference cycle, a finalizer can end it just after this. That end is then what goes out."""
     span = _open.pop(span_id, None)
     if span and not hasattr(span.context, _WITH_END):
+        vars(span.context).setdefault(_LEFT, time.time_ns())
         for processor in _struct_processors(span):
             processor.on_end(span)
 
 
+def left(span: Any) -> None:
+    """The app has stopped reading a stream. It can still read on."""
+    vars(span.context)[_LEFT] = time.time_ns()
+
+
+def over(span: Any, error: Optional[BaseException] = None) -> None:
+    """A stream has no more events, or ``error`` broke it off. End Struct's copy of its span if nothing has ended it."""
+    left(span)
+    vars(span.context)[_OVER] = True
+    if error:
+        kind = type(error).__qualname__
+        vars(span.context)[_FAILED] = kind, Status(StatusCode.ERROR, str(error) or kind)
+    _dropped(span.context.span_id)
+
+
 def closing(processor: Any) -> None:
-    """Queue, before one of Struct's processors shuts down, each open span it would have got whose other
-    span Struct has. It may be the one that was to keep the labels."""
+    """Queue, before one of Struct's processors shuts down, each open span it would have got that has no
+    other span, or whose other span Struct has. It may be the one that was to keep the labels."""
     for span_id, span in list(_open.items()):
-        call = vars(span.context)[CALL]
+        call = vars(span.context).get(CALL)
         other_was_sent = call and call.ended and (_CHAT in call.ended) == _from_package(span)
-        if other_was_sent and processor in _struct_processors(span):
+        if (other_was_sent or not hasattr(span.context, CALL)) and processor in _struct_processors(span):
             _dropped(span_id)  # also to a second client's processor, which shuts down next
             vars(span.context).setdefault(_WITH_END, False)
 
@@ -210,9 +233,9 @@ def _strands_model_asks() -> bool:
 
 
 def sent(span: ReadableSpan) -> Optional[ReadableSpan]:
-    """The ended ``span`` as Struct gets it, or None if a shutdown has just sent it. Each of Struct's
-    processors asks, and a provider has two of them once Struct has started again: the answer is the same."""
-    return _record(span) if span.end_time else span
+    """The ended ``span`` as Struct gets it, or None if a shutdown or the end of a stream has just sent it. Each of
+    Struct's processors asks, and a provider has two of them once Struct has started again: the answer is the same."""
+    return _record(span) if span.end_time or hasattr(span.context, _OVER) else span
 
 
 def due(spans: Sequence[ReadableSpan]) -> list[ReadableSpan]:
@@ -221,19 +244,20 @@ def due(spans: Sequence[ReadableSpan]) -> list[ReadableSpan]:
 
 
 def _record(span: Any) -> Optional[ReadableSpan]:
-    """What goes out for ``span``. A paired one goes out once, with or without an end, so the call can't count
-    twice. After a fault it is the span as it is."""
+    """What goes out for ``span``. It goes out once, with or without an end, so the call can't count twice.
+    After a fault it is the span as it is."""
     paired = hasattr(span.context, CALL)
     bedrock = _scope(span).startswith(_BOTOCORE) and "gen_ai.system" in (span.attributes or {})
     if not paired and not bedrock:
         return span
     call, with_end = vars(span.context).get(CALL), bool(span.end_time)
-    if paired and vars(span.context).setdefault(_WITH_END, with_end) != with_end:
+    if vars(span.context).setdefault(_WITH_END, with_end) != with_end:
         return None
     try:
         if not with_end:
             span = copy.copy(span)  # another of Struct's processors can have it too
-            span._end_time = (None if _from_package(span) else call.last_end) or time.time_ns()
+            span._end_time = (None if _from_package(span) else call.last_end) or vars(span.context)[_LEFT]
+            span._name, span._status = span._state["_name"], span._state["_status"]
         if bedrock:
             span = _completed(span)
         if not paired:
@@ -257,7 +281,7 @@ def _completed(span: ReadableSpan) -> ReadableSpan:
     if not counts and getattr(span.instrumentation_scope, "version", None) in _WITHOUT_CACHED:
         cached = sum(attributes.get(name, 0) for name in _CACHED)
         counts = {_INPUT: attributes.get(_INPUT, 0) + cached} if cached else {}
-    return _with(span, {**attributes, **_names(span), **counts})
+    return _with(span, {**attributes, **_names(span), **counts}, vars(span.context).get(_FAILED))
 
 
 def _counts(span: ReadableSpan) -> dict[str, int]:

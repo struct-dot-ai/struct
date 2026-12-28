@@ -57,9 +57,9 @@ _BEDROCK = {
 _METRICS = "amazon-bedrock-invocationMetrics"
 
 
-def _event_frame(kind: str, payload: dict[str, Any]) -> bytes:
+def _event_frame(kind: str, payload: dict[str, Any], message_type: str = "event") -> bytes:
     """One event as AWS sends it: lengths, headers, JSON and two checksums."""
-    values = {":event-type": kind, ":content-type": "application/json", ":message-type": "event"}
+    values = {f":{message_type}-type": kind, ":content-type": "application/json", ":message-type": message_type}
     headers = b"".join(bytes([len(k)]) + k.encode() + b"\x07" + struct.pack(">H", len(v)) + v.encode() for k, v in values.items())
     body = json.dumps(payload).encode()
     prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
@@ -257,7 +257,8 @@ class FakeAws:
                 ("messageStop", {"stopReason": "end_turn"}),
                 ("metadata", {"usage": usage, "metrics": {"latencyMs": 12}}),
             ],
-            "InvokeModelWithResponseStream": [("chunk", {"bytes": base64.b64encode(json.dumps(llama).encode()).decode()})],
+            "InvokeModelWithResponseStream": [("chunk", {"bytes": base64.b64encode(json.dumps(
+                {**llama, _METRICS: {"inputTokenCount": 7, "outputTokenCount": 3}}).encode()).decode()})],
         }
         payload = b"".join(_event_frame(*event) for event in events[operation])
         return 200, {"Content-Type": "application/vnd.amazon.eventstream", "x-amzn-RequestId": request_id}, payload
@@ -266,7 +267,8 @@ class FakeAws:
         self, operation: str, path: str, request_id: str, tokens: int, answered: int, read: int, written: int
     ) -> tuple[int, dict[str, str], bytes]:
         """A model's own format. The counts are where recordings of the real service have them: in the headers, or in
-        a stream's last event. Nova's metrics there say 0, next to the right counts."""
+        a stream's last event. Nova's metrics there say 0, next to the right counts. A model with ``failing`` or
+        ``damaged`` in its name breaks off its stream, with an error event or with one that isn't whole."""
         cached = {"cacheReadInputTokenCount": read, "cacheWriteInputTokenCount": written}
         if operation == "InvokeModel":
             counts = {"input": tokens, "output": answered, "cache-read-input": read, "cache-write-input": written}
@@ -278,11 +280,13 @@ class FakeAws:
             return 200, {"Content-Type": "application/json", "x-amzn-RequestId": request_id, **headers}, json.dumps(body).encode()
         metrics = {"inputTokenCount": tokens, "outputTokenCount": answered, **cached}
         usage = {"inputTokens": tokens, "outputTokens": answered, **cached}
-        chunks: list[dict[str, Any]] = [{"type": "message_stop", _METRICS: metrics}]
+        last: dict[str, Any] = {"type": "message_stop", _METRICS: metrics}
         if "nova" in path:
-            chunks = [{"metadata": {"usage": usage}, _METRICS: {"inputTokenCount": 0, "outputTokenCount": 0}}]
-        events = [{"bytes": base64.b64encode(json.dumps(chunk).encode()).decode()} for chunk in chunks]
-        payload = b"".join(_event_frame("chunk", event) for event in events)
+            last = {"metadata": {"usage": usage}, _METRICS: {"inputTokenCount": 0, "outputTokenCount": 0}}
+        text, end = (_event_frame("chunk", {"bytes": base64.b64encode(json.dumps(chunk).encode()).decode()}) for chunk in ({"generation": COMPLETION}, last))
+        if "failing" in path:
+            end = _event_frame("modelStreamErrorException", {"message": "fixture"}, "exception")
+        payload = text + (end[:-4] + b"\0\0\0\0" if "damaged" in path else end)
         return 200, {"Content-Type": "application/vnd.amazon.eventstream", "x-amzn-RequestId": request_id}, payload
 
     def _invoke(self, operation: str, handler: BaseHTTPRequestHandler, body: bytes, request_id: str) -> tuple[int, dict[str, str], bytes]:
