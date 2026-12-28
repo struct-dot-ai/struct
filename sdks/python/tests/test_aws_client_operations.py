@@ -990,7 +990,7 @@ def _fail(error: type[Exception], stream: _Do, close: bool = False) -> Any:
 
 
 # What an app does with a stream whose span the AWS instrumentation leaves open, and the kind of error that Struct has.
-_OWN_STREAMS: dict[str, tuple[_Do, Optional[str]]] = {
+_OWN_STREAMS: dict[str, tuple[_Do, str | None]] = {
     "read": (lambda client: _read(_stream(client)), None),
     "read, inference profile": (lambda client: _read(_stream(client, _PROFILE)), None),
     "read, then closed": (lambda client: _read(_stream(client), close=True), None),
@@ -1007,7 +1007,7 @@ _OWN_STREAMS: dict[str, tuple[_Do, Optional[str]]] = {
 
 @pytest.mark.parametrize(("ask", "error"), _OWN_STREAMS.values(), ids=_OWN_STREAMS)
 def test_an_apps_own_bedrock_stream_counts_once_when_it_is_over(
-    sdk: StructSDK, captured: _Captured, aws: FakeAws, caplog: pytest.LogCaptureFixture, ask: _Do, error: Optional[str]
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, caplog: pytest.LogCaptureFixture, ask: _Do, error: str | None
 ) -> None:
     _init(sdk)
     aws.bedrock_tokens = (51, 7, 300, 40)
@@ -1053,8 +1053,10 @@ def test_an_apps_own_bedrock_stream_that_it_leaves_counts_once(
 
 @pytest.mark.parametrize(("ask", "status"), [
     (_OWN_STREAMS["read"][0], StatusCode.UNSET),
-    (lambda client: next(iter(client.converse_stream(**_ask(_CLAUDE))["stream"])), StatusCode.UNSET),
-    (_OWN_STREAMS["no connection"][0], StatusCode.ERROR),
+    (lambda client: next(iter(_stream(client))), StatusCode.UNSET),
+    (lambda client: _fail(EndpointConnectionError, lambda: _stream(
+        _client("bedrock-runtime", "http://127.0.0.1:9", 1),
+    )), StatusCode.ERROR),
 ], ids=["read", "left", "no connection"])
 def test_a_bedrock_stream_counts_once_in_an_apps_own_opentelemetry_setup(
     sdk: StructSDK, captured: _Captured, aws: FakeAws, ask: _Do, status: StatusCode
@@ -1073,6 +1075,46 @@ def test_a_bedrock_stream_counts_once_in_an_apps_own_opentelemetry_setup(
     assert record.name.startswith("chat ") and record.end_time and record.status.status_code is status
     assert (record.attributes or {})["gen_ai.provider.name"] == "aws.bedrock"
     assert not host.spans  # the instrumentation never ends it
+
+
+def test_a_bedrock_stream_without_a_response_keeps_the_frameworks_error_kind(
+    sdk: StructSDK, captured: _Captured
+) -> None:
+    provider, host = _host_provider()
+    BotocoreInstrumentor().instrument(tracer_provider=provider)
+    try:
+        _init(sdk)
+        client = _client("bedrock-runtime", "http://127.0.0.1:9", 1)
+        names = {"gen_ai.operation.name": "chat", "error.type": "EndpointConnectionError"}
+        with pytest.raises(EndpointConnectionError), provider.get_tracer("framework").start_as_current_span("chat", attributes=names):
+            _in_a_window(lambda: client.converse_stream(**_ask(_CLAUDE)))
+        gc.collect()
+        provider.force_flush()
+    finally:
+        BotocoreInstrumentor().uninstrument()
+
+    [record] = [span for span in captured.spans if (span.attributes or {}).get("gen_ai.operation.name") == "chat"]
+    assert record.status.status_code is StatusCode.ERROR
+    assert (record.attributes or {})["error.type"] == "EndpointConnectionError"
+    assert len(host.spans) == 1
+
+
+def test_a_converse_stream_isnt_recreated_without_a_hook_or_a_framework_owner(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    provider, host = _host_provider()
+    BotocoreInstrumentor().instrument(tracer_provider=provider)
+    try:
+        _init(sdk)
+        stream = _client("bedrock-runtime", aws.endpoint).converse_stream(**_ask(_CLAUDE))["stream"]
+        next(iter(stream))
+        del stream
+        gc.collect()
+        provider.force_flush()
+    finally:
+        BotocoreInstrumentor().uninstrument()
+
+    assert not host.spans and not captured.spans
 
 
 def test_an_apps_hooks_on_the_aws_instrumentation_still_run(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:

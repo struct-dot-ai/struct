@@ -628,7 +628,7 @@ package's span. The application's other exporters receive every span unchanged.
 
 If the `chat` span ends first, the package's span keeps the labels for the input and output tokens that
 the `chat` span leaves out. It gets that span's provider and models, and its session and agent's name. If
-the `chat` span has no tokens, the package's also gets its failure, unless it has its own. If it has some,
+the `chat` span has no tokens, the package's also gets its failure, unless it already names the kind of error. If it has some,
 the request is two counted calls. If it has all, missing cached tokens or a later failure aren't counted.
 A span that nothing ends goes out once the application drops it, or at shutdown if its other span was
 sent. A call isn't counted if the process is killed between the two ends or the second span ends during
@@ -646,8 +646,11 @@ an error event or when the application closes the stream. For any other stream t
 itself, send Struct's copy of the span when the stream ends or breaks off. If the application stops reading,
 send it once the application drops the stream or shuts down. It then ends when the application stopped. The
 instrumentation can still end the span later, but the call goes out only once. In an application that sets
-up OpenTelemetry itself, Struct doesn't see the stream end. Send the copy once the application drops the
-stream, with what the instrumentation recorded.
+up OpenTelemetry itself, Struct doesn't see the stream end. Send the copy of an
+`InvokeModelWithResponseStream` call once the application drops it, with what the instrumentation
+recorded. An unpaired `ConverseStream` call is sent only if the instrumentation ends it. Without the
+response hook or a pair, Struct can't distinguish a missing record from a framework's call on a
+thread that didn't get the call's context.
 
 The instrumentation doesn't name the kind of error for a stream that breaks off without an error event, or
 for a call that gets no answer. Struct's copy does, unless the application sets up OpenTelemetry itself.

@@ -119,8 +119,10 @@ class _Call:
         own, chat_failure = self.ended[_CHAT][:2]
         if complete and (own or earlier[0] != _CHAT):
             return _uncounted(package)
-        # The first answer after a chat span without counts stands for the whole call, with that span's failure.
-        return self._counted(package, left, None if own or failure or earlier != [_CHAT] else chat_failure)
+        # The first answer after a chat span without counts stands for the whole call, including a kind of error
+        # that the chat span knows and the package's doesn't.
+        shown = chat_failure if not own and earlier == [_CHAT] and (not failure or failure[0] == _UNKNOWN) else None
+        return self._counted(package, left, shown)
 
     def _before(self, end: int) -> list[int]:
         return list(itertools.takewhile(lambda key: key != end, list(self.ended)))
@@ -145,32 +147,35 @@ if hasattr(os, "register_at_fork"):
 
 
 def started(span: Any) -> None:
-    """Pair a model call's package span, as it starts, with the ``chat`` span that covers the call. Without one,
-    ``botocore``'s span of a stream still needs watching: it gets no end if the instrumentation misses the stream's."""
+    """Pair a package span with the ``chat`` span that covers it, as it starts. Without a pair or Struct's
+    response hook, watch ``InvokeModelWithResponseStream``: some models never end that span, even when read in full."""
     if not _from_package(span) or span.attributes.get(_OPERATION) not in ("chat", "text_completion"):
         return
     spans = [getattr(owner, "_span", owner) for owner in _owners()]  # pydantic-ai's are wrapped
     chats = [chat for chat in spans if _covers(chat, span)]
     if not chats:
-        if str(span.attributes.get("rpc.method")).endswith("Stream"):
-            _watch(span)
+        if span.attributes.get("rpc.method") == "InvokeModelWithResponseStream":
+            watch(span)
         return
     call = None  # for one prompt of a batch: each of their spans has its own counts
     if len(chats) == 1:
         call = vars(chats[0].context).setdefault(CALL, new := _Call(chats[0], span))
         if call is new:
-            _watch(chats[0])
+            watch(chats[0])
     vars(span.context)[CALL] = call
-    _watch(span)
+    watch(span)
 
 
-def _watch(span: Any) -> None:
-    from struct_sdk.core import _safe
+def watch(span: Any) -> None:
+    """Keep a copy to send to Struct if nothing ends the span."""
+    from struct_sdk.core import _contain_logged
 
     span_id = span.context.span_id
+    if span_id in _open:
+        return
     copied = _open[span_id] = span._readable_span()
     copied._span_processor, copied._state = span._span_processor, vars(span)
-    copied._live = weakref.ref(span, lambda _: _safe(lambda: _dropped(span_id), site="package_spans.dropped"))
+    copied._live = weakref.ref(span, lambda _: _contain_logged(lambda: _dropped(span_id), site="package_spans.dropped"))
 
 
 def _dropped(span_id: int) -> None:
@@ -188,7 +193,7 @@ def left(span: Any) -> None:
     vars(span.context)[_LEFT] = time.time_ns()
 
 
-def over(span: Any, error: Optional[BaseException] = None) -> None:
+def over(span: Any, error: BaseException | None = None) -> None:
     """A stream has no more events, or ``error`` broke it off. End Struct's copy of its span if nothing has ended it."""
     left(span)
     vars(span.context)[_OVER] = True
@@ -232,7 +237,7 @@ def _strands_model_asks() -> bool:
     return frame is not None and module.startswith(("strands.models.", "strands.event_loop.streaming"))
 
 
-def sent(span: ReadableSpan) -> Optional[ReadableSpan]:
+def sent(span: ReadableSpan) -> ReadableSpan | None:
     """The ended ``span`` as Struct gets it, or None if a shutdown or the end of a stream has just sent it. Each of
     Struct's processors asks, and a provider has two of them once Struct has started again: the answer is the same."""
     return _record(span) if span.end_time or hasattr(span.context, _OVER) else span
@@ -243,7 +248,7 @@ def due(spans: Sequence[ReadableSpan]) -> list[ReadableSpan]:
     return [record for span in spans if (record := span if span.end_time else _record(span)) is not None]
 
 
-def _record(span: Any) -> Optional[ReadableSpan]:
+def _record(span: Any) -> ReadableSpan | None:
     """What goes out for ``span``. It goes out once, with or without an end, so the call can't count twice.
     After a fault it is the span as it is."""
     paired = hasattr(span.context, CALL)

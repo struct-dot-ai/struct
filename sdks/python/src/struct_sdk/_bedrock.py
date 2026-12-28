@@ -13,13 +13,23 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable, Iterator
 from functools import partial
-from typing import Any, Callable, Iterator, Optional
+from typing import Any
 
 import wrapt
 
-from struct_sdk._package_spans import _BEDROCK_COUNTS, _CREATED, _INPUT, _OUTPUT, _READ, left, over
-from struct_sdk.core import _safe, _suppressed
+from struct_sdk._package_spans import (
+    _BEDROCK_COUNTS,
+    _CREATED,
+    _INPUT,
+    _OUTPUT,
+    _READ,
+    left,
+    over,
+    watch,
+)
+from struct_sdk.core import _contain_logged, _suppressed
 
 _EVENTS = {"ConverseStream": "stream", "InvokeModelWithResponseStream": "body"}  # where an answer has them
 _HEADERS = {
@@ -36,7 +46,7 @@ def response_hook(app_hook: Any) -> Callable[[Any, str, str, Any], None]:
 
     def hook(span: Any, service: str, operation: str, result: Any) -> None:
         if service == "bedrock-runtime" and span.is_recording():
-            _safe(lambda: _answered(span, operation, result), site="bedrock.answer")
+            _contain_logged(lambda: _answered(span, operation, result), site="bedrock.answer")
         if callable(app_hook):
             app_hook(span, service, operation, result)
 
@@ -45,11 +55,14 @@ def response_hook(app_hook: Any) -> Callable[[Any, str, str, Any], None]:
 
 def _answered(span: Any, operation: str, result: Any) -> None:
     if not result:
+        if operation in _EVENTS:
+            watch(span)
         over(span, sys.exc_info()[1])
     elif operation not in _EVENTS:
         headers = (result.get("ResponseMetadata") or {}).get("HTTPHeaders") or {}
         _keep(span, result.get("usage") or {name: headers.get(header) for name, header in _HEADERS.items()})
     elif hasattr(events := result.get(_EVENTS[operation]), "__wrapped__"):
+        watch(span)
         events.__wrapped__ = _Events(events.__wrapped__, span)
 
 
@@ -60,17 +73,17 @@ class _Reading:
     def __init__(self, span: Any) -> None:
         self.span = span
 
-    def __enter__(self) -> _Reading:
-        return self
+    def __enter__(self) -> Callable[[Any], None]:
+        return self.got
 
     def got(self, event: Any) -> None:
         try:
             _read(self.span, event)
         except Exception:
-            _suppressed("bedrock.event")
+            _contain_logged(lambda: _suppressed("bedrock.event"), site="bedrock.event.report")
 
-    def __exit__(self, kind: object, error: Optional[BaseException], trace: object) -> None:
-        _safe(partial(left, self.span) if kind is GeneratorExit else partial(over, self.span, error), site="bedrock.over")
+    def __exit__(self, kind: object, error: BaseException | None, trace: object) -> None:
+        _contain_logged(partial(left, self.span) if kind is GeneratorExit else partial(over, self.span, error), site="bedrock.over")
 
 
 class _Events(wrapt.ObjectProxy):
@@ -81,9 +94,9 @@ class _Events(wrapt.ObjectProxy):
         self._self_span = span
 
     def __iter__(self) -> Iterator[Any]:
-        with _Reading(self._self_span) as reading:
+        with _Reading(self._self_span) as got:
             for event in self.__wrapped__:
-                reading.got(event)
+                got(event)
                 yield event
 
 

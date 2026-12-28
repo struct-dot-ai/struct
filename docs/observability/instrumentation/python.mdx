@@ -221,7 +221,7 @@ Until you upgrade, add a filter to correct a query:
 
 **From the release after 0.5.35, each of these calls counts once.** It arrives when the stream ends or your code lets go of it. Failed ones count as failed. Expect more calls, tokens and failures when you upgrade. A stream that wasn't read to its last event has no token counts, because Bedrock sends them there.
 
-**If your app sets up OpenTelemetry itself,** each of these calls counts once too, as soon as your code lets go of the stream. It has no token counts from Bedrock. If a stream breaks off while your code reads it, the call may not show as failed.
+**If your app sets up OpenTelemetry itself,** Struct sends unfinished records of `invoke_model_with_response_stream()` calls after your code lets go of the stream. It has only what your instrumentation recorded, so the call may lack token counts or a failure label. Direct `converse_stream()` calls still rely on your instrumentation finishing the record.
 
 ## Running next to Datadog (ddtrace)
 

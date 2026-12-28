@@ -883,8 +883,10 @@ releases and `invoke_model()` calls keep the counts that the instrumentation gav
 
 The instrumentation never ends the AWS span of some Bedrock streams: those of a model that it doesn't
 know, and those that fail or that your code doesn't read to the last event. Struct sends its copy of
-the span when the stream is over or your code drops it. If your OpenTelemetry setup owns traces, it
-goes out only once your code drops the stream, without Bedrock's token counts.
+the span when the stream is over or your code drops it. If your OpenTelemetry setup owns traces, a
+direct `invoke_model_with_response_stream()` call goes out once your code drops it, with only what
+the instrumentation recorded. A direct `converse_stream()` call still depends on the instrumentation
+ending its span.
 
 Each instrumentor activates only when its library is installed.
 `instrumentation_options` disables or configures one by name; other keys are
