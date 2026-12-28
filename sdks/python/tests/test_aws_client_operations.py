@@ -1062,7 +1062,11 @@ def test_a_bedrock_stream_counts_once_in_an_apps_own_opentelemetry_setup(
     sdk: StructSDK, captured: _Captured, aws: FakeAws, ask: _Do, status: StatusCode
 ) -> None:
     provider, host = _host_provider()
-    BotocoreInstrumentor().instrument(tracer_provider=provider)
+
+    def hook(span: Any, *args: Any) -> None:
+        span.app_reference = span
+
+    BotocoreInstrumentor().instrument(tracer_provider=provider, request_hook=hook)
     try:
         _init(sdk)
         ask(_client("bedrock-runtime", aws.endpoint))

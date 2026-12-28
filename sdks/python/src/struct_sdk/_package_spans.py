@@ -193,7 +193,7 @@ def watch(span: Any) -> None:
     if span_id in _open:
         return
     copied = _open[span_id] = span._readable_span()
-    copied._span_processor, copied._state = span._span_processor, vars(span)
+    copied._span_processor = span._span_processor
     copied._live = weakref.ref(span, lambda _: _contain_logged(lambda: _dropped(span_id), site="package_spans.dropped"))
 
 
@@ -203,6 +203,8 @@ def _dropped(span_id: int) -> None:
     span = _open.pop(span_id, None)
     if span and not hasattr(span.context, _WITH_END):
         vars(span.context).setdefault(_LEFT, time.time_ns())
+        if (live := span._live()) is not None:
+            span._name, span._status = live.name, live.status
         for processor in _struct_processors(span):
             processor.on_end(span)
 
@@ -298,9 +300,8 @@ def _record(span: Any) -> ReadableSpan | None:
         if not with_end:
             span = copy.copy(span)  # another of Struct's processors can have it too
             span._end_time = (None if _from_package(span) else call.last_end) or vars(span.context)[_LEFT]
-            span._name, span._status = span._state["_name"], span._state["_status"]
         if bedrock:
-            span = _completed(span)
+            span = _completed(span, with_end)
         if not paired:
             return span
         if call is None:
@@ -313,7 +314,7 @@ def _record(span: Any) -> ReadableSpan | None:
         return span
 
 
-def _completed(span: ReadableSpan) -> ReadableSpan:
+def _completed(span: ReadableSpan, with_end: bool) -> ReadableSpan:
     """A Bedrock call's span with what ``botocore``'s instrumentation leaves out: the provider by the name that Struct
     reads, and the counts that Bedrock sent. In an app that sets up OpenTelemetry itself Struct doesn't have those.
     The input count then gets the cached tokens that the span has, if this release leaves them out."""
@@ -323,8 +324,13 @@ def _completed(span: ReadableSpan) -> ReadableSpan:
         cached = sum(attributes.get(name, 0) for name in _CACHED)
         counts = {_INPUT: attributes.get(_INPUT, 0) + cached} if cached else {}
     changed = _with(span, {**attributes, **_names(span), **counts}, vars(span.context).get(_FAILED))
-    if hasattr(span.context, _ASKED):
-        changed._name = f"{attributes[_OPERATION]} {attributes[_MODEL]}"
+    generic = hasattr(span.context, _ASKED) or (not with_end and changed.name.startswith("Bedrock Runtime."))
+    if generic and (model := attributes.get(_MODEL)) and (operation := attributes.get(_OPERATION)):
+        changed._name = f"{operation} {model}"
+    if not with_end and changed.status.status_code is StatusCode.UNSET and "http.response.status_code" not in attributes:
+        exception = next((event for event in reversed(span.events) if event.name == "exception"), None)
+        if exception is not None:
+            changed._status = Status(StatusCode.ERROR, str((exception.attributes or {}).get("exception.message") or ""))
     return changed
 
 
