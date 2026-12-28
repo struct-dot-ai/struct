@@ -15,6 +15,7 @@ covers:
   - sdks/native/native/src/metrics/**
   - sdks/native/native/src/spans/**
   - sdks/native/native/src/otlp_encode.rs
+  - sdks/native/native/src/waiting_spans.rs
   - sdks/native/native/ruby-ext/**
   - sdks/native/ruby/**
   - crates/struct-observation-codec/src/**
@@ -112,9 +113,17 @@ Verified by: [node_core.rs](../../sdks/native/native/observation-wasm/tests/node
 The native OTLP fast path must produce the same requests as the Python encoder, including redacted
 attributes. This path exports ordinary spans and logs independently of compact Observation delivery.
 
-See the test `test_both_paths_send_the_same_request`.
+Python's batch processor owns each queue entry. The compiled module watches at most 1,000
+entries through weak references. When a span with no local parent ends, encode up to 100
+earlier spans from that thread, keeping their resource and instrumentation scope for grouping
+at upload. Leave unfinished or unsupported spans for the worker. If native grouping fails,
+OpenTelemetry groups the batch and Struct restores the encoded messages in their original slots.
 
-Verified by: [test_native_otlp_export.py](../../sdks/python/tests/test_native_otlp_export.py)
+See `test_waiting_spans_go_out_as_the_same_bytes` and `test_fallback_keeps_the_encoded_spans_in_place`.
+
+Verified by: [test_otlp_encode.py](../../sdks/native/tests/test_otlp_encode.py)
+
+Verified by: [test_waiting_spans.py](../../sdks/python/tests/test_waiting_spans.py)
 
 ## NATIVE-CORE-11 — Keep Ruby reads passive
 

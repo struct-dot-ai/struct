@@ -13,6 +13,7 @@ use opentelemetry_proto::tonic::common::v1::{
 };
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
+use prost::bytes::Bytes;
 use prost::Message;
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
@@ -21,8 +22,10 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use crate::cpython::guard;
+use crate::waiting_spans::{Waiting, WaitingSpan};
 
 /// The trace messages, declared here with the tags of `opentelemetry/proto/trace/v1`: the
 /// `trace` feature of `opentelemetry-proto` would also link the Rust OpenTelemetry SDK.
@@ -50,8 +53,9 @@ mod pb {
     pub struct ScopeSpans {
         #[prost(message, optional, tag = "1")]
         pub scope: Option<InstrumentationScope>,
-        #[prost(message, repeated, tag = "2")]
-        pub spans: Vec<Span>,
+        /// Each one an encoded `Span`, which has the same form on the wire as the message.
+        #[prost(bytes = "bytes", repeated, tag = "2")]
+        pub spans: Vec<::prost::bytes::Bytes>,
         #[prost(string, tag = "3")]
         pub schema_url: String,
     }
@@ -139,7 +143,7 @@ const REDACTED: &str = "[REDACTED]";
 
 /// Why a value or a batch could not be encoded.
 #[derive(Debug)]
-enum Fault {
+pub(crate) enum Fault {
     /// A batch this encoder refuses where OpenTelemetry's encoder may not: the whole batch then
     /// takes OpenTelemetry's encoder.
     Refused(String),
@@ -165,7 +169,7 @@ impl Fault {
     }
 }
 
-type Encoded<T> = Result<T, Fault>;
+pub(crate) type Encoded<T> = Result<T, Fault>;
 
 fn fault<T>(message: &str) -> Encoded<T> {
     Err(Fault::Refused(message.to_owned()))
@@ -200,12 +204,12 @@ static RESOURCE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static ORDERED_DICT: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static INSTRUMENTATION_SCOPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static TRACE_FLAGS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-static READABLE_SPAN: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+pub(crate) static READABLE_SPAN: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static SDK_SPAN: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static PRIVATE_SPAN: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static EVENT: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static LINK: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-static SPAN_CONTEXT: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+pub(crate) static SPAN_CONTEXT: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static TRACE_STATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static STATUS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static DEQUE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
@@ -290,7 +294,8 @@ impl<'py> Types<'py> {
 /// and its Unicode lowercasing differ from anything short of reimplementing them, and a wrong
 /// match would send a value Struct's other path redacts. Anything else refuses the whole batch,
 /// which OpenTelemetry's encoder then sends through Struct's `_redacted`.
-struct Redaction(Vec<Vec<char>>);
+#[derive(PartialEq)]
+pub(crate) struct Redaction(Vec<Vec<char>>);
 
 impl Redaction {
     fn new(patterns: Option<Vec<String>>) -> Encoded<Self> {
@@ -365,10 +370,10 @@ fn glob(pattern: &[char], text: &[char]) -> bool {
     }
 }
 
-struct Encoder<'py> {
+pub(crate) struct Encoder<'py> {
     py: Python<'py>,
     types: Types<'py>,
-    redaction: Redaction,
+    redaction: Arc<Redaction>,
     normalize_body: bool,
     /// Resources and scopes whose contents `plain_holders` has checked, by address. The batch
     /// keeps each one alive for the whole call.
@@ -454,7 +459,7 @@ fn enum_value(member: &Bound<'_, PyAny>, class: &Bound<'_, PyType>) -> Encoded<i
 }
 
 impl<'py> Encoder<'py> {
-    fn new(
+    pub(crate) fn new(
         py: Python<'py>,
         redact: Option<Vec<String>>,
         normalize_body: bool,
@@ -463,7 +468,7 @@ impl<'py> Encoder<'py> {
         Ok(Encoder {
             py,
             types: Types::load(py)?,
-            redaction: Redaction::new(redact)?,
+            redaction: Arc::new(Redaction::new(redact)?),
             normalize_body,
             checked_holders: RefCell::new(Vec::new()),
             record_types,
@@ -594,7 +599,7 @@ impl<'py> Encoder<'py> {
     /// but exact built-in values, before grouping hashes or compares it: a subclass, or a value of
     /// one inside, may define what hashing and comparing call (`__hash__`, `__eq__`, `__format__`,
     /// the `hex()` resource hashing calls on `bytes`), and Python's path runs that once.
-    fn plain_holders(
+    pub(crate) fn plain_holders(
         &self,
         resource: &Bound<'py, PyAny>,
         scope: &Bound<'py, PyAny>,
@@ -709,12 +714,11 @@ impl<'py> Encoder<'py> {
         redact: bool,
     ) -> Encoded<Vec<KeyValue>> {
         self.plain_mapping(attributes)?;
+        // Unwrapped first: a `BoundedAttributes` answers `len()` with Python code, during which
+        // another thread could run while `WaitingSpans` encodes.
+        let attributes = self.unwrap_attributes(attributes)?;
         let present = !attributes.is_none() && attributes.is_truthy()?;
-        let attributes = if present {
-            Some(self.unwrap_attributes(attributes)?)
-        } else {
-            None
-        };
+        let attributes = present.then_some(attributes);
         let mut encoded = Vec::new();
         if let Some(extra) = extra {
             for (key, value) in extra.iter() {
@@ -823,7 +827,7 @@ impl<'py> Encoder<'py> {
         Ok(self.types.resource.call1((merged, schema_url))?)
     }
 
-    fn resource(
+    pub(crate) fn resource(
         &self,
         resource: &Bound<'py, PyAny>,
         extra: Option<&Bound<'py, PyDict>>,
@@ -852,7 +856,10 @@ impl<'py> Encoder<'py> {
         ))
     }
 
-    fn scope(&self, scope: Option<&Bound<'py, PyAny>>) -> Encoded<(InstrumentationScope, String)> {
+    pub(crate) fn scope(
+        &self,
+        scope: Option<&Bound<'py, PyAny>>,
+    ) -> Encoded<(InstrumentationScope, String)> {
         let py = self.py;
         let Some(scope) = scope else {
             return Ok((InstrumentationScope::default(), String::new()));
@@ -1283,30 +1290,80 @@ fn encode_span(encoder: &Encoder<'_>, span: &Bound<'_, PyAny>) -> Encoded<pb::Sp
     })
 }
 
+/// An encoded `Span` message, and the resource and scope an upload groups it by.
+pub(crate) struct EncodedSpan {
+    pub(crate) resource: Py<PyAny>,
+    pub(crate) scope: Py<PyAny>,
+    pub(crate) span: Bytes,
+    pub(crate) redaction: Arc<Redaction>,
+}
+
+/// Encodes a span of OpenTelemetry's own classes; any other span is Python's. `check` refuses a
+/// resource or scope, as `Encoder::plain_holders` does, before anything of the span is read.
+pub(crate) fn encode_ended<'py>(
+    encoder: &Encoder<'py>,
+    span: &Bound<'py, PyAny>,
+    check: impl FnOnce(&Bound<'py, PyAny>, &Bound<'py, PyAny>) -> Encoded<()>,
+) -> Encoded<EncodedSpan> {
+    let py = encoder.py;
+    let span_type = span.get_type();
+    if !encoder.types.spans.iter().any(|class| span_type.is(class)) {
+        return fault("span needs Python's reads");
+    }
+    shadows(span, &["get_span_context"])?;
+    let resource = field(span, intern!(py, "_resource"), intern!(py, "resource"))?;
+    let scope = field(
+        span,
+        intern!(py, "_instrumentation_scope"),
+        intern!(py, "instrumentation_scope"),
+    )?;
+    check(&resource, &scope)?;
+    Ok(EncodedSpan {
+        span: encode_span(encoder, span)?.encode_to_vec().into(),
+        redaction: encoder.redaction.clone(),
+        resource: resource.unbind(),
+        scope: scope.unbind(),
+    })
+}
+
 fn encode_spans_request<'py>(
     encoder: &Encoder<'py>,
     spans: &Bound<'py, PyAny>,
     extra: Option<&Bound<'py, PyDict>>,
 ) -> Encoded<pb::ExportTraceServiceRequest> {
-    let py = encoder.py;
-    let mut groups = Groups::new(py);
+    let mut groups = Groups::new(encoder.py);
     plain_batch(spans)?;
-    for span in spans.try_iter()? {
-        let span = span?;
-        let span_type = span.get_type();
-        if !encoder.types.spans.iter().any(|class| span_type.is(class)) {
-            return fault("span needs Python's reads");
-        }
-        shadows(&span, &["get_span_context"])?;
-        let resource = field(&span, intern!(py, "_resource"), intern!(py, "resource"))?;
-        let scope = field(
-            &span,
-            intern!(py, "_instrumentation_scope"),
-            intern!(py, "instrumentation_scope"),
-        )?;
-        encoder.plain_holders(&resource, &scope)?;
-        let encoded = encode_span(encoder, &span)?;
-        groups.push(resource, |r| encoder.resource_key(r, extra), scope, encoded)?;
+    for item in spans.try_iter()? {
+        let item = item?;
+        let waiting = match item.cast_exact::<WaitingSpan>() {
+            Ok(waiting) => waiting.get().contents(encoder.py),
+            Err(_) => Waiting::Span(item.unbind()),
+        };
+        let EncodedSpan {
+            resource,
+            scope,
+            span,
+            ..
+        } = match waiting {
+            Waiting::Span(span) => encode_ended(encoder, span.bind(encoder.py), |r, s| {
+                encoder.plain_holders(r, s)
+            })?,
+            Waiting::Encoded(encoded) => {
+                if encoded.redaction != encoder.redaction {
+                    return fault("redaction changed while spans were queued");
+                }
+                encoder.plain_holders(
+                    encoded.resource.bind(encoder.py),
+                    encoded.scope.bind(encoder.py),
+                )?;
+                encoded
+            }
+        };
+        let (resource, scope) = (
+            resource.into_bound(encoder.py),
+            scope.into_bound(encoder.py),
+        );
+        groups.push(resource, |r| encoder.resource_key(r, extra), scope, span)?;
     }
     let mut resource_spans = Vec::with_capacity(groups.resources.len());
     for (resource, scopes) in groups.resources {

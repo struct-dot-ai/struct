@@ -60,6 +60,7 @@ mod sil;
 mod span_context;
 mod spans;
 mod suppression;
+mod waiting_spans;
 
 // The runtime-neutral modules live in the shared crate, which the Node core links too. They keep
 // their paths here, so `crate::event_compact` and the rest still name them.
@@ -96,6 +97,9 @@ mod _native {
 
     #[pymodule_export]
     use crate::otlp_encode::{encode_otlp_logs, encode_otlp_spans};
+
+    #[pymodule_export]
+    use crate::waiting_spans::{WaitingSpan, WaitingSpans};
 
     #[pymodule_export]
     use crate::event_budget::{EventExportBudget, EventExportReservation};

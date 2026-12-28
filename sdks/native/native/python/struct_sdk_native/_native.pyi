@@ -37,6 +37,8 @@ __all__ = [
     "Selection",
     "SpanHandle",
     "TargetWatch",
+    "WaitingSpan",
+    "WaitingSpans",
     "adapter_layout_verified",
     "close_watch",
     "context_counts",
@@ -293,6 +295,26 @@ def encode_otlp_spans(
     extra_resource_attributes: dict[str, Any] | None = None,
     redact: list[str] | None = None,
 ) -> bytes: ...
+@final
+class WaitingSpan:
+    """A finished span in the upload queue. `encode_otlp_spans` takes it as it takes the span."""
+
+    @property
+    def span(self) -> Any | None:
+        """The span, or None once it is encoded."""
+    @property
+    def encoded(self) -> tuple[Any, Any, bytes] | None:
+        """The resource, instrumentation scope and encoded span for fallback."""
+
+@final
+class WaitingSpans:
+    """Encodes the spans waiting in one upload queue as requests end."""
+
+    def __new__(cls) -> WaitingSpans: ...
+    def add(self, span: Any, *, redact: Sequence[str] | None = None) -> WaitingSpan:
+        """The queue entry for a span that has just ended. If it ends a request, the spans that
+        finished before it are encoded."""
+
 def encode_otlp_logs(
     batch: Iterable[Any],
     *,

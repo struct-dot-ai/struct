@@ -5,6 +5,7 @@ covers:
   - sdks/python/pyproject.toml
   - sdks/python/scripts/struct-python-check.py
   - sdks/native/native/src/otlp_encode.rs
+  - sdks/native/native/src/waiting_spans.rs
 ---
 
 # Python SDK initialization and telemetry
@@ -413,9 +414,16 @@ Use native encoding for span and log exports when both the compiled module and a
 client are available. Preserve OTLP bytes and redaction semantics. Fall back to the OpenTelemetry
 encoder on missing support or an encoder failure.
 
-See the test `test_both_paths_send_the_same_request`.
+After the first successful native span encoding, the application thread can pack previously
+finished spans when it ends a request. Keep ordinary uploads on the batch worker. A request
+must not wait for background work to finish, and late spans must still be sent. The last span
+on a thread can stay unpacked until upload or the next request so later processors can edit it.
+
+See `test_both_paths_send_the_same_request` and `test_every_span_arrives_as_it_ended`.
 
 Verified by: [test_native_otlp_export.py](../../sdks/python/tests/test_native_otlp_export.py)
+
+Verified by: [test_waiting_spans.py](../../sdks/python/tests/test_waiting_spans.py)
 
 ## SDK-PY-116 — A standalone checker diagnoses version mismatches even when the SDK can't import
 
