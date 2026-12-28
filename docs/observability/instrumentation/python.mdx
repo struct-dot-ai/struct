@@ -211,6 +211,18 @@ Until you upgrade, add a filter to correct a query:
 
 **If your app sets up OpenTelemetry itself, Struct has only what your AWS instrumentation records.** The provider is there. Cached tokens are added for `converse()` and `converse_stream()` with `opentelemetry-instrumentation-botocore` 0.66b1 to 0.67b2. Calls with `invoke_model()` and other releases of the instrumentation keep the counts they have now.
 
+## Bedrock streams that are missing
+
+**Up to `struct-sdk` 0.5.35, Struct misses some streamed Amazon Bedrock calls that your own code makes with `boto3`:**
+
+- `invoke_model_with_response_stream()` with Llama, Mistral, Cohere and other models that OpenTelemetry's AWS instrumentation doesn't know, or through an application inference profile
+- streams of any model that your code doesn't read to the last event, such as with a `break` at `messageStop`
+- streams that fail to connect or that time out
+
+**From the release after 0.5.35, each of these calls counts once.** It arrives when the stream ends or your code lets go of it. Failed ones count as failed. Expect more calls, tokens and failures when you upgrade. A stream that wasn't read to its last event has no token counts, because Bedrock sends them there.
+
+**If your app sets up OpenTelemetry itself,** Struct sends unfinished records of `invoke_model_with_response_stream()` calls after your code lets go of the stream. It has only what your instrumentation recorded, so the call may lack token counts or a failure label. Direct `converse_stream()` calls still rely on your instrumentation finishing the record.
+
 ## Running next to Datadog (ddtrace)
 
 Struct runs beside ddtrace. It leaves the libraries ddtrace traces to ddtrace, and it sends Struct no copy of what ddtrace already sends to Datadog through OpenTelemetry. With `DD_LOGS_OTEL_ENABLED=true` or `DD_METRICS_OTEL_ENABLED=true`, ddtrace exports your app's Python logs or OpenTelemetry metrics to the Datadog Agent, and from `struct-sdk` 0.5.31 Struct no longer uploads a second copy of them from your process. With ddtrace's defaults these settings are off and nothing changes: Struct sends your app's logs itself.

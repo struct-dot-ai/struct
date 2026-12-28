@@ -881,6 +881,13 @@ Struct has only what the instrumentation recorded. It then adds the cached token
 `converse_stream()` calls, for `opentelemetry-instrumentation-botocore` 0.66b1 to 0.67b2. Other
 releases and `invoke_model()` calls keep the counts that the instrumentation gave them.
 
+The instrumentation never ends the AWS span of some Bedrock streams: those of a model that it doesn't
+know, and those that fail or that your code doesn't read to the last event. Struct sends its copy of
+the span when the stream is over or your code drops it. If your OpenTelemetry setup owns traces, a
+direct `invoke_model_with_response_stream()` call goes out once your code drops it, with only what
+the instrumentation recorded. A direct `converse_stream()` call still depends on the instrumentation
+ending its span.
+
 Each instrumentor activates only when its library is installed.
 `instrumentation_options` disables or configures one by name; other keys are
 passed to that instrumentor:

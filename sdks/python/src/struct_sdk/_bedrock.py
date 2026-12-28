@@ -12,12 +12,24 @@ for the copy that ``_package_spans`` sends. The span itself stays as the instrum
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Iterator
+import sys
+from collections.abc import Callable, Iterator
+from functools import partial
+from typing import Any
 
 import wrapt
 
-from struct_sdk._package_spans import _BEDROCK_COUNTS, _CREATED, _INPUT, _OUTPUT, _READ
-from struct_sdk.core import _safe, _suppressed
+from struct_sdk._package_spans import (
+    _BEDROCK_COUNTS,
+    _CREATED,
+    _INPUT,
+    _OUTPUT,
+    _READ,
+    left,
+    over,
+    watch,
+)
+from struct_sdk.core import _contain_logged, _suppressed
 
 _EVENTS = {"ConverseStream": "stream", "InvokeModelWithResponseStream": "body"}  # where an answer has them
 _HEADERS = {
@@ -33,8 +45,8 @@ def response_hook(app_hook: Any) -> Callable[[Any, str, str, Any], None]:
     """Struct's ``response_hook`` for the instrumentation, which then calls the app's own if there is one."""
 
     def hook(span: Any, service: str, operation: str, result: Any) -> None:
-        if service == "bedrock-runtime" and result and span.is_recording():
-            _safe(lambda: _answered(span, operation, result), site="bedrock.answer")
+        if service == "bedrock-runtime" and span.is_recording():
+            _contain_logged(lambda: _answered(span, operation, result), site="bedrock.answer")
         if callable(app_hook):
             app_hook(span, service, operation, result)
 
@@ -42,27 +54,50 @@ def response_hook(app_hook: Any) -> Callable[[Any, str, str, Any], None]:
 
 
 def _answered(span: Any, operation: str, result: Any) -> None:
-    if operation not in _EVENTS:
+    if not result:
+        if operation in _EVENTS:
+            watch(span)
+        over(span, sys.exc_info()[1])
+    elif operation not in _EVENTS:
         headers = (result.get("ResponseMetadata") or {}).get("HTTPHeaders") or {}
         _keep(span, result.get("usage") or {name: headers.get(header) for name, header in _HEADERS.items()})
     elif hasattr(events := result.get(_EVENTS[operation]), "__wrapped__"):
+        watch(span)
         events.__wrapped__ = _Events(events.__wrapped__, span)
 
 
+class _Reading:
+    """Follows the events of a stream, and how the app stops reading them. The instrumentation ends the span only at
+    the last event of a model that it knows. If it doesn't get one, Struct sends its copy of the span."""
+
+    def __init__(self, span: Any) -> None:
+        self.span = span
+
+    def __enter__(self) -> Callable[[Any], None]:
+        return self.got
+
+    def got(self, event: Any) -> None:
+        try:
+            _read(self.span, event)
+        except Exception:
+            _contain_logged(lambda: _suppressed("bedrock.event"), site="bedrock.event.report")
+
+    def __exit__(self, kind: object, error: BaseException | None, trace: object) -> None:
+        _contain_logged(partial(left, self.span) if kind is GeneratorExit else partial(over, self.span, error), site="bedrock.over")
+
+
 class _Events(wrapt.ObjectProxy):
-    """``botocore``'s events on their way to the instrumentation, which ends the span as it gets the last one."""
+    """``botocore``'s events on their way to the instrumentation."""
 
     def __init__(self, events: Any, span: Any) -> None:
         super().__init__(events)
         self._self_span = span
 
     def __iter__(self) -> Iterator[Any]:
-        for event in self.__wrapped__:
-            try:
-                _read(self._self_span, event)
-            except Exception:
-                _suppressed("bedrock.event")
-            yield event
+        with _Reading(self._self_span) as got:
+            for event in self.__wrapped__:
+                got(event)
+                yield event
 
 
 def _read(span: Any, event: Any) -> None:
