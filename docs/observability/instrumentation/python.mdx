@@ -133,6 +133,31 @@ class StructWorker(Worker):
 
 Starting and stopping Struct adds about 0.4 seconds to each job.
 
+## FastAPI request spans
+
+**After `struct-sdk` 0.5.35, Struct's FastAPI instrumentation records one span per request.** Up to 0.5.35, it also records a small span for every HTTP message your app receives or sends for that request, such as `GET /items/{item_id} http send`. An ordinary GET has two of them, and a POST with a body has three. Without them, the request's own span, logs and metrics stay the same. WebSocket messages keep their spans.
+
+To keep the small spans, for example because a dashboard uses them or to see when each part of a streamed response was sent, set `exclude_spans` to an empty list:
+
+```python
+import os
+from struct_sdk import struct
+
+struct.init(
+    ingest_key=os.environ["STRUCT_INGEST_KEY"],
+    service_name="checkout-api",
+    instrumentation_options={"fastapi": {"exclude_spans": []}},
+)
+```
+
+If you start Struct without changing code, set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS=none` instead. You can add either setting before you upgrade, because it changes nothing in 0.5.35 and earlier.
+
+Settings you already have take precedence over the new default:
+
+- **Your own `exclude_spans` list, or the `OTEL_PYTHON_ASGI_EXCLUDE_SPANS` variable.** `exclude_spans=["receive", "send"]`, or `receive,send` in the variable, also leaves out the spans of WebSocket messages. If you set both, the list in your code wins.
+- **A `client_request_hook` or `client_response_hook`.** The spans your hook works on stay.
+- **Your own call to `FastAPIInstrumentor.instrument_app(app)`**, as with [Gunicorn's `--preload`](#servers-that-fork-workers). The small spans stay unless you pass `exclude_spans` to that call.
+
 ## Observations options
 
 Keep the default `struct.init()` configuration so you can add signals later without a restart. [Observations](/observability/observations/overview) require the native runtime on CPython 3.12, 3.13 or 3.14.5+ and a key with configuration access. Free-threaded builds are unsupported. An ordinary HTTP trace can arrive even when live capture is unavailable.
