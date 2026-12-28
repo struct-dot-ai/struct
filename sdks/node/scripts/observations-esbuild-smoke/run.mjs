@@ -12,7 +12,10 @@
 // - a dependency bundled from node_modules (strict ES module code, so only the dependency rule
 //   keeps guards out) has no guards, and values match a build without the plugin;
 // - with `mangleProps` covering the guard protocol's property names (and, with `mangleQuoted`, the
-//   site records' quoted keys), the guards still reach the external runtime and capture;
+//   site records' quoted keys), the guards still reach the external runtime and capture, and the
+//   app's own `JSON` and `parse` keep their names;
+// - the text of guarded functions, minified or not, returns and throws the same in this process,
+//   where nothing of the bundle exists;
 // - with the load hook as well, each function still has one guard layer and only source module
 //   IDs, and the hook records no transform failure for the bundle (the plugin's banner marks it);
 // - a thrown error's stack position, with --enable-source-maps, matches the build without it.
@@ -31,7 +34,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { startStandIn } from "../observations-smoke-support.mjs";
+import { runsElsewhere, startStandIn } from "../observations-smoke-support.mjs";
 import {
   FAKE_RUNTIME_RUNNER_SNIPPET,
   FILE_TRACING_MODES,
@@ -78,14 +81,14 @@ const tarball = join(work, JSON.parse(execFileSync("npm", ["pack", "--ignore-scr
 const esbuildVersion = JSON.parse(readFileSync(join(sdk, "package.json"), "utf8")).devDependencies.esbuild;
 mkdirSync(join(app, "src"), { recursive: true });
 writeFileSync(join(app, "package.json"), JSON.stringify({ name: PACKAGE, version: "0.0.0", private: true }));
-writeFileSync(join(app, "src", "planner.ts"), "export function plan(limit: number): { total: number } {\n  return { total: limit * 2 };\n}\n\nexport function fail(n: number): never {\n  throw new Error(\"no plan for \" + n);\n}\n");
+writeFileSync(join(app, "src", "planner.ts"), "export function plan(limit: number): { total: number } {\n  return { total: limit * 2 };\n}\n\nexport function fail(n: number): never {\n  throw new Error(\"no plan for \" + n);\n}\n\nexport const half = (n: number): number => n / 2;\n");
 writeFileSync(
   join(app, "src", "server.ts"),
   `import { context, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { struct } from "@struct-ai/sdk";
 import { depFn } from "dep";
-import { plan, fail } from "./planner";
+import { plan, fail, half } from "./planner";
 
 const api = process.env.SMOKE_API!;
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
@@ -107,7 +110,8 @@ async function main() {
   await struct.shutdown(2000);
     const hook = (globalThis as any)[Symbol.for("struct.observations.load-hook/1")];
   const failures = ((globalThis as any)[Symbol.for("@struct-ai/sdk.state/1")]?.observations?.unchangedFiles?.files ?? []).map((f: any) => f.reason);
-  console.log("RESULT " + JSON.stringify({ configured: anySlot(), ids, value, dep: depFn(5), guarded: { plan: guarded(plan), depFn: guarded(depFn) }, layers: layers(plan), hook: hook?.installed === true, failures, at }));
+  const own = { JSON: 1, parse: 2, count_: 3 };
+  console.log("RESULT " + JSON.stringify({ configured: anySlot(), ids, value: { ...value, own: own.JSON + own.parse + own.count_ }, names: Object.keys(own), texts: [plan, half, fail].map(String), dep: depFn(5), guarded: { plan: guarded(plan), depFn: guarded(depFn) }, layers: layers(plan), hook: hook?.installed === true, failures, at }));
 }
 main();
 `
@@ -138,13 +142,13 @@ const BUILDS = [
       ]
     : []),
   // Mangles the guard protocol's property names; the plugin reserves them.
-  { name: "esm + mangleProps", out: "dist/server-mangle.mjs", options: { format: "esm" }, mangleProps: "^(?:enter|exit|slots|modules|module|skipped|id|v|sites|file)$" },
+  { name: "esm + mangleProps", out: "dist/server-mangle.mjs", options: { format: "esm" }, mangleProps: "^(?:JSON|parse|enter|exit|slots|modules|module|skipped|id|v|sites|file)$|_$" },
   // With mangleQuoted, the quoted keys of the site and skip records too.
   {
     name: "esm + mangleProps + mangleQuoted",
     out: "dist/server-mangle-quoted.mjs",
     options: { format: "esm", mangleQuoted: true },
-    mangleProps: "^(?:enter|exit|slots|modules|module|skipped|id|v|sites|file|symbol|params|kind|async|line|column|reason|detail)$",
+    mangleProps: "^(?:JSON|parse|enter|exit|slots|modules|module|skipped|id|v|sites|file|symbol|params|kind|async|line|column|reason|detail)$|_$",
   },
 ];
 if (!hookNode) log(`Node ${process.versions.node} has no load hook: skipping the load-hook runs.`);
@@ -197,8 +201,10 @@ await build({ entryPoints: ["src/server.ts"], bundle: true, platform: "node", so
     [`${name}: span under the active trace`]: plugin.decoded.spans.some((s) => s.trace_id === TRACE && s.parent_span_id === "00f067aa0ba902b7"),
     [`${name}: nothing captured without the plugin`]: plain.decoded.events.length === 0 && plain.decoded.spans.length === 0,
     [`${name}: one guard layer, no transform failure`]: plugin.result?.layers === 1 && plugin.result?.failures.length === 0 && plugin.result?.hook === preload,
+    [`${name}: guarded functions' text works elsewhere`]: runsElsewhere(plugin.result?.texts ?? [], [{ total: 42 }, 10.5, "Error: no plan for 21"]),
     [`${name}: same mapped stack position`]: plugin.result?.at.includes("src/planner.ts:6:") && plugin.result?.at.replace("server.", "server-plain.") === plain.result?.at,
   });
+  if (mangleProps) checks[`${name}: JSON and parse kept, as count_ is mangled`] = /^JSON,parse,(?!count_)/.test(plugin.result?.names) && !/JSON|parse|count_/.test(plain.result?.names);
 }
 // One esbuild context, rebuilt in one process: a manifest rewritten in place to a name of the
 // same length, keeping its size, inode and modification time to the nanosecond (`touch -d`), as

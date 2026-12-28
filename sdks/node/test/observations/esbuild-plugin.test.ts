@@ -28,6 +28,7 @@ import {
   unchangedFiles,
 } from '../../src/observations/transform/index.js';
 import loader from '../../src/observations/transform/webpack-loader.js';
+import { OWN_NAMES, SHORTENED, expectOwnNames } from './transform-harness.js';
 
 const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'struct-obs-esbuild-')));
 const app = path.join(root, 'app');
@@ -912,6 +913,26 @@ describe('the esbuild plugin', () => {
     expect(text).toContain('keepMe_');
     expect(text).not.toContain('count_');
   });
+
+  it.each([false, true])(
+    "keeps an app's own JSON and parse as they are (mangleQuoted: %j)",
+    async (mangleQuoted) => {
+      const { outputFiles } = await build({
+        entryPoints: [write('app/src/own-names.ts', OWN_NAMES)],
+        absWorkingDir: app,
+        bundle: true,
+        platform: 'node',
+        format: 'esm',
+        outfile: path.join(app, 'dist/own-names.mjs'),
+        write: false,
+        mangleProps: SHORTENED,
+        mangleQuoted,
+        logLevel: 'silent',
+        plugins: [structObservations()],
+      });
+      expectOwnNames(outputFiles[0]!.text);
+    }
+  );
 
   it('guards no file built one by one as ES modules, where esbuild drops "use strict"', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});

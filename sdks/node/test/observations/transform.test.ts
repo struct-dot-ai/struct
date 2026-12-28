@@ -3,6 +3,7 @@ import * as vm from 'node:vm';
 import { parse } from '@babel/parser';
 import { encode } from '@jridgewell/sourcemap-codec';
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
+import { transformSync } from 'esbuild';
 import MagicString from 'magic-string';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -24,6 +25,7 @@ import {
   removeRuntime,
   run,
   settle,
+  startRuntime,
   SUPERCLASS_COLLISION,
   WORKER_COLLISION,
 } from './transform-harness.js';
@@ -1226,6 +1228,20 @@ describe('dormant guards', () => {
     expect(text.slice(first)).toMatch(/^typeof __struct_obs_s ?=== ?"object"/);
   });
 
+  it("let a minified function's text run elsewhere, where it reaches no runtime", async () => {
+    const runtime = installRuntime();
+    const minify = { loader: 'ts', format: 'cjs', minify: true } as const;
+    const m = evaluateScript(transformSync(guard(ENDINGS).code, minify).code, 'src/mod.js');
+    const names = ['early', 'finallyOverride', 'exprArrow', 'throwsValue'];
+    for (const name of names) {
+      expect(String(m[name])).not.toContain('__struct_obs_');
+      const copy = vm.runInNewContext(`(${m[name]})`);
+      expect(await settle(() => copy(-2)), name).toEqual(await settle(() => m[name](-2)));
+    }
+    // One ending each: the original's.
+    expect(endings(runtime.calls).map((ending) => ending.symbol)).toEqual(names);
+  });
+
   it('see an undefined slot array during an import cycle before the header runs', () => {
     // A hoisted function called before the module header ran (as in an ES module
     // import cycle) must run untouched: the slot array is a hoisted, still-undefined var.
@@ -1947,6 +1963,48 @@ describe('module header', () => {
     expect(m.a(1)).toBe(2);
     expect(m.b()).toBe(2);
   });
+
+  it.each([
+    [15, 'already running'],
+    [16, 'already running'],
+    [15, 'started later'],
+    [16, 'started later'],
+  ])(
+    'leaves a file of %i functions unobserved when JSON.parse throws as it loads, with a runtime %s',
+    async (count, state) => {
+      const source = [
+        "'use strict';",
+        "function fail() { throw 'app error'; }",
+        ...Array.from({ length: count - 1 }, (_, i) => `function f${i}(x) { return x + ${i}; }`),
+        'module.exports = { f0, fail };',
+      ].join('\n');
+      const broken = guard(source, 'src/broken.cjs').code;
+      const next = guard(source, 'src/next.cjs').code;
+      const running = state === 'already running' ? installRuntime() : null;
+      const { parse } = JSON;
+      const loaded: Record<string, any>[] = [];
+      try {
+        JSON.parse = () => {
+          throw new Error('replaced by the app');
+        };
+        loaded.push(evaluateScript(broken, 'src/broken.cjs'));
+      } finally {
+        JSON.parse = parse;
+      }
+      loaded.push(evaluateScript(next, 'src/next.cjs'));
+      const runtime = running ?? startRuntime();
+      for (const m of loaded) {
+        expect(m.f0(1)).toBe(1);
+        expect(await settle(() => m.fail())).toEqual({ ok: false, error: 'app error' });
+      }
+      // Only the file loaded after JSON.parse was back is known, and its two calls recorded.
+      expect(runtime.modules.map((module) => module.file)).toEqual(['src/next.cjs']);
+      expect(endings(runtime.calls)).toEqual([
+        { symbol: 'f0', kind: 0, value: 1 },
+        { symbol: 'fail', kind: 1, value: 'app error' },
+      ]);
+    }
+  );
 
   it('stays dormant and loads when reading the global throws', () => {
     Object.defineProperty(globalThis, RUNTIME_KEY, {

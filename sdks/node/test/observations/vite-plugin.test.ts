@@ -32,6 +32,7 @@ import {
   isNodeServerEnvironment,
   structObservations,
 } from '../../src/observations/vite.js';
+import { OWN_NAMES, SHORTENED, expectOwnNames } from './transform-harness.js';
 
 const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'struct-obs-vite-')));
 
@@ -244,6 +245,13 @@ describe('the Vite plugin', () => {
         esbuild: { reserveProps: new RegExp(`(?:^keep_$)|^(?:${GUARD_PROPERTIES.join('|')})$`) },
       }
     );
+  });
+
+  it("keeps an app's own JSON and parse as they are when esbuild mangles properties", async () => {
+    const app = viteApp('own-names', 'module');
+    write('own-names/src/main.ts', OWN_NAMES);
+    const file = await viteBuild(app, 'own', true, { esbuild: { mangleProps: SHORTENED } });
+    expectOwnNames(readFileSync(file, 'utf8'));
   });
 
   it('maps guarded compiled JavaScript to its own original sources', async () => {
