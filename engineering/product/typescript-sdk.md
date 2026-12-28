@@ -196,9 +196,10 @@ in memory.
 Node reports a failed call that nobody handles, and by default that stops the application. Struct
 watches the call, but it must not hide such a failure. If only Struct has the call's promise, pass the
 failure on to Node. Don't listen for `error` or `abort` on the stream from Anthropic's
-`messages.stream()`: its package reports a failure only if nobody listens. If Struct can't tell whether
-the application handles a failure, stay quiet: stopping an application that does is worse than a
-missing report.
+`messages.stream()`: its package reports a failure only if nobody listens. Do listen once the
+application calls `withResponse()` on the stream: releases before 0.71.2 would otherwise also report a
+failure that the application gets from there. If Struct can't tell whether the application handles a
+failure, stay quiet: stopping an application that does is worse than a missing report.
 
 See the tests `lets responses.parse() read the body`,
 `hands over the raw response before its body arrives, unread`,

@@ -194,6 +194,34 @@ describe.each([
   });
 });
 
+it("isn't reported if the app gets a stream's failure from withResponse(), which Anthropic's package did before 0.71.2", async () => {
+  class OlderStream {
+    listeners = 0;
+    on(event: string) {
+      if (event === "error") this.listeners++;
+      return this;
+    }
+    _emit(_: string, error: Error) {
+      if (this.listeners === 0) void Promise.reject(error);
+    }
+    async withResponse() {
+      const error = new Error("refused");
+      this._emit("error", error);
+      throw error;
+    }
+  }
+  class Messages {
+    create() {}
+    stream() { return new OlderStream(); }
+  }
+  const { sdk, spanExporter } = createTestHarness();
+  expect(anthropic.patchCopy(sdk, { default: Object.assign(class {}, { Messages }) })).toBe(true);
+  await expect((new Messages() as Client).stream({ model: "m" }).withResponse()).rejects.toThrow("refused");
+  await wait(10);
+  expect(reported).toEqual([]);
+  expect(findSpans(spanExporter, "chat ").map((span) => span.status.code)).toEqual([SpanStatusCode.ERROR]);
+});
+
 describe("a failed call that Struct can't follow", () => {
   class Call {
     constructor(readonly responsePromise: Promise<unknown>) {}

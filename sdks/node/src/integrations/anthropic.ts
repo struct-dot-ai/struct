@@ -712,18 +712,29 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     // The package reports a failure to Node only if nobody listens for it. A
     // listener of Struct's would count, so Struct sees it on its way there.
     function observeFailure(
-      target: { on?: (event: string, cb: (err?: unknown) => void) => unknown; _emit?: Function },
+      target: { on?: (event: string, cb: (err?: unknown) => void) => unknown; _emit?: Function; withResponse?: Function },
       onFailure: (err?: unknown) => void
     ): void {
-      const emit = target._emit;
-      const value = function (this: unknown, ...args: unknown[]): unknown {
-        if (args[0] === "error" || args[0] === "abort") onFailure(args[1]);
-        return Reflect.apply(emit as Function, this, args);
+      const listen = () => {
+        target.on?.("error", onFailure);
+        target.on?.("abort", onFailure);
       };
-      const property = { value, configurable: true, writable: true };
-      if (typeof emit === "function" && Reflect.defineProperty(target, "_emit", property)) return;
-      target.on?.("error", onFailure);
-      target.on?.("abort", onFailure);
+      const runBefore = (method: "_emit" | "withResponse", step: (...args: unknown[]) => void): boolean => {
+        const original = target[method];
+        const value = function (this: unknown, ...args: unknown[]): unknown {
+          step(...args);
+          return Reflect.apply(original as Function, this, args);
+        };
+        const property = { value, configurable: true, writable: true };
+        return typeof original === "function" && Reflect.defineProperty(target, method, property);
+      };
+      const seen = runBefore("_emit", (event, err) => {
+        if (event === "error" || event === "abort") onFailure(err);
+      });
+      if (!seen) return listen();
+      // Releases before 0.71.2 also report a failure that the app gets from
+      // `withResponse()`, unless somebody listens.
+      runBefore("withResponse", () => safe(listen, "anthropic.stream.observe_failure", internalLogger));
     }
 
     // Leaving the loop makes MessageStream abort its own request, so `onLeave`
