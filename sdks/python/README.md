@@ -724,7 +724,8 @@ from.
 Note: `gen_ai.usage.input_tokens` for Anthropic is the true total — the
 SDK adds back `cache_read_input_tokens` and
 `cache_creation_input_tokens`, which Anthropic's raw response excludes
-from `input_tokens`.
+from `input_tokens`. Amazon Bedrock excludes cached tokens from its input
+count too, and the SDK adds them back.
 
 ## Configuration
 
@@ -872,6 +873,13 @@ the AWS span, and normally counts the call once: only one of the two keeps the o
 model and token fields. That is the `chat` span, unless it ends before the token counts are known.
 The other one keeps the rest, such as the AWS request ID. Your other OpenTelemetry exporters receive
 both as they were made.
+
+In Struct, the AWS span of a Bedrock call has `gen_ai.provider.name` and the token counts that
+Bedrock sends, with cached tokens in the input count. OpenTelemetry's instrumentation leaves these
+out, or guesses the counts of Mistral and Cohere models. If your OpenTelemetry setup owns traces,
+Struct has only what the instrumentation recorded. It then adds the cached tokens of `converse()` and
+`converse_stream()` calls, for `opentelemetry-instrumentation-botocore` 0.66b1 to 0.67b2. Other
+releases and `invoke_model()` calls keep the counts that the instrumentation gave them.
 
 Each instrumentor activates only when its library is installed.
 `instrumentation_options` disables or configures one by name; other keys are

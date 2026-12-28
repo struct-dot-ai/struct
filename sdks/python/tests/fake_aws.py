@@ -54,6 +54,8 @@ _BEDROCK = {
     "invoke": "InvokeModel", "invoke-with-response-stream": "InvokeModelWithResponseStream",
 }
 
+_METRICS = "amazon-bedrock-invocationMetrics"
+
 
 def _event_frame(kind: str, payload: dict[str, Any]) -> bytes:
     """One event as AWS sends it: lengths, headers, JSON and two checksums."""
@@ -85,6 +87,8 @@ class FakeAws:
     """Start with ``with FakeAws() as aws:``; ``aws.endpoint`` is the URL."""
 
     delay_seconds: dict[str, float] = field(default_factory=dict)
+    # Bedrock's own counts for its answers: input, output, read from the cache and written to it.
+    bedrock_tokens: Optional[tuple[int, int, int, int]] = None
     requests: list[Request] = field(default_factory=list)
     _faults: dict[str, list[_Fault]] = field(default_factory=dict)
     _holds: dict[str, threading.Event] = field(default_factory=dict)
@@ -227,7 +231,12 @@ class FakeAws:
         return 200, headers, b""
 
     def _bedrock(self, operation: str, handler: BaseHTTPRequestHandler, body: bytes, request_id: str) -> tuple[int, dict[str, str], bytes]:
+        if self.bedrock_tokens and operation.startswith("InvokeModel"):
+            return self._bedrock_model(operation, handler.path, request_id, *self.bedrock_tokens)
         usage = {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10}
+        if self.bedrock_tokens:
+            kinds = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheWriteInputTokens")
+            usage = {**dict(zip(kinds, self.bedrock_tokens)), "totalTokens": sum(self.bedrock_tokens)}
         llama = {"generation": COMPLETION, "prompt_token_count": 7, "generation_token_count": 3, "stop_reason": "stop"}
         titan = {"inputTextTokenCount": 7, "results": [{"tokenCount": 3, "outputText": COMPLETION, "completionReason": "FINISH"}]}
         other = {"outputs": [{"text": COMPLETION, "stop_reason": "stop"}]}
@@ -251,6 +260,29 @@ class FakeAws:
             "InvokeModelWithResponseStream": [("chunk", {"bytes": base64.b64encode(json.dumps(llama).encode()).decode()})],
         }
         payload = b"".join(_event_frame(*event) for event in events[operation])
+        return 200, {"Content-Type": "application/vnd.amazon.eventstream", "x-amzn-RequestId": request_id}, payload
+
+    def _bedrock_model(
+        self, operation: str, path: str, request_id: str, tokens: int, answered: int, read: int, written: int
+    ) -> tuple[int, dict[str, str], bytes]:
+        """A model's own format. The counts are where recordings of the real service have them: in the headers, or in
+        a stream's last event. Nova's metrics there say 0, next to the right counts."""
+        cached = {"cacheReadInputTokenCount": read, "cacheWriteInputTokenCount": written}
+        if operation == "InvokeModel":
+            counts = {"input": tokens, "output": answered, "cache-read-input": read, "cache-write-input": written}
+            headers = {f"X-Amzn-Bedrock-{kind}-Token-Count": str(count) for kind, count in counts.items()}
+            body: dict[str, Any] = {"outputs": [{"text": COMPLETION, "stop_reason": "stop"}]}
+            if "claude" in path:
+                body = {"role": "assistant", "content": [{"type": "text", "text": COMPLETION}], "stop_reason": "end_turn",
+                        "usage": {"input_tokens": tokens, "output_tokens": answered}}
+            return 200, {"Content-Type": "application/json", "x-amzn-RequestId": request_id, **headers}, json.dumps(body).encode()
+        metrics = {"inputTokenCount": tokens, "outputTokenCount": answered, **cached}
+        usage = {"inputTokens": tokens, "outputTokens": answered, **cached}
+        chunks: list[dict[str, Any]] = [{"type": "message_stop", _METRICS: metrics}]
+        if "nova" in path:
+            chunks = [{"metadata": {"usage": usage}, _METRICS: {"inputTokenCount": 0, "outputTokenCount": 0}}]
+        events = [{"bytes": base64.b64encode(json.dumps(chunk).encode()).decode()} for chunk in chunks]
+        payload = b"".join(_event_frame("chunk", event) for event in events)
         return 200, {"Content-Type": "application/vnd.amazon.eventstream", "x-amzn-RequestId": request_id}, payload
 
     def _invoke(self, operation: str, handler: BaseHTTPRequestHandler, body: bytes, request_id: str) -> tuple[int, dict[str, str], bytes]:

@@ -203,6 +203,14 @@ Until you upgrade, add a filter to correct a query:
 
 **Remove the filter after you upgrade.** It would then hide calls that count.
 
+## Bedrock calls with wrong token counts or no provider
+
+**Up to `struct-sdk` 0.5.35, the input tokens of many Amazon Bedrock calls are too low.** They leave out the tokens that Bedrock read from its prompt cache or wrote to it. This affects calls that your own code makes with `boto3` and calls through LlamaIndex, CrewAI and AG2. If your own code calls a Mistral or Cohere model with `invoke_model()`, both token counts are a guess, one token for every six characters. Calls to an application inference profile with `invoke_model()` have no counts. Your own calls also have no `gen_ai.provider.name`, so a filter on `aws.bedrock` leaves them out.
+
+**From the release after 0.5.35, these calls have the counts that Bedrock itself sends, with cached tokens in the input, and the provider `aws.bedrock`.** Expect token charts to jump when you upgrade, and check monitors on Bedrock tokens. Counts that Struct already stored don't change. OpenTelemetry's own metric, `gen_ai.client.token.usage`, still leaves the cached tokens out.
+
+**If your app sets up OpenTelemetry itself, Struct has only what your AWS instrumentation records.** The provider is there. Cached tokens are added for `converse()` and `converse_stream()` with `opentelemetry-instrumentation-botocore` 0.66b1 to 0.67b2. Calls with `invoke_model()` and other releases of the instrumentation keep the counts they have now.
+
 ## Running next to Datadog (ddtrace)
 
 Struct runs beside ddtrace. It leaves the libraries ddtrace traces to ddtrace, and it sends Struct no copy of what ddtrace already sends to Datadog through OpenTelemetry. With `DD_LOGS_OTEL_ENABLED=true` or `DD_METRICS_OTEL_ENABLED=true`, ddtrace exports your app's Python logs or OpenTelemetry metrics to the Datadog Agent, and from `struct-sdk` 0.5.31 Struct no longer uploads a second copy of them from your process. With ddtrace's defaults these settings are off and nothing changes: Struct sends your app's logs itself.

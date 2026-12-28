@@ -12,6 +12,7 @@ the tokens that its counts leave out. So does one that failed before a framework
 under its own names: the ``chat`` span has only the outcome.
 
 Nothing waits for the other span. One that nothing ends goes out as it is once the app drops it or shuts down.
+A Bedrock call's span also gets what ``botocore``'s instrumentation leaves out, with a ``chat`` span or without.
 Only what Struct sends changes: the app's other exporters get both spans as they were made.
 """
 
@@ -32,20 +33,25 @@ from opentelemetry.sdk.trace import Span as SdkSpan
 from opentelemetry.trace import StatusCode
 
 # Each package's instrumentation scope. It adds the platform or the AWS service after it.
-PACKAGE_SCOPES = ("com.anthropic.sdk.python", "opentelemetry.instrumentation.botocore")
+_BOTOCORE = "opentelemetry.instrumentation.botocore"
+PACKAGE_SCOPES = ("com.anthropic.sdk.python", _BOTOCORE)
 
 _OPERATION = "gen_ai.operation.name"
 _NAMES = _PROVIDER, _MODEL, _ANSWERED_BY = "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model"
 _MADE_FOR = "gen_ai.conversation.id", "gen_ai.agent.name"  # a package doesn't know its session and agent
 _USAGE = "gen_ai.usage."
 _INPUT, _OUTPUT = "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"
-_WRITTEN = "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens"  # the package's name first
+_CACHED = _READ, _CREATED = "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens"
+_WRITTEN = "gen_ai.usage.cache_write.input_tokens", _CREATED  # the package's name first
 _COUNTED_BY = frozenset({_OPERATION, "gen_ai.system", *_NAMES})
 _GUESSED = re.compile(r"cohere\.command|mistral")  # botocore's: a token for every six characters
 _UNKNOWN = "_OTHER"  # the kind of error where a framework doesn't tell
 _CHAT = 0  # stands for the chat span's ID, which no span has
 CALL = "_struct_model_call"  # in the context that each span shares with its ended copy
 _WITH_END = "_struct_model_with_end"  # there too: whether the span had an end when it went out
+_BEDROCK_COUNTS = "_struct_bedrock_counts"  # there too: the tokens as Bedrock itself counted them
+# Releases of botocore's instrumentation whose input count leaves out cached tokens. A later one may include them.
+_WITHOUT_CACHED = frozenset({"0.66b1", "0.66b2", "0.66b3", "0.67b0", "0.67b1", "0.67b2"})
 
 
 class _End(NamedTuple):
@@ -215,17 +221,23 @@ def due(spans: Sequence[ReadableSpan]) -> list[ReadableSpan]:
 
 
 def _record(span: Any) -> Optional[ReadableSpan]:
-    """What goes out for ``span``. It goes out once, with or without an end, so the call can't count twice.
-    After a fault it is the span as it is."""
-    if not hasattr(span.context, CALL):
+    """What goes out for ``span``. A paired one goes out once, with or without an end, so the call can't count
+    twice. After a fault it is the span as it is."""
+    paired = hasattr(span.context, CALL)
+    bedrock = _scope(span).startswith(_BOTOCORE) and "gen_ai.system" in (span.attributes or {})
+    if not paired and not bedrock:
         return span
-    call, with_end = vars(span.context)[CALL], bool(span.end_time)
-    if vars(span.context).setdefault(_WITH_END, with_end) != with_end:
+    call, with_end = vars(span.context).get(CALL), bool(span.end_time)
+    if paired and vars(span.context).setdefault(_WITH_END, with_end) != with_end:
         return None
     try:
         if not with_end:
             span = copy.copy(span)  # another of Struct's processors can have it too
             span._end_time = (None if _from_package(span) else call.last_end) or time.time_ns()
+        if bedrock:
+            span = _completed(span)
+        if not paired:
+            return span
         if call is None:
             return _uncounted(span)
         return call.package_ended(span) if _from_package(span) else call.chat_ended(span)
@@ -236,9 +248,22 @@ def _record(span: Any) -> Optional[ReadableSpan]:
         return span
 
 
+def _completed(span: ReadableSpan) -> ReadableSpan:
+    """A Bedrock call's span with what ``botocore``'s instrumentation leaves out: the provider by the name that Struct
+    reads, and the counts that Bedrock sent. In an app that sets up OpenTelemetry itself Struct doesn't have those.
+    The input count then gets the cached tokens that the span has, if this release leaves them out."""
+    attributes: Any = span.attributes
+    counts = vars(span.context).get(_BEDROCK_COUNTS) or {}
+    if not counts and getattr(span.instrumentation_scope, "version", None) in _WITHOUT_CACHED:
+        cached = sum(attributes.get(name, 0) for name in _CACHED)
+        counts = {_INPUT: attributes.get(_INPUT, 0) + cached} if cached else {}
+    return _with(span, {**attributes, **_names(span), **counts})
+
+
 def _counts(span: ReadableSpan) -> dict[str, int]:
     attributes = span.attributes or {}
-    if str(attributes.get("rpc.method")).startswith("InvokeModel") and _GUESSED.search(str(attributes.get(_MODEL))):
+    guessed = str(attributes.get("rpc.method")).startswith("InvokeModel") and _GUESSED.search(str(attributes.get(_MODEL)))
+    if guessed and not vars(span.context).get(_BEDROCK_COUNTS):
         return {}
     counts = {key: value for key, value in attributes.items() if key.startswith(_USAGE) and isinstance(value, int)}
     written = [counts[name] for name in _WRITTEN if name in counts]

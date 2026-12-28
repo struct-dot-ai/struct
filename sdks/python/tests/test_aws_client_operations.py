@@ -71,7 +71,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.bedrock import BedrockConverseModel
 from pydantic_ai.providers.bedrock import BedrockProvider
 
-from struct_sdk import core
+from struct_sdk import _bedrock, core
 from struct_sdk import pydantic_ai as struct_pai
 from struct_sdk._otel_logs import LogRecordExportResult
 from struct_sdk.core import StructSDK, _patched_integrations
@@ -877,6 +877,129 @@ def test_botocores_guess_of_the_tokens_does_not_replace_a_frameworks_count(
     _flush(sdk)
 
     assert _counted(captured.spans) == [("framework", 1, 2)]
+
+
+_NOVA = "amazon.nova-fixture"
+_COUNTS = {  # what (51, 7, 300, 40) comes to: Bedrock's input count leaves out the tokens it read from its cache or wrote to it
+    "gen_ai.usage.input_tokens": 391, "gen_ai.usage.output_tokens": 7,
+    "gen_ai.usage.cache_read.input_tokens": 300, "gen_ai.usage.cache_creation.input_tokens": 40,
+}
+_COUNTED_ANSWERS: dict[str, _Do] = {
+    "converse": lambda client: client.converse(**_ask(_CLAUDE))["output"],
+    "converse_stream": lambda client: list(client.converse_stream(**_ask(_CLAUDE))["stream"]),
+    "invoke_model": lambda client: client.invoke_model(**_body(_CLAUDE))["body"].read(),
+    "invoke_model, tokens that botocore guesses": lambda client: client.invoke_model(**_body(_MISTRAL))["body"].read(),
+    "invoke_model, inference profile": lambda client: client.invoke_model(**_body(_PROFILE))["body"].read(),
+    "invoke_model stream": lambda client: list(client.invoke_model_with_response_stream(**_body(_CLAUDE))["body"]),
+    "invoke_model stream, 0 in the metrics": lambda client: list(client.invoke_model_with_response_stream(**_body(_NOVA))["body"]),
+}
+
+
+def _usage(span: ReadableSpan) -> dict[str, Any]:
+    return {key: value for key, value in (span.attributes or {}).items() if key.startswith("gen_ai.usage.")}
+
+
+@pytest.mark.parametrize("call", _COUNTED_ANSWERS.values(), ids=_COUNTED_ANSWERS)
+def test_an_apps_own_bedrock_call_has_its_provider_and_the_tokens_that_bedrock_counted(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, call: _Do
+) -> None:
+    _init(sdk)
+    others = _InMemorySpanExporter()
+    assert sdk._tracer_provider is not None
+    sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(others))
+    aws.bedrock_tokens = (51, 7, 300, 40)
+    call(_client("bedrock-runtime", aws.endpoint))
+    _flush(sdk)
+
+    ([record], [original]) = (captured.aws_spans(), others.spans)
+    added = {"gen_ai.provider.name": "aws.bedrock", **_COUNTS}
+    assert dict(record.attributes or {}) == {**(original.attributes or {}), **added}
+    # The app's other exporters get the span as the instrumentation made it.
+    assert "gen_ai.provider.name" not in (original.attributes or {}) and _usage(original).get("gen_ai.usage.input_tokens") != 391
+
+
+@pytest.mark.parametrize("own", [
+    {}, {"gen_ai.usage.input_tokens": 51, "gen_ai.usage.output_tokens": 7}, _COUNTS,
+], ids=["none", "without cached ones", "all"])
+@pytest.mark.parametrize("call", _COUNTED_ANSWERS.values(), ids=_COUNTED_ANSWERS)
+def test_a_frameworks_bedrock_call_has_all_its_tokens_once(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, call: _Do, own: dict[str, Any]
+) -> None:
+    _init(sdk)
+    aws.bedrock_tokens = (51, 7, 300, 40)
+    with trace.get_tracer("framework").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}) as chat:
+        _in_a_window(lambda: call(_client("bedrock-runtime", aws.endpoint)))
+        chat.set_attributes(own)
+    _flush(sdk)
+
+    assert _counted(captured.spans) == [("framework", 391, 7)]
+    assert [_COUNTS.items() <= usage.items() for span in captured.spans if (usage := _usage(span))] == [True]
+
+
+@pytest.mark.parametrize(("release", "tokens"), [(None, 391), ("99.0", 51)], ids=["installed release", "one that Struct doesn't know"])
+def test_cached_tokens_count_in_an_apps_own_opentelemetry_setup(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch, release: Optional[str], tokens: int
+) -> None:
+    """If this fails for a new release of the instrumentation, see whether its input count has the cached tokens now.
+    If it doesn't, add the release to ``_package_spans._WITHOUT_CACHED``."""
+    if release:
+        monkeypatch.setattr("opentelemetry.instrumentation.botocore.extensions.registry.__version__", release)
+    provider, host = _host_provider()
+    BotocoreInstrumentor().instrument(tracer_provider=provider)
+    try:
+        _init(sdk)
+        aws.bedrock_tokens = (51, 7, 300, 40)
+        for call in ("converse", "converse_stream"):
+            _COUNTED_ANSWERS[call](_client("bedrock-runtime", aws.endpoint))
+        provider.force_flush()
+    finally:
+        BotocoreInstrumentor().uninstrument()
+
+    assert [_usage(span) for span in captured.aws_spans()] == [{**_COUNTS, "gen_ai.usage.input_tokens": tokens}] * 2
+    assert [(span.attributes or {})["gen_ai.provider.name"] for span in captured.aws_spans()] == ["aws.bedrock"] * 2
+    assert [_usage(span)["gen_ai.usage.input_tokens"] for span in host.spans] == [51] * 2
+
+
+def test_an_apps_hooks_on_the_aws_instrumentation_still_run(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:
+    seen: list[Any] = []
+
+    def request_hook(span: Any, service: str, operation: str, params: dict[str, Any]) -> None:
+        seen.append((service, operation, params["modelId"]))
+
+    def response_hook(span: Any, service: str, operation: str, result: dict[str, Any]) -> None:
+        span.set_attribute("app.answered", True)
+        seen.append((service, operation, result["usage"]["inputTokens"]))
+        if len(seen) > 2:
+            raise ValueError("the app's hook")
+
+    _init(sdk, instrumentation_options={"botocore": {"request_hook": request_hook, "response_hook": response_hook}})
+    aws.bedrock_tokens = (51, 7, 300, 40)
+    client = _client("bedrock-runtime", aws.endpoint)
+    client.converse(**_ask(_CLAUDE))
+    with pytest.raises(ValueError, match="the app's hook"):  # as without Struct
+        client.converse(**_ask(_CLAUDE))
+    _flush(sdk)
+
+    assert seen == [("bedrock-runtime", "Converse", _CLAUDE), ("bedrock-runtime", "Converse", 51)] * 2
+    assert [((span.attributes or {})["app.answered"], _usage(span)) for span in captured.aws_spans()] == [(True, _COUNTS)] * 2
+
+
+@pytest.mark.parametrize("call", _COUNTED_ANSWERS.values(), ids=_COUNTED_ANSWERS)
+def test_an_answer_that_struct_cannot_read_still_reaches_the_app(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch, call: _Do
+) -> None:
+    def fail(*args: Any) -> None:
+        raise RuntimeError("a fault in Struct")
+
+    monkeypatch.setattr(_bedrock, "_keep", fail)
+    aws.bedrock_tokens = (51, 7, 300, 40)
+    client = _client("bedrock-runtime", aws.endpoint)
+    untraced = call(client)
+    _init(sdk)
+
+    assert call(client) == untraced
+    _flush(sdk)
+    assert len(captured.aws_spans()) == 1
 
 
 def test_pydantic_ais_bedrock_call_counts_once_and_a_tools_own_by_itself(
