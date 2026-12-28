@@ -68,7 +68,7 @@ By default the SDK covers your whole service. If your service already has its ow
 
 ## Apps on Uvicorn
 
-When Uvicorn 0.29.0 or later is told to stop, it shuts your app down and then ends the process with the same signal, so Struct's exit hook never runs. Each stop by SIGTERM, the signal Docker and Kubernetes send, loses about the last second of spans and logs, and the metrics since the last minute's export. This applies to `uvicorn`, `uvicorn.run()`, `fastapi run` and Gunicorn with Uvicorn workers, and to zero-code launches of Uvicorn. The exception is a single Uvicorn process running as a container's main process, which exits normally.
+Docker and Kubernetes stop an app by sending it a signal called SIGTERM. When Uvicorn 0.29.0 or later gets it, Uvicorn shuts your app down and then ends the process with the same signal, so Struct's exit hook never runs. Each of these stops loses about the last second of spans and logs, and the metrics since the last minute's export. This applies to `uvicorn`, `uvicorn.run()`, `fastapi run` and Gunicorn with Uvicorn workers, and to zero-code launches of Uvicorn. The exception is a single Uvicorn process running as a container's main process, which exits normally.
 
 Call `struct.shutdown()` at the end of your app's lifespan to send that data first. It's safe in all of these setups:
 
@@ -91,10 +91,10 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 ```
 
-- **Call it last.** Struct sends nothing your app records after it.
+- **Call it last.** Data your app records after it can be lost.
 - **Keep your existing shutdown handlers.** If the app uses `@app.on_event("shutdown")`, call `struct.shutdown()` at the end of the last handler instead. Adding a `lifespan` stops those handlers from running.
 - **Django has no lifespan.** Wrap its ASGI app in one that answers the `lifespan` messages, and call `struct.shutdown()` when `lifespan.shutdown` arrives.
-- **Pass the signal on.** If a start script runs `uvicorn` as a child process, the shell gets the signal and Uvicorn doesn't. The container is then killed with the data unsent. End the script with `exec uvicorn ...`. In a Dockerfile, use `CMD ["uvicorn", "myapp:app"]`, not `CMD uvicorn myapp:app`.
+- **Pass the signal on.** If a start script runs `uvicorn` as a child process, the shell gets the signal and Uvicorn doesn't. The container is then killed and the step never runs. End the script with `exec uvicorn ...`. In a Dockerfile, use `CMD ["uvicorn", "myapp:app"]`, not `CMD uvicorn myapp:app`.
 - **Leave time for it.** If Struct can't be reached, the call gives up after `shutdown_timeout_seconds`, five seconds by default. Set your platform's stop timeout longer than that plus your own cleanup.
 
 ## Servers that fork workers
@@ -122,7 +122,7 @@ def worker_exit(server, worker):
     struct.shutdown()
 ```
 
-`worker_exit` works with Gunicorn's own workers. Uvicorn workers end before Gunicorn calls it, so an app they serve also needs the [lifespan step](#apps-on-uvicorn).
+`worker_exit` works with Gunicorn's own workers. On SIGTERM or a reload, Uvicorn workers end before Gunicorn calls it, so an app they serve also needs the [lifespan step](#apps-on-uvicorn).
 
 **Celery prefork.** Save the options at the top of the module that defines your Celery app, and start Struct in each pool process with Celery's worker signals. Celery replaces the root logger's handlers when the worker starts (`worker_hijack_root_logger`), so if Struct starts earlier, at import or zero-code, task spans still arrive but task logs don't.
 
