@@ -714,6 +714,8 @@ In every mode, guards run only on the main thread (worker threads do not capture
 
 In `0.5.5` and earlier, that worker can also send a `struct.observations.health` record with `code`: `worker_thread_unsupported` (`reason`: `incompatible`). You can ignore it when Observations from the main thread arrive. Starting in `0.5.6`, the worker sends no health record, and with `STRUCT_SDK_LOG=1` it writes one debug line saying that it captures nothing.
 
+If your build shortens property names (`mangleProps` in esbuild and Vite, or `terserOptions.mangle.properties` in Vite), `structObservations()` keeps the names its guards need, such as `enter`, `exit` and `id`. Starting in `0.5.7`, `JSON` and `parse` are among them. Your own properties with these names aren't shortened either. Names you reserve yourself stay reserved.
+
 #### Keep the SDK out of the bundle
 
 Bundle your own code, but leave `@struct-ai/sdk` as an installed package that the bundle imports. Observations can't start from a copy of the SDK inside the bundle. Depending on your settings, the build fails, the app crashes at startup, or the app runs without Observations and reports no error.
