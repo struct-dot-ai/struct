@@ -826,8 +826,8 @@ For a zero-code start, set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS=none`. An
 and either one replaces Struct's default: `["receive", "send"]`, or `receive,send`
 in the variable, leaves out WebSocket message spans as well. If you pass a
 `client_request_hook` or `client_response_hook`, the spans it works on stay. An app
-you instrument with `FastAPIInstrumentor.instrument_app(app)` keeps the small spans
-unless you pass `exclude_spans` to that call.
+you instrument with `FastAPIInstrumentor.instrument_app(app)` follows OpenTelemetry's
+own `exclude_spans` and environment settings, not Struct's default.
 
 FastAPI 0.142.0 and later traces itself when the contrib instrumentor isn't on
 the app, for example because the class was imported or the app created before
