@@ -6,7 +6,7 @@ import { profileFixture as fixture } from './helpers/profiles.mjs';
 
 test('one executable, explicit selection and offline guides for each mode', async (t) => {
   const { run, api } = await fixture(t);
-  assert.deepEqual(await run(['--version']), { version: '7.0.0' });
+  assert.deepEqual(await run(['--version']), { version: '7.0.1' });
   assert.deepEqual(await run(['profile', 'show']), {
     name: 'default',
     mode: 'cloud',
@@ -209,7 +209,7 @@ test('a custom server requires a mode before resolving commands, help or topics'
     assert.match(error.message, /--mode cloud.*--mode self-hosted/);
   }
   assert.match((await run([...server, '--help'])).help, /--mode cloud.*--mode self-hosted/s);
-  assert.deepEqual(await run([...server, '--version']), { version: '7.0.0' });
+  assert.deepEqual(await run([...server, '--version']), { version: '7.0.1' });
   assert.equal((await run([...server, '--mode', 'cloud', 'docs', 'cli/auth'])).topic, 'cli/auth');
   assert.equal(api.state.requests.length, 0);
 });

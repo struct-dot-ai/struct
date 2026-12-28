@@ -1,6 +1,6 @@
 # Struct CLI
 
-`@struct-ai/cli` 7.0.0 provides one command, `struct`, for Struct Cloud and self-hosted Struct. Run it with Node.js 18 or newer. Use `--json` for scripts. Results go to stdout and progress goes to stderr. Commands that wait for approval or stream rows can print multiple JSON lines. The last line contains the result or error.
+`@struct-ai/cli` 7.0.1 provides one command, `struct`, for Struct Cloud and self-hosted Struct. Run it with Node.js 18 or newer. Use `--json` for scripts. Results go to stdout and progress goes to stderr. Commands that wait for approval or stream rows can print multiple JSON lines. The last line contains the result or error.
 
 ## Struct Cloud
 
