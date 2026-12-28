@@ -509,6 +509,7 @@ _HANDLERS: dict[str, Callable[[_App], Any]] = {
     "inline": functools.partial(_Callbacks, run_inline=True),
     "async": _AsyncCallbacks,
     "async, on new tasks": functools.partial(_AsyncCallbacks, call=_on_a_new_task),
+    "async, streams on new tasks": lambda app: _AsyncCallbacks(app, lambda app: asyncio.create_task(_still_streaming(app, _App.direct))),
 }
 
 
@@ -598,7 +599,7 @@ async def test_each_prompts_request_is_recorded_once_whichever_is_answered_first
 
     asked_for = app.provider.asked_for
     assert asked_for.index("hi") < asked_for.index("late")
-    assert app.recorded() == {"langchain": 2, "direct": asked_for.count("direct")}
+    assert app.recorded() == {"langchain": len(asked_for) - asked_for.count("direct"), "direct": asked_for.count("direct")}
 
 
 @pytest.mark.asyncio
