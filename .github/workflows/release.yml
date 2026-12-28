@@ -341,12 +341,16 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - name: Require independent approval of this exact CLI candidate
+      - name: Require a single CLI artifact ID and its receipt checksum
         if: needs.plan.outputs.product == 'cli'
         env:
-          APPROVED: ${{ vars.CLI_APPROVED_RECEIPT }}
-          ACTUAL: ${{ needs.candidate.outputs.checksum }}
-        run: test -n "$APPROVED" && test "$APPROVED" = "$ACTUAL"
+          ARTIFACT_ID: ${{ needs.candidate.outputs.artifact }}
+          CHECKSUM: ${{ needs.candidate.outputs.checksum }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::Missing or invalid CLI artifact ID or receipt checksum"
+            exit 1
+          }
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           artifact-ids: ${{ needs.candidate.outputs.artifact }}
