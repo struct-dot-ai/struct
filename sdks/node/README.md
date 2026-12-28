@@ -820,7 +820,10 @@ model answers, the counts add up every attempt.
   turn, the second can fail while nothing handles it yet. If you only listen for
   events of a stream from Anthropic's `messages.stream()`, also listen for
   `error`, and for `abort` if your app calls `stream.abort()`, for example when a
-  visitor leaves.
+  visitor leaves. Node.js stops the app before Struct can send the failed call, so
+  look for the error in your app's own log. To keep the app running until you have
+  found the call, log such errors yourself with
+  `process.on("unhandledRejection", (error) => console.error(error))`.
 - **Duplicate chat spans:** Ownership of the `chat` span is fixed (manual >
   framework > provider): when you call
   `ChatAnthropic.invoke()`/`.stream()`, the LangChain integration always owns

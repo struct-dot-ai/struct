@@ -712,7 +712,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     // The package reports a failure to Node only if nobody listens for it. A
     // listener of Struct's would count, so Struct sees it on its way there.
     function observeFailure(
-      target: { on?: (event: string, cb: (err?: unknown) => void) => unknown; _emit?: Function; withResponse?: Function },
+      target: {
+        on?: (event: string, cb: (err?: unknown) => void) => unknown;
+        _emit?: Function;
+        withResponse?: Function;
+      },
       onFailure: (err?: unknown) => void
     ): void {
       const listen = () => {
