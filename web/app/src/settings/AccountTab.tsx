@@ -18,6 +18,17 @@ import { ApiError } from '../api';
 import { useSession } from '../session';
 
 /**
+ * Takes the cursor out of the field in use, and returns that field. React holds on to the last one,
+ * with what was typed in it, so a dialog that went away around it would leave its passwords behind.
+ */
+function leaveField() {
+  const field = document.activeElement;
+  if (!(field instanceof HTMLElement)) return;
+  field.blur();
+  return field;
+}
+
+/**
  * Asks for the current password and the new one twice. They stay in this dialog and the one
  * request, and closing the dialog forgets them. The request is not a `useMutation`, whose cache
  * would keep both passwords for minutes after the dialog has closed.
@@ -29,17 +40,26 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
   const [again, setAgain] = useState('');
   const [problem, setProblem] = useState<string>();
   const [saving, setSaving] = useState(false);
+  const close = () => {
+    leaveField();
+    onClose();
+  };
   const save = async () => {
+    const field = leaveField();
     setSaving(true);
     setProblem(undefined);
     try {
       await changePassword(csrf, current, next, signal);
       toast.success('Your password has been updated.');
-      onClose();
+      close();
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) signOut();
+      if (error instanceof ApiError && error.status === 401) {
+        signOut();
+        return;
+      }
       setProblem(problemText(error));
       setSaving(false);
+      if (!(document.activeElement instanceof HTMLInputElement)) field?.focus();
     }
   };
   const submit = () => {
@@ -56,7 +76,7 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !saving) onClose();
+        if (!open && !saving) close();
       }}
     >
       <DialogContent className="sm:max-w-[420px]">
@@ -107,7 +127,7 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
           />
           {problem ? <AuthAlert>{problem}</AuthAlert> : null}
           <DialogFooter>
-            <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
+            <Button type="button" variant="outline" disabled={saving} onClick={close}>
               Cancel
             </Button>
             <Button type="submit" disabled={saving}>

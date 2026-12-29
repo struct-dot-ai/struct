@@ -230,9 +230,15 @@ The Settings gear in the sidebar's foot opens `/settings` for everyone signed in
 Struct's hosted Settings: tabs over a reading column, the open tab in the link's `?tab=`. Account
 comes first and is the tab a link naming no tab opens. It names the person and their email; the
 admin role also has Ingestion (WEB-13). **Update password** asks for the current password and the
-new one twice, and sends `POST /api/auth/password` only when the two match. A refusal shows the
-server's reason and keeps the dialog open. The person stays signed in here and is signed out
-everywhere else (ACCOUNT-7 in [Accounts](accounts.md)). The passwords stay in the dialog and that
-one request, and closing it forgets them.
+new one twice, and sends `POST /api/auth/password` only when the two match. The person stays signed
+in here and is signed out everywhere else (ACCOUNT-7 in [Accounts](accounts.md)). The passwords stay
+in the dialog and that one request, and closing it forgets them.
+
+While a save waits for its answer, the page sends nothing more, and Escape, Cancel, the close button
+and a click outside leave the dialog open. If the session has ended, the app opens Sign in. After
+any other failure the person stays signed in and the dialog stays open. It shows the server's reason
+for a refusal, such as a wrong current password or a new one that is too short. A 429 says to wait a
+few minutes, and an answer that is not a Struct server's says so. Anything else, such as a server
+error or no answer, says to try again. The page never sends a change again by itself.
 
 Verified by: [SettingsPage.test.tsx](../../web/app/src/settings/SettingsPage.test.tsx)
