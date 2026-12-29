@@ -62,23 +62,41 @@ const MAX_DAY_STEPS: i64 = 10_000;
 
 const DAY: i64 = 86_400;
 
-/// `results._TRACE_DURATION_SETTINGS`: a trace distribution groups every span in the range by its
+/// `results._trace_duration_settings`: a trace distribution groups every span in the range by its
 /// trace, so past 200 MB of the statement's memory the grouping spills to disk. The groups are read
-/// back from every spilled file at once, hundreds of them for millions of traces, so each file's
-/// buffer is 64 KiB, not 1 MiB. ClickHouse's share of the memory limit and its sizes from an earlier
-/// run are off: either can move the point where the grouping spills. Each thread holds groups and
-/// buffers of its own, so the statement runs on eight, however many the server has.
-const TRACE_DURATION_SETTINGS: [(&str, i64); 5] = [
-    ("max_bytes_before_external_group_by", 200_000_000),
-    ("max_bytes_ratio_before_external_group_by", 0),
-    ("collect_hash_table_stats_during_aggregation", 0),
-    ("temporary_files_buffer_size", 65_536),
-    ("max_threads", 8),
-];
+/// back from every spilled file at once, a block of each, so the blocks are 64 KiB, not 1 MiB.
+/// ClickHouse's share of the memory limit and its sizes from an earlier run are off: either can move
+/// the point where the grouping spills. The statement runs on two threads: each holds groups and
+/// buffers of its own, and more would take a small server's CPUs from its other reads.
+///
+/// ClickHouse 26.8 has a new way of grouping (`enable_adaptive_aggregator`) that is slower here once
+/// it spills. Older versions refuse that setting's name, but on every version a limit that drops the
+/// groups past it keeps the new way off: this sends one that no read reaches.
+fn trace_duration_settings() -> [(String, SettingValue); 7] {
+    [
+        (
+            "max_bytes_before_external_group_by",
+            SettingValue::Int(200_000_000),
+        ),
+        (
+            "max_bytes_ratio_before_external_group_by",
+            SettingValue::Int(0),
+        ),
+        (
+            "collect_hash_table_stats_during_aggregation",
+            SettingValue::Int(0),
+        ),
+        ("temporary_files_buffer_size", SettingValue::Int(65_536)),
+        ("max_threads", SettingValue::Int(2)),
+        ("max_rows_to_group_by", SettingValue::Int(i64::MAX)),
+        ("group_by_overflow_mode", SettingValue::Str("any".into())),
+    ]
+    .map(|(name, value)| (name.to_string(), value))
+}
 
 /// `results._MAX_MATCHED_TRACES`: the most trace IDs a filtered trace distribution holds in memory;
-/// ClickHouse can't spill them.
-const MAX_MATCHED_TRACES: i64 = 250_000;
+/// ClickHouse can't spill them, and past 524,288 the table that holds them doubles.
+const MAX_MATCHED_TRACES: i64 = 500_000;
 
 /// `results._SET_SIZE_LIMIT_EXCEEDED`: a statement stopped at `max_rows_in_set`.
 const SET_SIZE_LIMIT_EXCEEDED: u64 = 191;
@@ -641,8 +659,7 @@ async fn trace_durations(
             "SELECT (max(finish) - min(ts)) / 1000000 AS v{at} FROM ({spans}) GROUP BY trace{having}"
         ))
     };
-    let settings =
-        TRACE_DURATION_SETTINGS.map(|(name, value)| (name.to_string(), SettingValue::Int(value)));
+    let settings = trace_duration_settings();
     let mut having = "";
     if q.filter.is_some() {
         let params = Params::new();

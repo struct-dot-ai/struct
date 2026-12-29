@@ -10,7 +10,7 @@ use struct_ql::{
 
 const TOO_MANY_TRACES: &str =
     "Received ClickHouse exception, code: 191, server response: Code: 191. \
-    DB::Exception: Limit for IN-set exceeded, max rows: 250.00 thousand, current rows: 250.30 \
+    DB::Exception: Limit for IN-set exceeded, max rows: 500.00 thousand, current rows: 500.30 \
     thousand. (SET_SIZE_LIMIT_EXCEEDED)";
 const OUT_OF_MEMORY: &str =
     "Received ClickHouse exception, code: 241, server response: Code: 241. \
@@ -72,14 +72,15 @@ fn setting<'r>(read: &'r ReadRequest, name: &str) -> Option<&'r SettingValue> {
         .map(|(_, value)| value)
 }
 
-/// Every statement's grouping spills, reads its files back through small buffers, and runs on a
-/// bounded number of threads.
+/// Every statement's grouping spills, reads its files back through small buffers, runs on a bounded
+/// number of threads, and has a limit on groups that keeps ClickHouse 26.8's other grouping off.
 fn assert_spills(read: &ReadRequest) {
     for (name, value) in [
         ("max_bytes_before_external_group_by", 200_000_000),
         ("max_bytes_ratio_before_external_group_by", 0),
         ("temporary_files_buffer_size", 65_536),
-        ("max_threads", 8),
+        ("max_threads", 2),
+        ("max_rows_to_group_by", i64::MAX),
     ] {
         assert_eq!(
             setting(read, name),
@@ -87,6 +88,10 @@ fn assert_spills(read: &ReadRequest) {
             "{name}"
         );
     }
+    assert_eq!(
+        setting(read, "group_by_overflow_mode"),
+        Some(&SettingValue::Str("any".to_string()))
+    );
 }
 
 #[test]
@@ -113,7 +118,7 @@ fn a_filter_that_matches_few_traces_holds_their_ids() {
         .contains("TraceId IN (SELECT TraceId FROM traces WHERE"));
     assert_eq!(
         setting(read, "max_rows_in_set"),
-        Some(&SettingValue::Int(250_000))
+        Some(&SettingValue::Int(500_000))
     );
     assert_spills(read);
 }
