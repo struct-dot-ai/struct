@@ -205,6 +205,34 @@ See the test `tracer.startSpan throws — falls through to the original (no span
 
 Verified by: [openai.test.ts](../../sdks/node/test/fault-isolation/openai.test.ts)
 
+Give the AI package every argument the app gave, and no others.
+
+See the test `LangChain's fromAsyncGenerator() passes on every argument`.
+
+Verified by: [call-arguments.test.ts](../../sdks/node/test/integrations/call-arguments.test.ts)
+
+When Struct follows a stream, the app gets a stand-in for the reader its AI package made. It inherits
+from that reader, so an app that has read part of a stream by hand can still loop over the rest. If
+the reader gives another one for that, it gets a stand-in too. Put nothing on the package's reader,
+which may be frozen or serve several calls. LangChain's stream is the exception. It is its own
+reader, and its native methods refuse a stand-in, so Struct's methods go on the stream itself. A
+method that can't be replaced there doesn't stop Struct from following the others.
+
+An AI package may return one stream for several calls. Keep one Struct function in place of each
+method, however many calls there are. A call joins it, and leaves when its record or the stream has
+ended, or when Struct can't follow what the app opened. If LangChain hasn't reported the end of a run
+by then, the call leaves once it has. So a finished call isn't kept.
+
+Reads run in the context of the newest call. If another tracer wrapped those methods between two
+calls, its wrappers stay in use, and reads run in the context of the older call. When two calls read
+one LangChain stream at the same time, nobody can tell whose read it is, so its end ends both. What
+Anthropic's `messages.stream()` returns can be read only once, so it isn't covered.
+
+See the tests `reads one piece by hand and loops over the rest` and
+`each read has its own call's context, and finished calls are freed`.
+
+Verified by: [stream-reader.test.ts](../../sdks/node/test/integrations/stream-reader.test.ts)
+
 ## SDK-TS-17 — A swallowed fault warns once per site, then logs at debug
 
 Warn on the first contained telemetry failure at each site and use debug thereafter. Repeated faults
@@ -252,7 +280,14 @@ that answered. Add up every `message` and `fallback_message` entry in `usage.ite
 under the name of the model that answered. Report thinking tokens as a subcount of the output when
 there are any. The counts are the same through LangChain.
 
-See the test `adds up every attempt when a fallback model answers`.
+An answer that LangChain reuses from its own cache used no tokens, but it still carries the Anthropic
+usage of the first call. When LangChain reports 0 input and 0 output tokens, ignore that usage. Tokens
+from Anthropic's own prompt cache are different: they belong to a call that the model answers, and
+still count as input. `@langchain/core` before 0.3.33 repeats the first call's counts for a reused
+answer, and so does Struct.
+
+See `adds up every attempt when a fallback model answers` and
+`records no tokens for an answer with %s that LangChain had stored`.
 
 Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
 

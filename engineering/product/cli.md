@@ -92,6 +92,18 @@ server's field through and add none of its own.
 
 Verified by: [expectations beside status and health](../../cli/tests/observations.test.mjs#verify%20reads%20live%20delivery,%20artifact%20readiness,%20metricsSeen,%20health%20issues,%20truncation,%20and%20observability%20gating)
 
+## CLI-74 — Say what removing a connection does to its credential
+
+Before removing an Azure, Google Cloud or Kubernetes connection without `--yes`, say that
+Struct deletes its stored copy of the credential unless another connection uses it, that
+older unlinked connections may leave stored credentials behind, and that access at the
+provider must be revoked there.
+
+See `remove needs --yes without a terminal and reports a typed refusal` and
+`connections remove confirmation describes exclusive credential deletion for azure, gcloud, and kubernetes`.
+
+Verified by: [removal warnings](../../cli/tests/connections.test.mjs)
+
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
 Both modes offer doctor, telemetry, monitors, notification groups, keys, Observations, docs and
