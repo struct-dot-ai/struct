@@ -50,7 +50,7 @@ use struct_api::observations::model::ObservationActor;
 use struct_api::observations::preview::PreviewAttemptHook;
 use struct_api::observations::publication::Publisher;
 use struct_api::observations::request::{create_draft, CreateDraftRequest};
-use struct_api::observations::restriction::DraftReview;
+use struct_api::observations::restriction::{DraftReview, Restriction};
 use struct_api::observations::runtime::{ClientRule, PrivateBuildRule};
 use struct_api::observations::store::DraftAdmission;
 use struct_api::observations::{Failure, Observations, ObservationsConfig};
@@ -1653,15 +1653,20 @@ fn mcp_client(key_rules: bool) -> Publisher {
 
 /// The ID of a draft the key `publisher` created for Ada's review, from `body`.
 async fn reviewed(observations: &Observations, body: Value) -> String {
+    reviewed_by(observations, &ObservationActor::key("publisher"), body).await
+}
+
+/// The ID of a draft `creator` created for Ada's review, from `body`.
+async fn reviewed_by(
+    observations: &Observations,
+    creator: &ObservationActor,
+    body: Value,
+) -> String {
     let review = DraftReview {
         requester: Some("ada".into()),
     };
     observations
-        .create_reviewed_draft(
-            &ObservationActor::key("publisher"),
-            &draft_request(&body),
-            &review,
-        )
+        .create_reviewed_draft(creator, &draft_request(&body), &review)
         .await
         .unwrap()
         .id
@@ -1774,5 +1779,126 @@ async fn an_mcp_client_publishes_a_reviewed_draft_once_while_the_review_and_its_
         .await
         .unwrap();
     assert_eq!(receipt.publication_revision, 3);
+    db.finish().await;
+}
+
+/// An MCP client restricted to its own additions publishes its own draft created for a review once:
+/// one publication and one outbox entry, and a retry answers the same receipt. The review opens
+/// nothing else to it: a draft another actor created, published or not, an overlay's, one that
+/// carries a dependency or an expiry, and one that does more than add are each refused 403
+/// `agent_additions_only`, and one that adds back what a publication removed 409
+/// `observation_removed`. A refusal writes nothing.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn an_mcp_client_restricted_to_its_own_additions_publishes_only_its_own_reviewed_additions() {
+    let db = Database::create("obs_mcp_additions").await;
+    sqlx::query("INSERT INTO elsewhere.publishers VALUES ('mcp-ada', true)")
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let observations = db.observations(Arc::new(Elsewhere::default()));
+    let restricted = Publisher {
+        restriction: Some(Restriction::OwnAdditions),
+        ..mcp_client(false)
+    };
+    let own = &restricted.actor;
+    let only = |reason: &str| {
+        (
+            403,
+            "agent_additions_only".to_owned(),
+            format!("Struct's agents can only add new baseline observations: {reason}."),
+        )
+    };
+    let refused = async |draft: &str| {
+        let error = refusal(observations.publish(&restricted, draft).await);
+        (error.status.as_u16(), error.code, error.message)
+    };
+
+    let draft = reviewed_by(&observations, own, adding("checkout", 0, "job.done")).await;
+    let before = db.written().await;
+    let receipt = observations.publish(&restricted, &draft).await.unwrap();
+    assert_eq!(receipt.published_by.as_ref(), Some(own));
+    let published = db.written().await;
+    assert_eq!(
+        (published.publications, published.outbox),
+        (before.publications + 1, before.outbox + 1)
+    );
+    let again = observations.publish(&restricted, &draft).await;
+    assert_eq!(again.unwrap(), receipt);
+    assert_eq!(db.written().await, published);
+
+    let keyed = reviewed(&observations, adding("checkout", 1, "job.keyed")).await;
+    let not_its_own = only("the draft was not created by this agent");
+    assert_eq!(refused(&keyed).await, not_its_own);
+    assert_eq!(db.written().await, published);
+    observations
+        .publish(&mcp_client(false), &keyed)
+        .await
+        .unwrap();
+    let landed = db.written().await;
+    assert_eq!(refused(&keyed).await, not_its_own);
+
+    let mut overlay = adding("checkout", 0, "job.tried");
+    overlay["target"] = json!({"kind": "overlay", "id": "try-1"});
+    overlay["completion"] = json!({"expiresAfterSeconds": 3600});
+    let overlay = reviewed_by(&observations, own, overlay).await;
+    let mut stop = adding("checkout", 2, "job.done");
+    stop.as_object_mut().unwrap().remove("document");
+    stop["operations"] = json!([{"kind": "stopObservation", "observationId": "job.done"}]);
+    let stop = reviewed_by(&observations, own, stop).await;
+    // No request makes these two; another writer of the store may.
+    let depends = reviewed_by(&observations, own, adding("checkout", 2, "job.depends")).await;
+    sqlx::query("UPDATE struct.observation_drafts SET dependencies = $2 WHERE id = $1")
+        .bind(&depends)
+        .bind(json!([{"observationId": "job.done", "baselineRevision": 1}]))
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let expires = reviewed_by(&observations, own, adding("checkout", 2, "job.expires")).await;
+    sqlx::query("UPDATE struct.observation_drafts SET completion = $2 WHERE id = $1")
+        .bind(&expires)
+        .bind(json!({"expiresAfterSeconds": 3600}))
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    for (draft, reason) in [
+        (&overlay, "the draft targets an overlay"),
+        (
+            &depends,
+            "the draft carries overlay dependencies or an expiry",
+        ),
+        (
+            &expires,
+            "the draft carries overlay dependencies or an expiry",
+        ),
+        (
+            &stop,
+            "the draft does something other than add new observations",
+        ),
+    ] {
+        assert_eq!(refused(draft).await, only(reason));
+    }
+    assert_eq!(db.written().await, landed);
+
+    let mut remove = adding("checkout", 2, "job.keyed");
+    remove.as_object_mut().unwrap().remove("document");
+    remove["operations"] = json!([{"kind": "removeObservation", "observationId": "job.keyed"}]);
+    let remove = observations
+        .create_draft(&ObservationActor::key("publisher"), &draft_request(&remove))
+        .await
+        .unwrap();
+    observations
+        .publish(&publisher("publisher"), &remove.id)
+        .await
+        .unwrap();
+    let removed = db.written().await;
+    let back = reviewed_by(&observations, own, adding("checkout", 3, "job.keyed")).await;
+    let (status, code, _) = refused(&back).await;
+    assert_eq!((status, code.as_str()), (409, "observation_removed"));
+    assert_eq!(db.written().await, removed);
+
+    let next = reviewed_by(&observations, own, adding("checkout", 3, "job.next")).await;
+    let receipt = observations.publish(&restricted, &next).await.unwrap();
+    assert_eq!(receipt.publication_revision, 4);
     db.finish().await;
 }

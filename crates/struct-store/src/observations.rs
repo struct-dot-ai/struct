@@ -92,8 +92,10 @@ pub trait Surroundings: Send + Sync + 'static {
 
     /// Whether a draft is admitted ([`ObservationTx::draft_admission`]), asked first in the
     /// transaction that writes its scope. A lock taken here holds until that transaction ends,
-    /// which for [`DraftAdmission::Locked`] also writes the draft. The installation's tables check
-    /// nothing again: [`DraftAdmission::Ordinary`].
+    /// which for [`DraftAdmission::Locked`] also writes the draft. An implementation that takes one
+    /// bounds its waits with timeouts of that transaction, since a draft's creation sets none. A
+    /// request dropped while a statement runs keeps its connection and the lock until the statement
+    /// ends. The installation's tables check nothing again: [`DraftAdmission::Ordinary`].
     async fn draft_admission(&self, _tx: &mut PgConnection) -> sqlx::Result<DraftAdmission> {
         Ok(DraftAdmission::Ordinary)
     }
