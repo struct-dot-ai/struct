@@ -92,6 +92,11 @@ admin role sees an existing monitor's form read only, saying `You can see monito
 them.`, and the form reads no presets or notification groups for them; the new monitor form says
 `Only an admin can set up monitors.`
 
+Observation history and **Added by** name the person who made a change and how (`Ada Example via
+web`), with names from `GET /api/members`, which any signed-in person may read, and only when a
+person is there to name. Someone who gave no name, or whose name can't be read, shows as
+`Workspace member`, never by email.
+
 See [ObservationsPage.test.tsx](../../web/app/src/observations/ObservationsPage.test.tsx) for the
 Observation pages.
 
