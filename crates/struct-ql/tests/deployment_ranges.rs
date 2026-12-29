@@ -4,7 +4,10 @@
 //! installation's words. A caller that looks deployments up gets the same answers in its own words;
 //! one that doesn't is refused.
 
+use std::collections::BTreeSet;
+
 use serde_json::{json, Value};
+use struct_ql::contract::{QueryDoc, Signal};
 use struct_ql::dashboards::variables::{
     bind_query_variables, bind_query_variables_with, BindError, Scalar, Selection, SelectionValue,
 };
@@ -13,6 +16,7 @@ use struct_ql::model_errors::{query_doc_errors, query_doc_errors_with, Loc};
 use struct_ql::scope::Words;
 use struct_ql::validate::{
     catalog_lookups, catalog_lookups_with, validate_condition, validate_condition_with, Document,
+    LookupKind, NameLookup,
 };
 use struct_ql::{Json, TextParser};
 
@@ -110,6 +114,61 @@ fn a_caller_with_a_lookup_checks_each_range_as_the_hosted_api_does() {
         }
     }
     assert_eq!(valid, 6);
+}
+
+#[test]
+fn a_caller_with_a_lookup_learns_the_custom_names_beside_the_range() {
+    let parser = TextParser::shared();
+    let mut document = document(&json!({
+        "deployment": {"repository": "acme/checkout", "environment": "production"},
+        "after": "30m"
+    }));
+    document["queries"][0]["filter"] =
+        json!("service.name = 'checkout' AND order.region = 'eu' AND resource.team = 'payments'");
+    let name = |kind, key: &str| NameLookup {
+        signal: Signal::Logs,
+        kind,
+        keys: vec![key.to_owned()],
+    };
+    let expected = BTreeSet::from([
+        name(LookupKind::Attribute, "order.region"),
+        name(LookupKind::Resource, "team"),
+    ]);
+    let asked = catalog_lookups_with(&read(&document), &*parser, Some(&Words::installation()));
+    assert_eq!(asked.unwrap(), expected);
+    // The names a range without a deployment asks about.
+    document["range"] = json!({"last": "30m"});
+    let asked = catalog_lookups(&read(&document), &*parser);
+    assert_eq!(asked.unwrap(), expected);
+}
+
+#[test]
+fn a_document_read_directly_takes_no_environment_with_whitespace_at_its_ends() {
+    let environment = |text: &str| {
+        let range = json!({"deployment": {"repository": "acme/checkout", "environment": text}, "after": "30m"});
+        QueryDoc::from_json(&unbound(&range))
+            .map(|query| query.range.deployment.unwrap().environment.unwrap())
+    };
+    // Python's `str.strip` drops U+001C to U+001F, which Rust's `trim` keeps.
+    for (text, shown) in [
+        ("production\u{1f}", r"'production\x1f'"),
+        ("\u{1c}production", r"'\x1cproduction'"),
+        ("production ", "'production '"),
+        ("\u{a0}production", r"'\xa0production'"),
+    ] {
+        let refused = environment(text).unwrap_err();
+        assert_eq!(refused.path, "range.deployment.environment", "{text:?}");
+        assert_eq!(
+            refused.problem,
+            format!(
+                "`environment` {shown} has leading or trailing whitespace; \
+                 write the environment as deployments record it, e.g. \"production\""
+            )
+        );
+    }
+    for text in ["production", "Production EU", "eu\u{1f}west"] {
+        assert_eq!(environment(text).unwrap(), text);
+    }
 }
 
 #[test]
