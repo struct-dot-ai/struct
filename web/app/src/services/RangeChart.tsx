@@ -3,23 +3,28 @@ import { Sparkline } from 'struct-web-ui';
 import type { ChartPlotProps } from 'struct-web-ui/charts/PlotContext';
 import { chartProfile, withPlotTooltips } from 'struct-web-ui/redesign/chartProfile';
 import {
+  chartOwnWidth,
+  clickedSample,
   drawnSvgSize,
   drewZeroSize,
   followColumn,
   hasPlotMarks,
+  isMultiPanelChart,
   reservedHeight,
   useChartMode,
   usePlotFrame,
   usePlotLegend,
+  usePlotSize,
   usePlotState,
-  withFallbackSize,
 } from 'struct-web-ui/redesign/plot';
 import { RangeChart as Chart, type RangeChartProps } from 'struct-web-ui/redesign/RangeChart';
 import { DEFAULT_RANGE_HEIGHT } from 'struct-web-ui/redesign/rangeChartSpec';
 
 /**
- * Draws a Vega-Lite spec in the app's chart profile. A click on a mark with data calls
- * `onPointClick`; a spec that fails to draw shows `errorFallback`, else a short note.
+ * Draws a Vega-Lite spec in the app's chart profile, as wide as the column it sits in up to the
+ * chart's own width (see `plotSize`). A chart that can't fit scrolls sideways. A click on a mark
+ * with data calls `onPointClick`; a spec that fails to draw shows `errorFallback`, else a short
+ * note.
  */
 export function Plot({
   spec,
@@ -41,16 +46,18 @@ export function Plot({
     renderError,
     setRenderError,
   } = usePlotState(spec);
-  const { sizing, fitLegend } = usePlotLegend(content, specKey, column);
+  const fallback = problem === 'zeroSize';
+  const { sized, legendWidth, keepsWidth, fitPlot } = usePlotSize(
+    content,
+    specKey,
+    column,
+    fallback
+  );
+  const { sizing, fitLegend } = usePlotLegend(content, specKey, column, legendWidth);
   const config = useMemo(() => {
     const theme = withPlotTooltips(chartProfile(mode));
     return { ...theme, legend: { ...theme.legend, ...sizing } };
   }, [mode, sizing]);
-  const fallback = problem === 'zeroSize';
-  const sized = useMemo(
-    () => (fallback ? withFallbackSize(content) : content),
-    [content, fallback]
-  );
   const visible = renderError === null && problem !== 'empty';
   const { wrapper, ready, key, currentView, onDraw, plot } = usePlotFrame({
     spec: sized,
@@ -66,12 +73,20 @@ export function Plot({
     if (!currentView) return;
     if (!hasPlotMarks(currentView)) {
       setDrawn({ specKey, problem: 'empty' });
-    } else if (!fallback && drewZeroSize(currentView)) {
-      setDrawn({ specKey, problem: 'zeroSize' });
-    } else {
-      fitLegend(currentView, drawnSvgSize(currentView).width);
+      return;
     }
-  }, [currentView, fallback, fitLegend, setDrawn, specKey]);
+    const { width } = drawnSvgSize(currentView);
+    const legendEnd = keepsWidth ? Math.min(width, chartOwnWidth(currentView)) : width;
+    if (!fallback) {
+      if (keepsWidth && fitLegend(currentView, legendEnd)) return;
+      if (fitPlot(currentView)) return;
+      if (drewZeroSize(currentView, isMultiPanelChart(content))) {
+        setDrawn({ specKey, problem: 'zeroSize' });
+        return;
+      }
+    }
+    fitLegend(currentView, legendEnd);
+  }, [content, currentView, fallback, fitLegend, fitPlot, keepsWidth, setDrawn, specKey]);
 
   useLayoutEffect(() => {
     const box = node.current;
@@ -91,10 +106,10 @@ export function Plot({
       }
       dispose = () => result.finalize();
       if (onPointClick) {
-        result.view.addEventListener('click', (_event, item) => {
-          const datum: unknown = item && 'datum' in item ? item.datum : undefined;
-          if (typeof datum === 'object' && datum !== null) {
-            onPointClick(datum as Record<string, unknown>);
+        result.view.addEventListener('click', (event, item) => {
+          const datum = clickedSample(result.view, event, item);
+          if (datum) {
+            onPointClick(datum);
           }
         });
       }
