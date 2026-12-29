@@ -996,8 +996,13 @@ async fn publication_counts_the_captured_fields_of_every_event_and_span_output()
 }
 
 impl Server {
-    /// Draft and publish operations on checkout in production: the answer to the publication.
-    async fn change(&self, target: Value, expected: i64, operations: Value) -> (u16, Value) {
+    /// The administrator's POST.
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        self.json("POST", path, &self.admin, Some(body)).await
+    }
+
+    /// Draft operations on checkout in production.
+    async fn draft(&self, target: Value, expected: i64, operations: Value) -> Value {
         let mut body = json!({"serviceName": "checkout", "environment": "production",
             "target": target, "expectedTargetRevision": expected, "operations": operations});
         if operations[0]["kind"] == "addObservation" {
@@ -1006,10 +1011,14 @@ impl Server {
         if target["kind"] == "overlay" && expected == 0 {
             body["completion"] = json!({"expiresAfterSeconds": 600});
         }
-        let (status, draft) = self
-            .json("POST", "/api/observations/drafts", &self.admin, Some(body))
-            .await;
+        let (status, draft) = self.post("/api/observations/drafts", body).await;
         assert_eq!(status, 201, "{draft}");
+        draft
+    }
+
+    /// Draft and publish them: the answer to the publication.
+    async fn change(&self, target: Value, expected: i64, operations: Value) -> (u16, Value) {
+        let draft = self.draft(target, expected, operations).await;
         self.publish(&draft).await
     }
 
@@ -1072,14 +1081,8 @@ async fn an_archived_scope_leaves_the_list_and_its_sdk_reads_on_until_a_publicat
     let history_path = format!("/api/observations/history?scopeId={scope}");
     let pair = "service=checkout&environment=production";
     let config_path = format!("/api/observations/runtime/config?{pair}");
-    let (_, key) = server
-        .json(
-            "POST",
-            "/api/ingest-keys/",
-            &server.admin,
-            Some(json!({"name": "sdk"})),
-        )
-        .await;
+    let sdk = json!({"name": "sdk"});
+    let (_, key) = server.post("/api/ingest-keys/", sdk).await;
     let ingest = key["token"].as_str().unwrap();
     let (status, _, headers) = server
         .call("GET", &config_path, ingest, None, &CLIENT)
@@ -1088,17 +1091,7 @@ async fn an_archived_scope_leaves_the_list_and_its_sdk_reads_on_until_a_publicat
     let before = server.read(&scope_path).await;
     let history = server.read(&history_path).await;
     let packaged = server.package().await;
-    let (_, waiting) = server
-        .json(
-            "POST",
-            "/api/observations/drafts",
-            &server.admin,
-            Some(
-                json!({"serviceName": "checkout", "environment": "production", "target": baseline(),
-                "expectedTargetRevision": 3, "document": DOCUMENT, "operations": add()}),
-            ),
-        )
-        .await;
+    let waiting = server.draft(baseline(), 3, add()).await;
 
     // Only the head and version the scope has now archive it.
     let conflict = (409, "scope_archive_conflict".to_owned());
@@ -1156,64 +1149,69 @@ async fn an_archived_scope_leaves_the_list_and_its_sdk_reads_on_until_a_publicat
 
 #[tokio::test]
 async fn a_live_overlay_keeps_an_empty_scope_from_being_archived_until_it_ends_or_expires() {
-    let clock = Arc::new(FixedClock::new("2026-12-20T09:00:00Z".parse().unwrap()));
-    let server = Server::start_with(clock.clone()).await;
-    let overlay = |id: &str| json!({"kind": "overlay", "id": id});
-    let add = |id: &str| json!([{"kind": "addObservation", "observationId": id}]);
-    let (status, receipt) = server.change(overlay("try-1"), 0, add("job.done")).await;
-    assert_eq!(status, 200, "{receipt}");
-    let scope = receipt["scopeId"].as_str().unwrap().to_owned();
-    server.build().await;
-    let live = (409, "scope_has_live_overlays".to_owned());
-    assert_eq!(refusal(server.archive(&scope, 1, 0).await), live);
-    let end = json!([{"kind": "endOverlay"}]);
-    let (status, ended) = server.change(overlay("try-1"), 1, end).await;
-    assert_eq!(status, 200, "{ended}");
-    server.build().await;
-    assert_eq!(server.archive(&scope, 2, 0).await.0, 200);
+    for preview in [false, true] {
+        let clock = Arc::new(FixedClock::new("2026-12-20T09:00:00Z".parse().unwrap()));
+        let server = Server::start_with(clock.clone()).await;
+        let overlay = |id: &str| json!({"kind": "overlay", "id": id});
+        // Start one for ten minutes. A preview is an overlay the server names.
+        let start = async |id: &str| {
+            let add = json!([{"kind": "addObservation", "observationId": "job.done"}]);
+            let (status, started) = if preview {
+                let draft = server.draft(json!({"kind": "baseline"}), 0, add).await;
+                let draft = draft["id"].as_str().unwrap();
+                let path = format!("/api/observations/drafts/{draft}/preview");
+                server.post(&path, json!({"durationSeconds": 600})).await
+            } else {
+                server.change(overlay(id), 0, add).await
+            };
+            assert_eq!(status, 200, "{started}");
+            started
+        };
+        let live = (409, "scope_has_live_overlays".to_owned());
+        let not_ready = (409, "scope_empty_config_not_ready".to_owned());
+        let started = start("try-1").await;
+        let scope = started["scopeId"].as_str().unwrap();
+        assert_eq!(refusal(server.archive(scope, 1, 0).await), live);
+        let (status, ended) = if preview {
+            let started = started["previewId"].as_str().unwrap();
+            let path = format!("/api/observations/previews/{started}/stop");
+            server.json("POST", &path, &server.admin, None).await
+        } else {
+            let end = json!([{"kind": "endOverlay"}]);
+            server.change(overlay("try-1"), 1, end).await
+        };
+        assert_eq!(status, 200, "{ended}");
+        assert_eq!(refusal(server.archive(scope, 2, 0).await), not_ready);
+        server.build().await;
+        assert_eq!(server.archive(scope, 2, 0).await.0, 200);
 
-    // The next overlay reopens the scope, which can be archived again once it has expired.
-    let (status, receipt) = server.change(overlay("try-2"), 0, add("job.done")).await;
-    assert_eq!(status, 200, "{receipt}");
-    server.build().await;
-    assert_eq!(refusal(server.archive(&scope, 3, 2).await), live);
-    clock.advance(chrono::Duration::seconds(601));
-    let (status, archived) = server.archive(&scope, 3, 2).await;
-    assert_eq!((status, &archived["archiveVersion"]), (200, &json!(3)));
+        // The next one reopens the scope, which can be archived again the moment it has expired.
+        start("try-2").await;
+        clock.advance(chrono::Duration::seconds(599));
+        assert_eq!(refusal(server.archive(scope, 3, 2).await), live);
+        clock.advance(chrono::Duration::seconds(1));
+        assert_eq!(refusal(server.archive(scope, 3, 2).await), not_ready);
+        server.build().await;
+        let (status, archived) = server.archive(scope, 3, 2).await;
+        assert_eq!((status, &archived["archiveVersion"]), (200, &json!(3)));
+    }
 }
 
 #[tokio::test]
 async fn an_archive_takes_the_administrator_key_and_the_scope_as_it_was_read() {
     let server = Server::start().await;
-    let draft = json!({"serviceName": "checkout", "environment": "production",
-        "target": {"kind": "baseline"}, "expectedTargetRevision": 0, "document": DOCUMENT,
-        "operations": [{"kind": "addObservation", "observationId": "job.done"}]});
-    let (_, draft) = server
-        .json(
-            "POST",
-            "/api/observations/drafts",
-            &server.admin,
-            Some(draft),
-        )
-        .await;
+    let add = json!([{"kind": "addObservation", "observationId": "job.done"}]);
+    let draft = server.draft(json!({"kind": "baseline"}), 0, add).await;
     let scope = draft["scopeId"].as_str().unwrap();
     let path = format!("/api/observations/scopes/{scope}/archive");
     let seen = json!({"expectedHeadRevision": 0, "expectedArchiveVersion": 0});
-    for (at, body) in [
-        (
-            "/api/api-keys/",
-            json!({"name": "ci", "scopes": ["observations:publish"]}),
-        ),
-        ("/api/ingest-keys/", json!({"name": "sdk"})),
-    ] {
-        let (_, key) = server.json("POST", at, &server.admin, Some(body)).await;
+    let ci = json!({"name": "ci", "scopes": ["observations:publish"]});
+    let sdk = json!({"name": "sdk"});
+    for (at, body) in [("/api/api-keys/", ci), ("/api/ingest-keys/", sdk)] {
+        let (_, key) = server.post(at, body).await;
         let key = key["token"].as_str().unwrap();
-        let (status, body) = server.json("PUT", &path, key, Some(seen.clone())).await;
-        assert_eq!(
-            (status, body),
-            (401, json!({"detail": "Unauthorized"})),
-            "{at}"
-        );
+        let answer = server.json("PUT", &path, key, Some(seen.clone())).await;
+        assert_eq!(answer, (401, json!({"detail": "Unauthorized"})), "{at}");
     }
     let unknown = server.archive("nope", 0, 0).await;
     assert_eq!(refusal(unknown), (404, "scope_not_found".to_owned()));
@@ -1222,22 +1220,14 @@ async fn an_archive_takes_the_administrator_key_and_the_scope_as_it_was_read() {
     let bad = "/api/observations/scopes/no%20scope/archive";
     let numbers = json!({"expectedHeadRevision": -1, "expectedArchiveVersion": "x"});
     let (status, body) = server.json("PUT", bad, &server.admin, Some(numbers)).await;
-    let at = |index: usize| {
-        (
-            body["detail"][index]["loc"][1].clone(),
-            body["detail"][index]["type"].clone(),
-        )
-    };
-    assert_eq!(status, 422, "{body}");
-    assert_eq!(at(0), (json!("scope_id"), json!("string_pattern_mismatch")));
-    assert_eq!(
-        at(1),
-        (json!("expectedHeadRevision"), json!("greater_than_equal"))
-    );
-    assert_eq!(
-        at(2),
-        (json!("expectedArchiveVersion"), json!("int_parsing"))
-    );
+    let problems = body["detail"].as_array().unwrap().iter();
+    let problems = problems.map(|at| json!([at["loc"][1], at["type"]]));
+    let expected = json!([
+        ["scope_id", "string_pattern_mismatch"],
+        ["expectedHeadRevision", "greater_than_equal"],
+        ["expectedArchiveVersion", "int_parsing"]
+    ]);
+    assert_eq!((status, problems.collect::<Value>()), (422, expected));
     assert!(body["detail"][0].get("input").is_none(), "{body}");
     for body in [
         None,

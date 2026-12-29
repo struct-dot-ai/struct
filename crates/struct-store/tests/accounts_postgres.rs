@@ -769,22 +769,14 @@ async fn racing_setups_make_one_admin_and_racing_demotions_leave_one() {
 async fn only_a_live_session_of_a_person_who_is_still_an_admin_administers() {
     let db = TestDb::create("accounts_administers").await;
     let store = db.store();
-    for (id, email) in [("u1", "ada@example.com"), ("u2", "grace@example.com")] {
-        let person = user(id, email, Role::Admin);
-        if id == "u1" {
-            store.insert_first_user(person).await.unwrap();
-            continue;
-        }
-        sqlx::query(
-            "INSERT INTO struct.accounts (id, email, role, password_hash, created_by) \
-             VALUES ($1, $2, 'admin', 'x', 'invitation')",
-        )
-        .bind(id)
-        .bind(email)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    }
+    sqlx::query(
+        "INSERT INTO struct.accounts (id, email, role, password_hash, created_by) VALUES \
+         ('u1', 'ada@example.com', 'admin', 'x', 'setup'), \
+         ('u2', 'grace@example.com', 'admin', 'x', 'invitation')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     for (id, person) in [("ses_ada", "u1"), ("ses_grace", "u2")] {
         store.insert_session(session(id, person, 0)).await.unwrap();
     }

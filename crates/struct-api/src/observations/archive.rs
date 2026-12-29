@@ -4,6 +4,8 @@
 //! configuration, so SDKs go on reading what they read before. It takes a publication's slot and
 //! the scope's lock, so of an archive and a publication that meet, the second sees the first.
 
+use tracing::Instrument;
+
 use super::error::{scope_not_found, Failure, ObservationError};
 use super::model::{ObservationActor, ObservationScope, ScopeRow};
 use super::publication::Publisher;
@@ -61,7 +63,7 @@ impl Observations {
         request: &ArchiveScopeRequest,
     ) -> Result<ObservationScope, Failure> {
         let slot = self.publications.clone().acquire_owned();
-        let Ok(Ok(_slot)) = tokio::time::timeout(self.config.publication_wait, slot).await else {
+        let Ok(Ok(slot)) = tokio::time::timeout(self.config.publication_wait, slot).await else {
             return Err(busy().into());
         };
         let mut tx = self.store.begin().await.map_err(store_failure)?;
@@ -131,8 +133,16 @@ impl Observations {
             .archive_scope(&scope.id, state.now)
             .await
             .map_err(store_failure)?;
-        tx.commit().await.map_err(store_failure)?;
-        record_scope_archive(&archived, &caller.actor);
-        Ok(ObservationScope::view(&archived))
+        // A caller who leaves now can't stop the commit, so nor can they stop its audit record.
+        let actor = caller.actor.clone();
+        let commit = async move {
+            let _slot = slot;
+            tx.commit().await.map_err(store_failure)?;
+            record_scope_archive(&archived, &actor);
+            Ok(ObservationScope::view(&archived))
+        };
+        tokio::spawn(commit.in_current_span())
+            .await
+            .unwrap_or_else(|error| Err(store_failure(StoreError::Failed(error.to_string()))))
     }
 }
