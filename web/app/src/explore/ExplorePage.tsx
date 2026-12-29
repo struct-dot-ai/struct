@@ -19,7 +19,7 @@ import {
 import { ServerDashboards } from '../dashboards/DashboardsPage';
 import { Plot } from '../services/RangeChart';
 import { useSession } from '../session';
-import { exploreApi, exploreTransport } from './api';
+import { exploreApi, exploreSavedQueries, exploreTransport } from './api';
 
 /** Create monitor on a chart is offered to a person with the admin role. */
 function AdminPermission({ children }: { children: (canConfigure: boolean) => ReactNode }) {
@@ -37,8 +37,8 @@ function ExplorePlot(props: ExplorePlotProps) {
 
 /**
  * `/explore`: the Logs, Traces and Metrics tabs over the server's telemetry, on the document in
- * the link (`?q=`), or a tab's new query, with Add to dashboard, and Update panel when a
- * dashboard opened it. A new link opens a new Explore.
+ * the link (`?q=`), or a tab's new query, with saved queries, Add to dashboard, and Update panel
+ * when a dashboard opened it. A new link opens a new Explore.
  */
 export function ExplorePage() {
   const { csrf, signal } = useSession();
@@ -47,6 +47,7 @@ export function ExplorePage() {
     () => ({
       read: exploreTransport(signal),
       api: exploreApi(csrf),
+      savedQueries: exploreSavedQueries(csrf),
       Plot: ExplorePlot,
       MonitorPermission: AdminPermission,
       newMonitorHref: (params) => `/monitors/new?${new URLSearchParams(params)}`,
