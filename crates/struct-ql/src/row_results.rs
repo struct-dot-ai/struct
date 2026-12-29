@@ -333,19 +333,34 @@ pub(crate) fn matched_trace_spans(
     let (ids, raw, typed) = trace_sources(runner, q, span, params)?;
     let mut spans = vec![format!("{raw} AND TraceId IN ({ids})")];
     if let Some(typed) = typed {
-        spans.push(typed.bind(
-            &format!(
-                "SELECT {SUMMARY_COLUMNS} FROM {} WHERE TraceId IN ({ids})",
-                TypedRead::RELATION
-            ),
-            params,
-        )?);
+        spans.push(format!(
+            "{} WHERE TraceId IN ({ids})",
+            every_typed_span(&typed, "", params)?
+        ));
     }
     Ok(spans.join(" UNION ALL "))
 }
 
+/// The summary columns, then `more`, of every span of `typed`. It is bound on its own: a filter in
+/// the same text would join the catalogs the filter reads, which leaves out a span whose row there
+/// is missing.
+fn every_typed_span(typed: &TypedRead, more: &str, params: &Params) -> Result<String, Fail> {
+    typed.bind(
+        &format!(
+            "SELECT {SUMMARY_COLUMNS}{more} FROM {}",
+            TypedRead::RELATION
+        ),
+        params,
+    )
+}
+
+/// `results._MATCHED`: the traces of [`every_trace_span`] with a span that matches the filter.
+pub(crate) const MATCHED: &str = " HAVING max(hit) = 1 AND min(ts) < 9223372036854775807";
+
 /// `results._every_trace_span`: every span in `span`, from both sources; for a query with a filter,
-/// each with `hit`: 1 where `q` matches the span, else 0.
+/// each with `hit`: 1 where `q` matches the span, else 0. A typed filter that reads a catalog or a
+/// span's updates only sees the spans that have theirs, so it is read apart from the spans: a row of
+/// `hit` 1 for each match, with times that change no trace's.
 pub(crate) fn every_trace_span(
     runner: &Runner,
     q: &Query,
@@ -354,31 +369,47 @@ pub(crate) fn every_trace_span(
 ) -> Result<String, Fail> {
     let typed = all_typed_spans(runner, span)?;
     runner.with_request(q, span, |request| {
-        let columns = |side: Option<&TypedRead>| -> Result<String, Fail> {
-            if q.filter.is_none() {
-                return Ok(SUMMARY_COLUMNS.to_string());
+        let matches = |side: Option<&TypedRead>, params: &Params| -> Result<String, Fail> {
+            Ok(source_where(request, params, side, false)?.join(" AND "))
+        };
+        let hit = |side: Option<&TypedRead>| -> Result<String, Fail> {
+            match q.filter {
+                Some(_) => Ok(format!(", if({}, 1, 0) AS hit", matches(side, params)?)),
+                None => Ok(String::new()),
             }
-            // a name the filter requires that no encoding has: none of the typed spans match
-            let hit = if side.is_some() && observation_side(request, params, None)?.is_none() {
-                "0".to_string()
-            } else {
-                source_where(request, params, side, false)?.join(" AND ")
-            };
-            Ok(format!("{SUMMARY_COLUMNS}, if({hit}, 1, 0) AS hit"))
         };
         let mut spans = format!(
-            "SELECT {} FROM traces WHERE {}",
-            columns(None)?,
+            "SELECT {SUMMARY_COLUMNS}{} FROM traces WHERE {}",
+            hit(None)?,
             span_where(params, &span, "Timestamp", None).join(" AND ")
         );
-        if let Some(typed) = &typed {
-            let sql = format!(
-                "SELECT {} FROM {}",
-                columns(Some(typed))?,
-                TypedRead::RELATION
-            );
-            spans.push_str(&format!(" UNION ALL {}", typed.bind(&sql, params)?));
+        let Some(typed) = &typed else {
+            return Ok(spans);
+        };
+        // where the filter requires a name that no encoding has, none of the typed spans match
+        let (mut of_typed, mut apart) = (", 0 AS hit".to_string(), String::new());
+        if let Some(matching) = observation_side(request, params, None)? {
+            let unsent = Params::new();
+            let asked = matches(Some(&matching), &unsent)?;
+            matching.bind(&asked, &unsent)?;
+            if matching.merges(&asked) || !matching.catalogs_joined().is_empty() {
+                let sql = format!(
+                    " UNION ALL SELECT TraceId AS trace, toInt64({}) AS ts, toInt64({}) AS finish, \
+                     0 AS root, '' AS name, '' AS service, 0 AS failed, 1 AS hit FROM {} WHERE {}",
+                    i64::MAX,
+                    i64::MIN,
+                    TypedRead::RELATION,
+                    matches(Some(&matching), params)?
+                );
+                apart = matching.bind(&sql, params)?;
+            } else {
+                of_typed = hit(Some(typed))?;
+            }
         }
+        spans.push_str(&format!(
+            " UNION ALL {}{apart}",
+            every_typed_span(typed, &of_typed, params)?
+        ));
         Ok(spans)
     })
 }

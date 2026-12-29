@@ -6,11 +6,13 @@ mod wide_support;
 
 use std::sync::Arc;
 
-use chrono::{DurationRound, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, SecondsFormat, TimeDelta, Utc};
 use serde_json::{json, Value};
 use struct_api::store::telemetry::encodings::StoredEncodings;
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
-use wide_support::{answer, catalog_row, connection, encoding_id};
+use struct_ql::scope::ReadScope;
+use struct_telemetry::ClickHouse;
+use wide_support::{answer, answer_from, catalog_row, connection, encoding_id, outcome_from};
 
 /// Each trace's one OpenTelemetry span. ClickHouse holds this many IDs in more than the query
 /// route's 500 MB.
@@ -139,4 +141,235 @@ async fn millions_of_traces_are_counted_exactly_within_the_memory_limit() {
         .execute(&format!("DROP DATABASE {db} SYNC"), &[])
         .await
         .unwrap();
+}
+
+/// The next test's traces. They start 15 ms apart from an hour before its range, none on the edge of
+/// an hour.
+const SPREAD: u64 = 960_000;
+const HOUR: i64 = 3_600_000;
+/// An Observation span starts this long after its trace's OpenTelemetry span, and takes `TYPED_MS`.
+const LATER: i64 = 90 * 60_000;
+const TYPED_MS: i64 = 1_000;
+
+/// Which spans a filter matches: OpenTelemetry's, and the Observation spans of trace `n`.
+type Matches = (bool, fn(u64) -> bool);
+
+/// The heatmap, in 4 buckets, of the traces with a matching span in `read`. A trace's duration covers
+/// each of its spans in `read`, whichever of them match. Times are milliseconds from `zero`, and each
+/// step is labelled `shift` after its own start.
+fn heatmap(
+    zero: DateTime<Utc>,
+    (otel, typed): Matches,
+    read: (i64, i64),
+    (step, text): (i64, &str),
+    shift: i64,
+) -> Value {
+    let traces: Vec<(i64, i64)> = (0..SPREAD)
+        .filter_map(|n| {
+            let first = n as i64 * 15 + 7 - HOUR;
+            let within: Vec<(i64, i64, bool)> = [
+                (first, first, otel),
+                (first + LATER, first + LATER + TYPED_MS, typed(n)),
+            ]
+            .into_iter()
+            .filter(|(at, ..)| read.0 < *at && *at < read.1)
+            .collect();
+            let start = within.iter().map(|s| s.0).min()?;
+            let finish = within.iter().map(|s| s.1).max()?;
+            let matched = within.iter().any(|s| s.2);
+            matched.then_some((start, finish - start))
+        })
+        .collect();
+    let shortest = traces.iter().map(|t| t.1).min().unwrap() as f64;
+    let longest = traces.iter().map(|t| t.1).max().unwrap() as f64;
+    let width = (longest - shortest) / 4.0;
+    let mut steps = vec![[0u64; 4]; ((read.1 - read.0) / step) as usize];
+    for (start, duration) in traces {
+        let bucket = (((duration as f64 - shortest) / width) as usize).min(3);
+        steps[((start - read.0) / step) as usize][bucket] += 1;
+    }
+    let buckets: Vec<Value> = (0..4)
+        .map(|i| {
+            let count: u64 = steps.iter().map(|counts| counts[i]).sum();
+            let lower = shortest + i as f64 * width;
+            json!({"lower": lower, "upper": lower + width, "count": count})
+        })
+        .collect();
+    let steps: Vec<Value> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, counts)| {
+            let at = zero + TimeDelta::milliseconds(read.0 + shift + i as i64 * step);
+            json!({"bucket": at.to_rfc3339_opts(SecondsFormat::Secs, true), "counts": counts})
+        })
+        .collect();
+    json!({"buckets": buckets, "step": text, "steps": steps})
+}
+
+/// Every trace has an OpenTelemetry span, and an Observation span `LATER` after it. Of every four
+/// Observation spans, one has no update, one has an update that is stored, one has a resource that
+/// isn't, and one has an update that isn't. A filter can't match what isn't stored, but the span
+/// still counts in its trace's duration.
+#[tokio::test]
+#[ignore]
+async fn a_filter_chooses_traces_and_never_changes_their_durations() {
+    let db = "struct_api_trace_distribution_filters";
+    let admin = clickhouse_support::fresh(&connection(), db, true).await;
+    let zero = Utc::now().duration_trunc(TimeDelta::hours(1)).unwrap() - TimeDelta::hours(5);
+    let start = zero.timestamp_millis() - HOUR + 7;
+    let (created, creator) = encoding_id(1);
+    let (updated, update) = encoding_id(2);
+    let typed_span = |number: u64, contribution: u64, outcome: &str, which: &str| {
+        format!(
+            "INSERT INTO {db}.observation_spans (ServiceName, EncodingId, BindingId, ResourceId, \
+             Contribution, Contributions, Timestamp, Duration, TraceId, SpanId, StatePack, Str1) \
+             SELECT 'typed', {number}, {number}, if(number % 4 = 2, 8, 7), {contribution}, \
+             if(number % 4 IN (1, 3), 2, 1), \
+             fromUnixTimestamp64Milli({start} + number * 15 + {LATER}, 'UTC'), {TYPED_MS} * 1000000, \
+             sipHash128(number), reinterpretAsFixedString(number + 1), 0, '{outcome}' \
+             FROM numbers({SPREAD}) WHERE {which}"
+        )
+    };
+    let update_row = catalog_row(update, &[("outcome".to_string(), "string")], -1);
+    for statement in [
+        format!(
+            "INSERT INTO {db}.observation_bindings SELECT id, id, 'request', '', 1, NULL, NULL, \
+             NULL, now() FROM (SELECT arrayJoin([{creator}, {update}]) AS id)"
+        ),
+        format!(
+            "INSERT INTO {db}.observation_resources VALUES \
+             (7, '', map('env', 'prod'), '', '', '', map(), now())"
+        ),
+        format!(
+            "INSERT INTO {db}.observation_encodings (EncodingId, SpanKind, SpanNameLiteral, \
+             SpanNameField, FieldNames, FieldSlots, StaticAttributes, LastSeen) VALUES {}, {}",
+            catalog_row(creator, &[("typed.key".to_string(), "string")], -1),
+            update_row.replace("'Internal'", "''")
+        ),
+        format!(
+            "INSERT INTO {db}.otel_traces (Timestamp, ServiceName, TraceId, SpanId, \
+             ResourceAttributes, SpanAttributes, Duration) \
+             SELECT fromUnixTimestamp64Milli({start} + number * 15, 'UTC'), 'otel', \
+             lower(hex(sipHash128(number))), toString(number), map('env', 'prod'), \
+             map('outcome', 'ok'), 0 FROM numbers({SPREAD})"
+        ),
+        typed_span(creator, 0, "", "1"),
+        typed_span(update, 1, "ok", "number % 4 = 1"),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
+    let definition = |name: &str, field: &str| {
+        json!({
+            "kind": "span", "version": 1, "static": [], "definition_id": format!("def_{name}"),
+            "output_id": format!("out_{name}"), "fields": [{"name": field, "type": "string"}]
+        })
+    };
+    let mut whole_span = definition("span", "typed.key");
+    whole_span["span_name"] = json!({"literal": "typed request"});
+    whole_span["span_kind"] = json!("internal");
+    let encodings = Arc::new(StoredEncodings::new(
+        1,
+        vec![
+            (created, whole_span.to_string()),
+            (updated, definition("update", "outcome").to_string()),
+        ],
+    ));
+    // A reader whose login has `inherited` settings and that sends `fixed` ones with every read.
+    let user = "struct_api_trace_distribution_reader";
+    for statement in [
+        format!("DROP USER IF EXISTS {user}"),
+        format!(
+            "CREATE USER {user} IDENTIFIED WITH plaintext_password BY 'reader' \
+             SETTINGS set_overflow_mode = 'break'"
+        ),
+        format!("GRANT SELECT ON {db}.* TO {user}"),
+        format!("GRANT SELECT ON system.view_refreshes TO {user}"),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
+    let reader = |breaks: bool, fixed: &[(&str, &str)]| {
+        let mut login = connection();
+        if breaks {
+            (login.user, login.password) = (user.into(), "reader".into());
+        }
+        let fixed = fixed.iter().map(|(n, v)| (n.to_string(), v.to_string()));
+        let client = ClickHouse::new(login).unwrap();
+        let scope = ReadScope::single(db);
+        let reads = ClickHouseTelemetry::scoped(client, scope, fixed.collect()).unwrap();
+        Telemetry::new(Arc::new(reads)).with_encodings(encodings.clone())
+    };
+    let ask = |filter: Option<&str>, step: &str, shift: Option<&str>| {
+        let mut query = json!({"name": "spans", "signal": "traces"});
+        for (name, value) in [("filter", filter), ("shift", shift)] {
+            if let Some(value) = value {
+                query[name] = json!(value);
+            }
+        }
+        json!({
+            "result": "distribution", "count": "traces", "field": "duration", "buckets": 4,
+            "step": step, "queries": [query]
+        })
+    };
+    let at = |ms: i64| zero + TimeDelta::milliseconds(ms);
+    let end = at(3 * HOUR - 60_000);
+    let hourly = |matches: Matches| heatmap(zero, matches, (0, 3 * HOUR), (HOUR, "1h"), 0);
+
+    let every: Matches = (true, |_| true);
+    let later: Matches = (false, |_| true);
+    let resource: Matches = (true, |n| n % 4 != 2);
+    let outcome: Matches = (true, |n| n % 4 == 1);
+    let whole = reader(false, &[]);
+    for (filter, matches) in [
+        (None, every),
+        // More traces than a statement holds the IDs of.
+        (Some("service.name = 'typed'"), later),
+        (Some("resource.env = 'prod'"), resource),
+        (Some("outcome = 'ok'"), outcome),
+        // Few enough to hold.
+        (
+            Some("service.name = 'typed' AND outcome = 'ok'"),
+            (false, outcome.1),
+        ),
+    ] {
+        let found = answer_from(&whole, end, zero, ask(filter, "1h", None)).await;
+        assert_eq!(found["result"], hourly(matches), "{filter:?}");
+    }
+
+    // The range an hour earlier, under its own hours, and a step too narrow for the range.
+    let found = answer_from(&whole, end, at(HOUR), ask(None, "1h", Some("1h"))).await;
+    let earlier = heatmap(zero, every, (0, 2 * HOUR), (HOUR, "1h"), HOUR);
+    assert_eq!(found["result"], earlier);
+    let filter = Some("resource.env = 'prod'");
+    let found = answer_from(&whole, end, zero, ask(filter, "5s", None)).await;
+    let mut widened = heatmap(zero, resource, (0, 3 * HOUR), (10_000, "10s"), 0);
+    widened["requestedStep"] = json!("5s");
+    assert_eq!(found["result"], widened);
+    let none = ask(Some("service.name = 'none'"), "1h", None);
+    let found = answer_from(&whole, end, zero, none).await;
+    let empty = json!({"buckets": [], "step": "1h", "steps": []});
+    assert_eq!(found["result"], empty);
+
+    // A login or a reader that stops a set at its limit without an error still counts every trace.
+    let stops = [("set_overflow_mode", "break")];
+    for (name, telemetry) in [
+        ("inherited", reader(true, &[])),
+        ("fixed", reader(false, &stops)),
+    ] {
+        let found = answer_from(&telemetry, end, zero, ask(filter, "1h", None)).await;
+        assert_eq!(found["result"], hourly(resource), "{name}");
+    }
+    // A reader's own limit on groups refuses the read. It never answers from some of the traces.
+    let limited = reader(false, &[("max_rows_to_group_by", "100000")]);
+    for filter in [None, filter] {
+        let answer = outcome_from(&limited, end, zero, ask(filter, "1h", None)).await;
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert!(error.contains("TOO_MANY_ROWS"), "{filter:?}: {answer}");
+    }
+
+    for statement in [
+        format!("DROP USER {user}"),
+        format!("DROP DATABASE {db} SYNC"),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
 }

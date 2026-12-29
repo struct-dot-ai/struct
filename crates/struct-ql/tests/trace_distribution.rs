@@ -12,6 +12,10 @@ const TOO_MANY_TRACES: &str =
     "Received ClickHouse exception, code: 191, server response: Code: 191. \
     DB::Exception: Limit for IN-set exceeded, max rows: 500.00 thousand, current rows: 500.30 \
     thousand. (SET_SIZE_LIMIT_EXCEEDED)";
+const SETS_STOP_WITHOUT_AN_ERROR: &str =
+    "Received ClickHouse exception, code: 395, server response: Code: 395. \
+    DB::Exception: Value passed to 'throwIf' function is non-zero. \
+    (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)";
 const OUT_OF_MEMORY: &str =
     "Received ClickHouse exception, code: 241, server response: Code: 241. \
     DB::Exception: Query memory limit exceeded. (MEMORY_LIMIT_EXCEEDED)";
@@ -73,14 +77,15 @@ fn setting<'r>(read: &'r ReadRequest, name: &str) -> Option<&'r SettingValue> {
 }
 
 /// Every statement's grouping spills, reads its files back through small buffers, runs on a bounded
-/// number of threads, and has a limit on groups that keeps ClickHouse 26.8's other grouping off.
+/// number of threads, and has a nullable key, which keeps ClickHouse 26.8's other grouping off. It
+/// sends no limit on groups: with a reader's own, a limit that drops groups would count too few.
 fn assert_spills(read: &ReadRequest) {
     for (name, value) in [
         ("max_bytes_before_external_group_by", 200_000_000),
         ("max_bytes_ratio_before_external_group_by", 0),
+        ("collect_hash_table_stats_during_aggregation", 0),
         ("temporary_files_buffer_size", 65_536),
         ("max_threads", 2),
-        ("max_rows_to_group_by", i64::MAX),
     ] {
         assert_eq!(
             setting(read, name),
@@ -88,10 +93,9 @@ fn assert_spills(read: &ReadRequest) {
             "{name}"
         );
     }
-    assert_eq!(
-        setting(read, "group_by_overflow_mode"),
-        Some(&SettingValue::Str("any".to_string()))
-    );
+    assert!(read.sql.contains(" GROUP BY toNullable(trace)"));
+    assert_eq!(setting(read, "max_rows_to_group_by"), None);
+    assert_eq!(setting(read, "group_by_overflow_mode"), None);
 }
 
 #[test]
@@ -120,28 +124,36 @@ fn a_filter_that_matches_few_traces_holds_their_ids() {
         setting(read, "max_rows_in_set"),
         Some(&SettingValue::Int(500_000))
     );
+    // A set that stops at the limit is an error, or the statement refuses to run.
+    assert_eq!(
+        setting(read, "set_overflow_mode"),
+        Some(&SettingValue::Str("throw".to_string()))
+    );
+    assert!(read
+        .sql
+        .contains(" WHERE throwIf(getSetting('set_overflow_mode') != 'throw') = 0"));
     assert_spills(read);
 }
 
 #[test]
 fn a_filter_that_matches_more_finds_its_traces_in_the_grouping() {
-    let (reads, end) = run(
-        Some("service.name = 'loom'"),
-        &[Err(TOO_MANY_TRACES), Ok(())],
-    );
-    let [_, read] = reads.as_slice() else {
-        panic!("{reads:?}");
-    };
-    assert!(!read.sql.contains(" IN ("), "{}", read.sql);
-    for part in [
-        " AND ServiceName = {p2:String}, 1, 0) AS hit",
-        " GROUP BY trace HAVING max(hit) = 1",
-    ] {
-        assert!(read.sql.contains(part), "{part}: {}", read.sql);
+    for cause in [TOO_MANY_TRACES, SETS_STOP_WITHOUT_AN_ERROR] {
+        let (reads, end) = run(Some("service.name = 'loom'"), &[Err(cause), Ok(())]);
+        let [_, read] = reads.as_slice() else {
+            panic!("{reads:?}");
+        };
+        assert!(!read.sql.contains(" IN ("), "{}", read.sql);
+        assert!(!read.sql.contains("throwIf"), "{}", read.sql);
+        for part in [
+            " AND ServiceName = {p2:String}, 1, 0) AS hit",
+            " GROUP BY toNullable(trace) HAVING max(hit) = 1",
+        ] {
+            assert!(read.sql.contains(part), "{part}: {}", read.sql);
+        }
+        assert_eq!(setting(read, "max_rows_in_set"), None);
+        assert_spills(read);
+        assert!(end.contains("Int(1)"), "{end}");
     }
-    assert_eq!(setting(read, "max_rows_in_set"), None);
-    assert_spills(read);
-    assert!(end.contains("Int(1)"), "{end}");
 }
 
 #[test]

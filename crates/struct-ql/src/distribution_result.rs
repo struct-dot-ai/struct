@@ -27,7 +27,7 @@ use crate::interfaces::MetricType;
 use crate::omap::OMap;
 use crate::pyfmt::str_repr;
 use crate::results::{obj, shifted};
-use crate::row_results::{column, every_trace_span, int, matched_trace_spans};
+use crate::row_results::{column, every_trace_span, int, matched_trace_spans, MATCHED};
 use crate::value::{Row, RowValue, SettingValue};
 
 /// `results._HISTOGRAM_LAYOUT_READS`: a histogram heatmap's reads at most; its bounds come with each
@@ -68,11 +68,7 @@ const DAY: i64 = 86_400;
 /// ClickHouse's share of the memory limit and its sizes from an earlier run are off: either can move
 /// the point where the grouping spills. The statement runs on two threads: each holds groups and
 /// buffers of its own, and more would take a small server's CPUs from its other reads.
-///
-/// ClickHouse 26.8 has a new way of grouping (`enable_adaptive_aggregator`) that is slower here once
-/// it spills. Older versions refuse that setting's name, but on every version a limit that drops the
-/// groups past it keeps the new way off: this sends one that no read reaches.
-fn trace_duration_settings() -> [(String, SettingValue); 7] {
+fn trace_duration_settings() -> [(String, SettingValue); 5] {
     [
         (
             "max_bytes_before_external_group_by",
@@ -88,8 +84,6 @@ fn trace_duration_settings() -> [(String, SettingValue); 7] {
         ),
         ("temporary_files_buffer_size", SettingValue::Int(65_536)),
         ("max_threads", SettingValue::Int(2)),
-        ("max_rows_to_group_by", SettingValue::Int(i64::MAX)),
-        ("group_by_overflow_mode", SettingValue::Str("any".into())),
     ]
     .map(|(name, value)| (name.to_string(), value))
 }
@@ -98,8 +92,12 @@ fn trace_duration_settings() -> [(String, SettingValue); 7] {
 /// ClickHouse can't spill them, and past 524,288 the table that holds them doubles.
 const MAX_MATCHED_TRACES: i64 = 500_000;
 
-/// `results._SET_SIZE_LIMIT_EXCEEDED`: a statement stopped at `max_rows_in_set`.
-const SET_SIZE_LIMIT_EXCEEDED: u64 = 191;
+/// `results._WHOLE_SET`: refuses a statement whose sets would stop at their limit without an error,
+/// and hold some of the traces. It asks for `throw`, but a reader's own setting takes that place.
+const WHOLE_SET: &str = " WHERE throwIf(getSetting('set_overflow_mode') != 'throw') = 0";
+
+/// `results._SET_NOT_HELD`: a set stopped at `max_rows_in_set`, and [`WHOLE_SET`]'s refusal.
+const SET_NOT_HELD: [Option<u64>; 2] = [Some(191), Some(395)];
 
 /// A heatmap's or a dashboard series' step: its text (the document's, one of [`HEATMAP_STEPS`], or
 /// whole days such as `12d`, past the longest duration a document may write) and its seconds.
@@ -647,6 +645,9 @@ pub(crate) async fn distribution(
 /// matches few. One that matches more than [`MAX_MATCHED_TRACES`] stops there, and its traces are
 /// found in the grouping instead: every trace in the range is grouped, which can spill, and those
 /// without a matching span are left out. With no filter every trace matches.
+///
+/// ClickHouse 26.8 has a new way of grouping (`enable_adaptive_aggregator`) that is slower here once
+/// it spills. Older versions refuse that setting's name, but it doesn't group by a nullable key.
 async fn trace_durations(
     runner: &mut Runner,
     q: &Query,
@@ -654,31 +655,35 @@ async fn trace_durations(
     at: &str,
     counted: &(dyn Fn(&str) -> String + Sync),
 ) -> Result<Vec<Row>, Fail> {
-    let durations = |spans: &str, having: &str| {
+    let durations = |spans: &str, where_: &str, having: &str| {
         counted(&format!(
-            "SELECT (max(finish) - min(ts)) / 1000000 AS v{at} FROM ({spans}) GROUP BY trace{having}"
+            "SELECT (max(finish) - min(ts)) / 1000000 AS v{at} FROM ({spans}){where_} GROUP BY toNullable(trace){having}"
         ))
     };
     let settings = trace_duration_settings();
     let mut having = "";
     if q.filter.is_some() {
         let params = Params::new();
-        let sql = durations(&matched_trace_spans(runner, q, span, &params)?, "");
+        let spans = matched_trace_spans(runner, q, span, &params)?;
+        let sql = durations(&spans, WHOLE_SET, "");
         let mut held = settings.to_vec();
-        held.push((
-            "max_rows_in_set".to_string(),
-            SettingValue::Int(MAX_MATCHED_TRACES),
-        ));
+        held.extend(
+            [
+                ("max_rows_in_set", SettingValue::Int(MAX_MATCHED_TRACES)),
+                ("set_overflow_mode", SettingValue::Str("throw".into())),
+            ]
+            .map(|(name, value)| (name.to_string(), value)),
+        );
         let read = runner.execute_or_cause(sql, params.into_values(), &held);
         match read.await? {
             Ok(rows) => return Ok(rows),
-            Err(cause) if cause.server_error_code()? == Some(SET_SIZE_LIMIT_EXCEEDED) => {}
+            Err(cause) if SET_NOT_HELD.contains(&cause.server_error_code()?) => {}
             Err(cause) => return Err(Fail::QueryFailed(query_error(&cause))),
         }
-        having = " HAVING max(hit) = 1";
+        having = MATCHED;
     }
     let params = Params::new();
-    let sql = durations(&every_trace_span(runner, q, span, &params)?, having);
+    let sql = durations(&every_trace_span(runner, q, span, &params)?, "", having);
     runner.execute(sql, params.into_values(), &settings).await
 }
 

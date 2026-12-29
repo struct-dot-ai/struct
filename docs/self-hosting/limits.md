@@ -233,6 +233,21 @@ not move, so it reads the same rows once the statement is accepted. To fix it, d
 - Filter the query to fewer Observation events or spans, for example by event name.
 - Select fewer attributes.
 
+### Distributions of trace durations
+
+A `distribution` with `"count": "traces"` groups every trace in the range, or every trace its filter
+matches. Past 200 MB of memory, ClickHouse writes part of that work to temporary files, so leave room
+on its disk: 300 to 600 MB for 3 million traces in the tests. ClickHouse removes the files when the
+query ends.
+
+A filter that matches more than 500,000 traces takes a second statement, which reads every trace in
+the range. That can take several times as long as a filter that matches fewer. A narrower filter or a
+shorter range avoids it.
+
+The counts are of every matching trace. A query that can't finish within its limits fails, unless its
+ClickHouse login sets both `max_rows_to_group_by` and a `group_by_overflow_mode` other than `throw`.
+ClickHouse then leaves traces out without an error, as it does for other queries.
+
 ## Routes not built yet
 
 These routes are in Struct's [API description](overview.md#the-api-description), but this release

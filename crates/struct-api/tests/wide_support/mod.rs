@@ -150,6 +150,18 @@ pub async fn answer_from(
     start: DateTime<Utc>,
     document: Value,
 ) -> Value {
+    let answer = outcome_from(telemetry, at, start, document).await;
+    assert_eq!(answer["error"], Value::Null, "{answer}");
+    answer
+}
+
+/// [`answer_from`], or the answer that says why the read failed.
+pub async fn outcome_from(
+    telemetry: &Telemetry,
+    at: DateTime<Utc>,
+    start: DateTime<Utc>,
+    document: Value,
+) -> Value {
     let rfc = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut document = document;
     document["version"] = json!("struct-condition/1");
@@ -163,9 +175,7 @@ pub async fn answer_from(
     )
     .await
     .unwrap();
-    let answer = serde_json::to_value(&answer).unwrap();
-    assert_eq!(answer["error"], Value::Null, "{answer}");
-    answer
+    serde_json::to_value(&answer).unwrap()
 }
 
 pub fn catalog_row(number: u64, fields: &[(String, &str)], name_field: i16) -> String {
