@@ -344,14 +344,23 @@ describe('App', () => {
     expect(await screen.findByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
   });
 
-  it('cancels a later page of open firings on sign out, and the next person reads only their own answers', async () => {
+  it('cancels a later page of open firings and deferred signal reads on sign out, and the next person reads only their own answers', async () => {
     let pageTwo: AbortSignal | undefined;
+    let deferredSignals: AbortSignal | undefined;
     const who: string[] = [];
     const sent = stubServer(
       accountServer(
         (request, email) => {
           const { url, init } = request;
           who.push(email);
+          if (email === RILEY && url === '/api/telemetry/services?since_seconds=3600') {
+            deferredSignals = init.signal ?? undefined;
+            return new Promise<Response>((_, reject) => {
+              init.signal?.addEventListener('abort', () =>
+                reject(new DOMException('The operation was aborted.', 'AbortError'))
+              );
+            });
+          }
           if (
             email === RILEY &&
             url === '/api/monitors/firings?open_only=true&limit=200&offset=0'
@@ -377,11 +386,13 @@ describe('App', () => {
     render(<App />);
     await signInAs(RILEY);
     await waitFor(() => expect(pageTwo).toBeDefined());
+    await waitFor(() => expect(deferredSignals).toBeDefined());
     expect(screen.getByText('Loading services')).toBeInTheDocument();
     const before = who.length;
 
     await signOutFromMenu();
     expect(pageTwo?.aborted).toBe(true);
+    expect(deferredSignals?.aborted).toBe(true);
 
     await signInAs(SAM);
     expect(await screen.findByRole('cell', { name: 'billing' })).toBeInTheDocument();

@@ -30,10 +30,12 @@ export function ServicesTable({
   rows,
   linkFor,
   signalsWindow,
+  signalsTruncated = false,
 }: {
   rows: readonly ServiceRow[];
   linkFor?: (name: string) => string;
   signalsWindow?: SignalsWindow;
+  signalsTruncated?: boolean;
 }) {
   return (
     <div className="overflow-x-auto">
@@ -92,10 +94,10 @@ export function ServicesTable({
                 {signalsWindow ? (
                   <td
                     className={cn(bodyCell, 'relative')}
-                    title={signalsSummary(row.signals, signalsWindow)}
+                    title={signalsSummary(row.signals, signalsWindow, signalsTruncated)}
                   >
                     {cellLink}
-                    <SignalChips signals={row.signals} />
+                    <SignalChips signals={row.signals} truncated={signalsTruncated} />
                   </td>
                 ) : null}
                 <td className={cn(bodyCell, numberCell, 'relative')}>

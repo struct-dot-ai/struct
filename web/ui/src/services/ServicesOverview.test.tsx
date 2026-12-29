@@ -249,49 +249,44 @@ describe('ServicesOverview', () => {
     expect(quietSignals).toHaveTextContent('–');
   });
 
-  it('notes fallback to 7-day counts on fixed ranges and shows name-ordered truncation copy', () => {
+  it('notes fallback to 7-day counts on fixed ranges and marks omitted counts unavailable when truncated', () => {
     const fallback = signalsWindowFor({
       from: '2026-12-28T08:00:00Z',
       to: '2026-12-28T09:00:00Z',
     });
-    const rows = arrangeRows(
-      serviceRows(['struct-ingest'], [], new Map(), new Map([['struct-ingest', { metrics: 5 }]])),
-      ''
-    );
-    const { rerender } = render(
-      <MemoryRouter>
-        <ServicesOverview
-          {...rows}
-          chartFor={() => null}
-          sparkError={false}
-          onRetrySparks={vi.fn()}
-          trafficTruncated={false}
-          inventoryTruncated
-          signalsWindow={fallback}
-          signalsTruncated
-        />
-      </MemoryRouter>
-    );
+    const shared = {
+      inventory: ['struct-ingest'],
+      traffic: table(['z-late-busy', { requests: 9.1, error_rate: 0.1, p95: 40 }]),
+      monitors: new Map([['z-late-alert', [firing]]]),
+      signals: new Map<string, ServiceSignals>([['struct-ingest', { metrics: 5 }]]),
+      signalsTruncated: true,
+    };
+    const { unmount } = renderOverview({
+      ...shared,
+      inventoryTruncated: true,
+      signalsWindow: fallback,
+    });
     expect(screen.getByRole('button', { name: 'About signal counts' })).toBeInTheDocument();
     expect(
       screen.getByText('Showing the first 1,000 services by name in the last 7 days.')
     ).toBeInTheDocument();
     expect(screen.queryByText(/Signal counts are shown/)).not.toBeInTheDocument();
 
-    rerender(
-      <MemoryRouter>
-        <ServicesOverview
-          {...rows}
-          chartFor={() => null}
-          sparkError={false}
-          onRetrySparks={vi.fn()}
-          trafficTruncated={false}
-          inventoryTruncated={false}
-          signalsWindow={signalsWindowFor({ range: '30d' })}
-          signalsTruncated
-        />
-      </MemoryRouter>
+    const tip = 'Signal counts unavailable (last 7 days; response truncated at 1,000 services)';
+    const lateTile = screen.getByRole('article', { name: 'z-late-alert' });
+    expect(within(lateTile).getByText('Unavailable')).toBeInTheDocument();
+    expect(lateTile.querySelector('[title*="Signal counts unavailable"]')).toHaveAttribute(
+      'title',
+      tip
     );
+    const lateCell = within(
+      screen.getAllByRole('row').find((row) => row.textContent?.includes('z-late-busy'))!
+    ).getAllByRole('cell')[1];
+    expect(lateCell).toHaveTextContent('Unavailable');
+    expect(lateCell).toHaveAttribute('title', tip);
+    unmount();
+
+    renderOverview({ ...shared, signalsWindow: signalsWindowFor({ range: '30d' }) });
     expect(
       screen.getByText(
         'Signal counts are shown for the first 1,000 services by name in the last 30 days.'

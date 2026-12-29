@@ -114,11 +114,17 @@ export function TextButton({ children, onClick }: { children: string; onClick: (
   );
 }
 
-/** A service's active signals with compact record counts; a dash when none arrived in the window. */
-export function SignalChips({ signals }: { signals: ServiceSignals | undefined }) {
+/** A service's active signals with compact record counts; unavailable if omitted by truncation. */
+export function SignalChips({
+  signals,
+  truncated = false,
+}: {
+  signals: ServiceSignals | undefined;
+  truncated?: boolean;
+}) {
   const entries = signalEntries(signals);
   if (!entries.length) {
-    return '–';
+    return truncated ? <span className="text-ink-mid">Unavailable</span> : '–';
   }
   return (
     <span className="inline-flex flex-wrap items-center gap-1">

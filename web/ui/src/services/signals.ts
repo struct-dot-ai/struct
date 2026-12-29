@@ -118,10 +118,16 @@ export function signalEntries(
 }
 
 /** Full-precision tooltip text for a service's signal counts and the window they cover. */
-export function signalsSummary(signals: ServiceSignals | undefined, window: SignalsWindow): string {
+export function signalsSummary(
+  signals: ServiceSignals | undefined,
+  window: SignalsWindow,
+  truncated = false
+): string {
   const entries = signalEntries(signals);
   if (!entries.length) {
-    return `No telemetry records in the ${window.longLabel}`;
+    return truncated
+      ? `Signal counts unavailable (${window.longLabel}; response truncated at 1,000 services)`
+      : `No telemetry records in the ${window.longLabel}`;
   }
   const counts = entries
     .map(({ label, count }) => `${label}: ${fullCount.format(count)}`)

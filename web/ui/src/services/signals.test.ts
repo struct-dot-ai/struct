@@ -9,40 +9,21 @@ import {
 } from './signals';
 
 describe('signalsWindowFor', () => {
-  it('matches relative ranges between 1 minute and 30 days', () => {
-    expect(signalsWindowFor({ range: '1m' })).toEqual({
-      sinceSeconds: 60,
-      shortLabel: 'last 1m',
-      longLabel: 'last 1 minute',
-      matchesRange: true,
-    });
-    expect(signalsWindowFor({ range: '1h' })).toEqual({
-      sinceSeconds: 3600,
-      shortLabel: 'last 1h',
-      longLabel: 'last 1 hour',
-      matchesRange: true,
-    });
-    expect(signalsWindowFor({ range: '7d' })).toEqual({
-      sinceSeconds: INVENTORY_LOOKBACK_SECONDS,
-      shortLabel: 'last 7d',
-      longLabel: 'last 7 days',
-      matchesRange: true,
-    });
-    expect(signalsWindowFor({ range: '30d' })).toEqual({
-      sinceSeconds: 30 * 86_400,
-      shortLabel: 'last 30d',
-      longLabel: 'last 30 days',
-      matchesRange: true,
-    });
-    expect(signalsWindowFor({ range: '2w' })).toEqual({
-      sinceSeconds: 14 * 86_400,
-      shortLabel: 'last 2w',
-      longLabel: 'last 2 weeks',
-      matchesRange: true,
-    });
-  });
-
-  it('falls back to 7d for fixed windows, ranges under 1 minute, and invalid ranges', () => {
+  it('matches relative ranges between 1m and 30d and falls back to 7d otherwise', () => {
+    for (const [range, sinceSeconds, longLabel] of [
+      ['1m', 60, 'last 1 minute'],
+      ['1h', 3600, 'last 1 hour'],
+      ['7d', INVENTORY_LOOKBACK_SECONDS, 'last 7 days'],
+      ['30d', 30 * 86_400, 'last 30 days'],
+      ['2w', 14 * 86_400, 'last 2 weeks'],
+    ] as const) {
+      expect(signalsWindowFor({ range })).toEqual({
+        sinceSeconds,
+        shortLabel: `last ${range}`,
+        longLabel,
+        matchesRange: true,
+      });
+    }
     const fallback = {
       sinceSeconds: INVENTORY_LOOKBACK_SECONDS,
       shortLabel: 'last 7d',
@@ -115,5 +96,8 @@ describe('signal formatting', () => {
       'Traces: 12,450 · Metrics: 4,820 (last 1 hour)'
     );
     expect(signalsSummary(undefined, win)).toBe('No telemetry records in the last 1 hour');
+    expect(signalsSummary(undefined, win, true)).toBe(
+      'Signal counts unavailable (last 1 hour; response truncated at 1,000 services)'
+    );
   });
 });

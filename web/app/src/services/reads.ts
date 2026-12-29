@@ -1,5 +1,5 @@
-import { useMemo } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   monitorsByService,
   type OpenFiringSource,
@@ -90,8 +90,8 @@ function useTelemetryServices(sinceSeconds: number, enabled = true) {
 }
 
 /**
- * Every service that sent traces, logs or metrics over the last 7 days, by name. `truncated`
- * when there were more than the server's 1,000-service cap.
+ * Up to the first 1,000 service names alphabetically that sent traces, logs or metrics over the
+ * last 7 days. `truncated` when more exist beyond the server's cap.
  */
 export function useInventory(enabled = true) {
   const { read, names, truncated } = useTelemetryServices(INVENTORY_LOOKBACK_SECONDS, enabled);
@@ -103,7 +103,21 @@ export function useInventory(enabled = true) {
  * for the 7-day inventory window when the range is fixed or shorter than 1 minute.
  */
 export function useServiceSignals(time: TimeRangeControl): ServiceSignalsRead {
+  const client = useQueryClient();
   const window = useMemo(() => signalsWindowFor(time.state), [time.state]);
+  const previous = useRef({ now: time.now, sinceSeconds: window.sinceSeconds });
+  useEffect(() => {
+    const prev = previous.current;
+    previous.current = { now: time.now, sinceSeconds: window.sinceSeconds };
+    const key = servicesInventoryQueryKey(window.sinceSeconds);
+    if (
+      prev.now !== time.now &&
+      prev.sinceSeconds === window.sinceSeconds &&
+      client.getQueryState(key)?.fetchStatus !== 'fetching'
+    ) {
+      void client.refetchQueries({ queryKey: key, stale: true, type: 'active' });
+    }
+  }, [client, time.now, window.sinceSeconds]);
   const { read, byService, truncated } = useTelemetryServices(window.sinceSeconds, true);
   return { read, byService, window, truncated };
 }

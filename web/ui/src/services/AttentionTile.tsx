@@ -17,6 +17,7 @@ export function AttentionTile({
   sparkError,
   onRetry,
   signalsWindow,
+  signalsTruncated = false,
 }: {
   row: ServiceRow;
   to?: string;
@@ -25,6 +26,7 @@ export function AttentionTile({
   /** Reads the error rates of every tile again: they share one read. */
   onRetry: () => void;
   signalsWindow?: SignalsWindow;
+  signalsTruncated?: boolean;
 }) {
   const monitor = row.monitors[0];
   return (
@@ -59,10 +61,10 @@ export function AttentionTile({
       </div>
       {signalsWindow ? (
         <div
-          title={signalsSummary(row.signals, signalsWindow)}
+          title={signalsSummary(row.signals, signalsWindow, signalsTruncated)}
           className="border-hair flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t pt-2 text-[11px]"
         >
-          <SignalChips signals={row.signals} />
+          <SignalChips signals={row.signals} truncated={signalsTruncated} />
           <span className="text-ink-mid whitespace-nowrap">{signalsWindow.shortLabel}</span>
         </div>
       ) : null}

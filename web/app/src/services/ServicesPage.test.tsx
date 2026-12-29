@@ -1,5 +1,5 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { json, renderSignedIn, stubServer, type SentRequest } from '../test/server';
 import { ServicesPage } from './ServicesPage';
 
@@ -156,6 +156,21 @@ function drawn(chart: HTMLElement) {
   }));
 }
 
+function serviceGets(sent: SentRequest[], sinceSeconds?: number) {
+  return sent.filter(({ url }) =>
+    sinceSeconds === undefined
+      ? url.startsWith('/api/telemetry/services')
+      : url === `/api/telemetry/services?since_seconds=${sinceSeconds}`
+  );
+}
+
+function healthySignalCell(service: string) {
+  const row = within(screen.getByRole('region', { name: 'Healthy' }))
+    .getAllByRole('row')
+    .find((item) => within(item).queryByRole('link', { name: service }));
+  return within(row!).getAllByRole('cell')[1];
+}
+
 describe('ServicesPage', () => {
   it('reads services, their traffic and their monitors from the open API', async () => {
     const sent = stubServer(struct);
@@ -241,39 +256,48 @@ describe('ServicesPage', () => {
     expect(screen.getByRole('article', { name: 'cart' })).toBeInTheDocument();
   });
 
-  it('tracks selected relative ranges for signal counts, reuses 7d inventory and falls back on fixed windows', async () => {
-    const sent = stubServer(struct);
+  it('tracks selected relative ranges, reuses 7d inventory, refreshes stale reselections and falls back on fixed windows', async () => {
+    let ingest1h = 4820;
+    const sent = stubServer((request) => {
+      if (request.url === '/api/telemetry/services?since_seconds=3600') {
+        const res = serviceArrivals(request.url);
+        res.services[3] = arrivalRow('struct-ingest', { metrics: ingest1h });
+        return json(200, res);
+      }
+      return struct(request);
+    });
     const { client } = renderSignedIn(<ServicesPage />);
     client.setDefaultOptions({ queries: { retry: false, staleTime: 5 * 60 * 1000 } });
 
     const healthy = await screen.findByRole('region', { name: 'Healthy' });
     expect(within(healthy).getByRole('columnheader', { name: 'Signals (last 1h)' })).toBeVisible();
 
-    // Switching to 7d reuses the cached 7d inventory read with no extra /api/telemetry/services call.
-    const readsBefore7d = sent.filter(({ url }) =>
-      url.startsWith('/api/telemetry/services')
-    ).length;
+    // Reselecting 1h after the 5-minute freshness window refreshes signal counts alongside traffic.
+    ingest1h = 7777;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * MINUTE);
+    const postsBefore = sent.filter(({ url }) => url === '/api/telemetry/query').length;
+    fireEvent.click(screen.getByRole('button', { name: '1h, last 1 hour' }));
+    await waitFor(() => expect(serviceGets(sent, 3600)).toHaveLength(2));
+    expect(sent.filter(({ url }) => url === '/api/telemetry/query').length).toBeGreaterThan(
+      postsBefore
+    );
+    await waitFor(() =>
+      expect(healthySignalCell('struct-ingest')).toHaveTextContent('Metrics7.8K')
+    );
+    nowSpy.mockRestore();
+
+    // Switching to 7d within its freshness window reuses the cached 7d inventory read.
+    const readsBefore7d = serviceGets(sent).length;
     fireEvent.click(screen.getByRole('button', { name: '7d, last 7 days' }));
     expect(await screen.findByRole('columnheader', { name: 'Signals (last 7d)' })).toBeVisible();
-    const healthy7d = screen.getByRole('region', { name: 'Healthy' });
-    const quietRow = within(healthy7d)
-      .getAllByRole('row')
-      .find((row) => within(row).queryByRole('link', { name: 'quiet' }));
-    expect(quietRow).toBeDefined();
-    expect(within(quietRow!).getAllByRole('cell')[1]).toHaveTextContent('Metrics30');
-    expect(sent.filter(({ url }) => url.startsWith('/api/telemetry/services'))).toHaveLength(
-      readsBefore7d
-    );
+    expect(healthySignalCell('quiet')).toHaveTextContent('Metrics30');
+    expect(serviceGets(sent)).toHaveLength(readsBefore7d);
 
     // Switching to 4h reads signal counts for 14,400 seconds.
     fireEvent.click(screen.getByRole('button', { name: '4h, last 4 hours' }));
     expect(await screen.findByRole('columnheader', { name: 'Signals (last 4h)' })).toBeVisible();
-    expect(sent.map(({ url }) => url)).toContain('/api/telemetry/services?since_seconds=14400');
-    const healthy4h = screen.getByRole('region', { name: 'Healthy' });
-    const ingestRow = within(healthy4h)
-      .getAllByRole('row')
-      .find((row) => within(row).queryByRole('link', { name: 'struct-ingest' }));
-    expect(within(ingestRow!).getAllByRole('cell')[1]).toHaveTextContent('Metrics9.6K');
+    expect(serviceGets(sent, 14400)).toHaveLength(1);
+    expect(healthySignalCell('struct-ingest')).toHaveTextContent('Metrics9.6K');
 
     // Stepping to an earlier fixed window falls back to the 7d window and explains why.
     fireEvent.click(screen.getByRole('button', { name: 'Earlier' }));
@@ -281,27 +305,72 @@ describe('ServicesPage', () => {
     expect(screen.getByRole('button', { name: 'About signal counts' })).toBeVisible();
   });
 
-  it('fails the list when /api/telemetry/services fails, and Try again recovers', async () => {
-    let refuse = true;
+  it('recovers selected-window 503/network failures, deduplicates shared 604800 retries and aborts superseded reads', async () => {
+    let mode: '503' | 'network' | 'ok' = '503';
     const sent = stubServer((request) => {
-      if (request.url.startsWith('/api/telemetry/services') && refuse) {
-        return json(503, {
-          detail: { code: 'unavailable', message: 'Services index unavailable.' },
+      if (request.url === '/api/telemetry/services?since_seconds=3600') {
+        if (mode === '503')
+          return json(503, {
+            detail: { code: 'unavailable', message: 'Services index unavailable.' },
+          });
+        if (mode === 'network') return Promise.reject(new TypeError('Failed to fetch'));
+      }
+      return struct(request);
+    });
+    const { unmount } = renderSignedIn(<ServicesPage />);
+
+    expect(await screen.findByText('Could not load services')).toBeInTheDocument();
+    expect(screen.getByText('Services index unavailable.')).toBeInTheDocument();
+    expect(serviceGets(sent, 3600)).toHaveLength(1);
+
+    mode = 'network';
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(
+      await screen.findByText('Explore could not run the query. Try again.')
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Failed to fetch/)).not.toBeInTheDocument();
+
+    mode = 'ok';
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('link', { name: 'struct-ingest' })).toBeInTheDocument();
+    expect(serviceGets(sent, 3600)).toHaveLength(3);
+    unmount();
+
+    let deferredSignal: AbortSignal | undefined;
+    let fail604800 = false;
+    const sent2 = stubServer((request) => {
+      if (request.url === '/api/telemetry/services?since_seconds=3600' && !deferredSignal) {
+        deferredSignal = request.init.signal ?? undefined;
+        return new Promise<Response>((_, reject) => {
+          request.init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('The operation was aborted.', 'AbortError'))
+          );
         });
+      }
+      if (request.url === '/api/telemetry/services?since_seconds=604800' && fail604800) {
+        return json(503, { detail: { code: 'unavailable', message: 'Shared 7d down.' } });
       }
       return struct(request);
     });
     renderSignedIn(<ServicesPage />);
+    await waitFor(() => expect(deferredSignal).toBeDefined());
+    fireEvent.click(screen.getByRole('button', { name: '4h, last 4 hours' }));
+    await waitFor(() => expect(deferredSignal?.aborted).toBe(true));
+    expect(await screen.findByRole('columnheader', { name: 'Signals (last 4h)' })).toBeVisible();
 
-    expect(await screen.findByText('Could not load services')).toBeInTheDocument();
-    expect(screen.getByText('Services index unavailable.')).toBeInTheDocument();
-
-    refuse = false;
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(await screen.findByRole('link', { name: 'struct-ingest' })).toBeInTheDocument();
-    expect(
-      sent.filter(({ url }) => url === '/api/telemetry/services?since_seconds=604800')
-    ).toHaveLength(2);
+    for (const [button, check] of [
+      ['7d, last 7 days', () => screen.findByRole('columnheader', { name: 'Signals (last 7d)' })],
+      ['Earlier', () => screen.findByRole('button', { name: 'About signal counts' })],
+    ] as const) {
+      fail604800 = true;
+      fireEvent.click(screen.getByRole('button', { name: button }));
+      expect(await screen.findByText('Shared 7d down.')).toBeInTheDocument();
+      const beforeRetry = serviceGets(sent2, 604800).length;
+      fail604800 = false;
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(await check()).toBeVisible();
+      expect(serviceGets(sent2, 604800)).toHaveLength(beforeRetry + 1);
+    }
   });
 
   it('says what the server refused, with Try again', async () => {

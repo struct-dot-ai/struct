@@ -68,16 +68,22 @@ Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.tes
 ## WEB-5 — Services: the last hour, a 7-day inventory and at most 10 pages of open firings
 
 The Services list opens on the last hour unless the link names a range. Its 7-day inventory reads
-`GET /api/telemetry/services?since_seconds=604800`, so the list, the service switcher and loaded
-workspace search include every service that sent traces, logs or metrics in the last 7 days. The
-list also includes services with trace traffic or signals in the selected window, or targeted by a
+`GET /api/telemetry/services?since_seconds=604800`, returning up to the first 1,000 service names
+alphabetically that sent traces, logs or metrics in the last 7 days. The service switcher and
+loaded workspace search draw only from this capped 7-day inventory, so services beyond the first
+1,000 names alphabetically may be omitted there. In addition to that inventory, the Services list
+includes up to the 1,000 busiest services with trace traffic in the selected window, up to the first
+1,000 alphabetical services in the selected signal-count response, and any service targeted by a
 monitor. Each row and attention tile shows which signals the service sent and each signal's record
 count over the selected relative range (from 1 minute to 30 days via `GET /api/telemetry/services`),
 or over the last 7 days when the selected range is a fixed window or under 1 minute, naming the
-window covered. Services without traces show dashes for requests, error rate and p95. Open firings
-are read 200 at a time until a page says `hasMore: false` or 10 pages were read; a firing read
-twice is kept once, and a state whose firing was not read says `time unknown`. A page that fails
-fails the list, and Try again reads every page again from the first.
+window covered; reselecting a stale relative window refreshes its signal counts alongside traffic.
+When a signal-count response is truncated, services retained only from traffic or monitors report
+unavailable signal counts rather than claiming no records. Services without traces show dashes for
+requests, error rate and p95. Open firings are read 200 at a time until a page says
+`hasMore: false` or 10 pages were read; a firing read twice is kept once, and a state whose firing
+was not read says `time unknown`. A page that fails fails the list, and Try again reads every page
+again from the first.
 
 Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.test.tsx)
 

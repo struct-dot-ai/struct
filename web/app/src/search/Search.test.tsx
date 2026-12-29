@@ -76,15 +76,8 @@ it('debounces two filtered reads, includes only loaded services and opens their 
   });
   const { client } = renderSearch();
   client.setQueryData(servicesInventoryQueryKey(), {
-    since: '2026-12-22T09:00:00Z',
-    truncated: false,
     services: [
-      {
-        serviceName: 'cart=blue',
-        traces: null,
-        logs: null,
-        metrics: { lastSeenAt: '2026-12-29T09:00:00Z', count: 4820 },
-      },
+      { serviceName: 'cart=blue', metrics: { lastSeenAt: '2026-12-29T09:00:00Z', count: 4820 } },
     ],
   });
   const input = openSearch();
@@ -121,16 +114,7 @@ it('adds a service loaded after search settles, without more reads or typing', a
   expect(await screen.findByRole('option', { name: /Cart latency/ })).toBeVisible();
   expect(screen.queryByRole('group', { name: /Loaded services/ })).toBeNull();
   client.setQueryData(servicesInventoryQueryKey(), {
-    since: '2026-12-22T09:00:00Z',
-    truncated: false,
-    services: [
-      {
-        serviceName: 'cart',
-        traces: null,
-        logs: { lastSeenAt: '2026-12-29T09:00:00Z', count: 12 },
-        metrics: null,
-      },
-    ],
+    services: [{ serviceName: 'cart', logs: { lastSeenAt: '2026-12-29T09:00:00Z', count: 12 } }],
   });
   expect(await screen.findByRole('group', { name: 'Loaded services (1)' })).toBeVisible();
   expect(sent).toHaveLength(3);

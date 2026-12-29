@@ -56,6 +56,7 @@ export function ServicesOverview({
                 sparkError={sparkError}
                 onRetry={onRetrySparks}
                 signalsWindow={signalsWindow}
+                signalsTruncated={signalsTruncated}
               />
             ))}
           </div>
@@ -66,7 +67,12 @@ export function ServicesOverview({
           <h2 id="services-healthy" className="text-ink m-0 pb-1 text-[13px] font-medium">
             Healthy
           </h2>
-          <ServicesTable rows={healthy} linkFor={linkFor} signalsWindow={signalsWindow} />
+          <ServicesTable
+            rows={healthy}
+            linkFor={linkFor}
+            signalsWindow={signalsWindow}
+            signalsTruncated={signalsTruncated}
+          />
         </section>
       ) : null}
       {trafficTruncated ? (
