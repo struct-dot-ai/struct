@@ -10,6 +10,7 @@ import {
 
 import { runWithStore, snapshotStore, type StructContext } from "./context.js";
 import { safe, type InternalLogger } from "./core.js";
+import { observeAnswer } from "./observe-answer.js";
 
 /**
  * Telemetry callbacks + span config a provider supplies to {@link instrumentCall}.
@@ -191,10 +192,8 @@ function finalizeError(
 
 /**
  * Observe the host call's return value for telemetry and hand it back UNCHANGED.
- * A thenable (the provider's `APIPromise`) is observed via `.then(...)`, never
- * replaced with a native `Promise` (which would strip `.withResponse()` etc.).
- * The `.then` property read + registration are guarded so a hostile thenable
- * degrades instead of throwing out of the (already-successful) host call.
+ * The provider's `APIPromise` is never replaced with a native `Promise` (which
+ * would strip `.withResponse()` etc.), and a raw response is left to the caller.
  */
 function observeResult(
   span: Span,
@@ -203,45 +202,22 @@ function observeResult(
   store: StructContext | undefined
 ): unknown {
   const { sitePrefix, internalLogger } = inst;
-  // Exactly-once settlement, shared by BOTH observer callbacks and the
-  // hostile-thenable catch path: a custom PromiseLike may invoke onFulfilled
-  // twice, or onFulfilled then onRejected, or run callbacks synchronously and
-  // THEN throw from `.then` — any of which would otherwise double-finalize
-  // (duplicate choice events, duplicate pending tool-call ids, repeated
-  // span.end). Same invariant as runInvoke's `invoked` flag, applied to the
-  // observation side.
-  let settled = false;
-  const settleOnce = (fn: () => void): void => {
-    if (settled) return;
-    settled = true;
-    fn();
-  };
-  try {
-    const rt = rawResult as { then?: unknown };
-    if (rt && typeof rt.then === "function") {
-      (rawResult as PromiseLike<unknown>).then(
-        (result) => settleOnce(() => finalizeSuccess(span, result, inst, store)),
-        // Observer branch only — does NOT rethrow; the original promise still
-        // rejects to the caller independently, so no unhandled rejection.
-        (err) => settleOnce(() => finalizeError(span, err, inst, store))
-      );
-      return rawResult;
-    }
-  } catch {
-    // Reading/invoking `.then` threw (hostile thenable). The host call already
-    // produced rawResult — degrade: close the span (unless a synchronously-run
-    // callback already settled it), hand rawResult back untouched.
-    settleOnce(() => {
-      safe(
-        () => span.setStatus({ code: SpanStatusCode.OK }),
-        `${sitePrefix}.set_ok_status`,
-        internalLogger
-      );
-      safe(() => span.end(), `${sitePrefix}.span_end`, internalLogger);
-    });
-    return rawResult;
-  }
-  // Non-thenable (a synchronous / mocked result): finalize inline.
-  settleOnce(() => finalizeSuccess(span, rawResult, inst, store));
+  observeAnswer(
+    rawResult,
+    {
+      parsed: (result) => finalizeSuccess(span, result, inst, store),
+      unseen: (endTime) => {
+        safe(
+          () => span.setStatus({ code: SpanStatusCode.OK }),
+          `${sitePrefix}.set_ok_status`,
+          internalLogger
+        );
+        safe(() => span.end(endTime), `${sitePrefix}.span_end`, internalLogger);
+      },
+      failed: (err) => finalizeError(span, err, inst, store),
+    },
+    sitePrefix,
+    internalLogger
+  );
   return rawResult;
 }

@@ -302,6 +302,37 @@ test('create sends the JSON file; update sends only the given fields', async () 
   ]);
 });
 
+test('update sends expectedUpdatedAt as given; a refused stale update is a conflict, sent once', async () => {
+  const current = '2026-10-26T00:00:00Z';
+  const stale = '2026-10-25T00:00:00Z';
+  const message = "The monitor was changed meanwhile, so this update wasn't saved.";
+  const sent = [];
+  routes({
+    [`PUT /api/monitors/${ID}`]: ({ body }) => {
+      sent.push(body);
+      return body.expectedUpdatedAt === current
+        ? { body: monitor({ severity: body.severity }) }
+        : { status: 409, body: { detail: message } };
+    },
+  });
+  const update = (expectedUpdatedAt) =>
+    run(['monitors', 'update', ID, '--file', '-'], {
+      stdin: JSON.stringify({ severity: 'warning', expectedUpdatedAt }),
+    });
+
+  const saved = await update(current);
+  assert.equal(saved.code, 0, saved.stderr);
+  assert.equal(saved.data.severity, 'warning');
+
+  const refused = await update(stale);
+  assert.equal(refused.code, 1);
+  assert.deepEqual(refused.data.error, { code: 'conflict', message });
+  assert.deepEqual(sent, [
+    { severity: 'warning', expectedUpdatedAt: current },
+    { severity: 'warning', expectedUpdatedAt: stale },
+  ]);
+});
+
 test('a condition monitor read with get --json goes back whole with update --file', async () => {
   const sent = [];
   routes({
@@ -471,6 +502,20 @@ test('silence takes --for or --until; unsilence ends it', async () => {
 
   const unsilenced = await run(['monitors', 'unsilence', ID]);
   assert.deepEqual(unsilenced.data, { unsilenced: true, id: ID });
+});
+
+test('unsilence succeeds whether or not a silence was active, and with older answers', async () => {
+  let answer;
+  routes({ [`DELETE /api/monitors/${ID}/silence`]: () => ({ body: answer }) });
+  for (answer of [
+    { unsilenced: true, ended: true },
+    { unsilenced: true, ended: false },
+    { unsilenced: true },
+  ]) {
+    const out = await run(['monitors', 'unsilence', ID], { json: false });
+    assert.equal(out.code, 0, out.stderr);
+    assert.equal(out.stdout.trim(), `Monitor ${ID} is no longer silenced.`);
+  }
 });
 
 test('firings pages with --limit and --page; resolve closes one', async () => {

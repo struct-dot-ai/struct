@@ -35,6 +35,10 @@ const FILES: &[(&str, &str)] = &[
         "0043_minute_timestamp_bounds.sql",
         include_str!("../migrations/0043_minute_timestamp_bounds.sql"),
     ),
+    (
+        "0045_log_count_join_order.sql",
+        include_str!("../migrations/0045_log_count_join_order.sql"),
+    ),
 ];
 
 /// One migration file.
