@@ -124,7 +124,9 @@ detail; Metrics has the metric catalog, charts, breakdowns and each chart's menu
 `POST /api/telemetry/query`, `GET /api/telemetry/describe`, `GET /api/telemetry/services` and
 `POST /api/telemetry/metric-labels` as the signed-in person, and signing out cancels them. A link's
 `q` opens its document in its tab and runs it; `/explore/spans` opens the Traces tab's spans of the
-last hour. Recent runs stay in the page's memory. Saved queries are not offered. Add to dashboard
+last hour. Recent runs, 20 for each tab, are kept in the browser under the signed-in person, without
+their time range: they are there after a reload and after signing in again, and another person on
+the same browser does not see them. Saved queries are not offered. Add to dashboard
 adds the query that ran as a panel; opened from a dashboard, Explore links back to it, and from a
 panel it offers Update panel. A chart's Create monitor is offered to a person with the admin role
 and opens the new monitor form with the chart's condition. Monitors and Observations link into
