@@ -199,6 +199,12 @@ stored value. The form checks the URL's form and leaves where it points to the s
 allow networks of its own (`STRUCT_SYNTHETIC_ALLOWED_NETWORKS`). Turn off and Delete ask first and
 name the alert they turn off or delete.
 
+The Monitors tab lists a check's alert with the other monitors, marked `Synthetic check`. **Kind**
+offers **Synthetic check** when there is such an alert or the link asks for it; it shows only these
+alerts, and **Metrics** leaves them out. An alert's menu there keeps the silence choices and **Copy
+link** and has no **Turn on**, **Turn off** or **Delete**, and it can't be picked for a change to
+several monitors: those changes are made on the check.
+
 Verified by: [Synthetics.test.tsx](../../web/app/src/monitors/Synthetics.test.tsx)
 
 ## WEB-15 — SLOs: the shared list, page and form
