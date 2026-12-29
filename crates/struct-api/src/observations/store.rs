@@ -228,11 +228,13 @@ pub trait ObservationTx: Send {
     async fn advance_baseline(&mut self, scope_id: &str, expected: i64)
         -> StoreResult<Option<i64>>;
 
+    /// Set the scope's archive time and raise its archive version by one; the scope as written.
+    async fn archive_scope(&mut self, scope_id: &str, at: DateTime<Utc>) -> StoreResult<ScopeRow>;
+
     /// Clear the scope's archive time: a publication into an archived scope reopens it.
     async fn reopen_scope(&mut self, scope_id: &str) -> StoreResult<()>;
 
-    /// Raise the scope's archive version by one, as an archive or a reopen does; the scope as
-    /// written.
+    /// Raise the scope's archive version by one, as a reopen does; the scope as written.
     async fn advance_archive_version(&mut self, scope_id: &str) -> StoreResult<ScopeRow>;
 
     // ── Definitions ──
@@ -472,6 +474,10 @@ pub trait ObservationTx: Send {
         api_key_scope: &str,
         now: DateTime<Utc>,
     ) -> StoreResult<bool>;
+
+    /// Whether this is still the administrator key, or the session of a person who is still an
+    /// admin. Locks what it reads until the transaction ends, as [`Self::key_permits`] does.
+    async fn key_administers(&mut self, key_id: &str, now: DateTime<Utc>) -> StoreResult<bool>;
 
     // ── The artifact build ──
 

@@ -236,7 +236,9 @@ that the self-hosted CLI does not expose.
 Apply the table per request relative to `/api`. Ignore query strings and a trailing
 slash. Match a parameter to one nonempty segment, except that an Observation detail read allows
 the final ID to span segments. Keep static GET routes for phone numbers and PagerDuty services
-on the main API even though they resemble notification group IDs. Telemetry usage also stays there. Core uses a single origin without this adapter.
+on the main API even though they resemble notification group IDs. Telemetry usage also stays there.
+So does archiving an Observation scope, which the inventory lists in the group `observation-archive`:
+Cloud's observability API does not serve it. Core uses a single origin without this adapter.
 
 See `isObservabilityRoute`, `route every projected operation to the correct Cloud origin`,
 `sign-in, /me, MCP and the later operations stay on the API server` and

@@ -221,6 +221,15 @@ pub fn built() -> &'static [Built] {
                 declares: publish(None, &[(200, "ObservationScope")]),
             },
             Built {
+                method: Method::PUT,
+                path: "/observations/scopes/{scope_id}/archive",
+                handler: observations::archive_scope,
+                declares: admin(
+                    Some("ArchiveObservationScopeRequest"),
+                    &[(200, "ObservationScope")],
+                ),
+            },
+            Built {
                 method: Method::GET,
                 path: "/observations/scopes/{scope_id}/observations",
                 handler: observations::list_observations,

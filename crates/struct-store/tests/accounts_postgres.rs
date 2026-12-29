@@ -766,6 +766,53 @@ async fn racing_setups_make_one_admin_and_racing_demotions_leave_one() {
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn only_a_live_session_of_a_person_who_is_still_an_admin_administers() {
+    let db = TestDb::create("accounts_administers").await;
+    let store = db.store();
+    for (id, email) in [("u1", "ada@example.com"), ("u2", "grace@example.com")] {
+        let person = user(id, email, Role::Admin);
+        if id == "u1" {
+            store.insert_first_user(person).await.unwrap();
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO struct.accounts (id, email, role, password_hash, created_by) \
+             VALUES ($1, $2, 'admin', 'x', 'invitation')",
+        )
+        .bind(id)
+        .bind(email)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    for (id, person) in [("ses_ada", "u1"), ("ses_grace", "u2")] {
+        store.insert_session(session(id, person, 0)).await.unwrap();
+    }
+    let administers = |id: &'static str, now| {
+        let pool = db.pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL search_path TO struct")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            InstallationTables
+                .key_administers(&mut tx, id, now)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(administers("ses_ada", at(60)).await);
+    assert!(administers("ses_grace", at(60)).await);
+    assert!(!administers("ses_ada", at(7 * 86_400 + 1)).await);
+    assert!(!administers("ses_unknown", at(60)).await);
+    store.set_role("u2", Role::Member, at(61)).await.unwrap();
+    assert!(!administers("ses_grace", at(62)).await);
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
 async fn a_publication_rechecks_a_persons_session_as_it_does_a_key() {
     let db = TestDb::create("accounts_recheck").await;
     let store = db.store();

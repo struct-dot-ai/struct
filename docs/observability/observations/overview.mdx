@@ -260,6 +260,12 @@ Use `struct observations scopes --include-archived` to find it and
 `struct observations history <scope-id>` to read past changes. To reuse the pair, create and publish a fresh draft for it.
 The same scope returns to the normal list only when the publish succeeds.
 
+On a self-hosted server, use the API: the self-hosted CLI has no `archive-scope` command. With the
+administrator key, or signed in as an admin, send `PUT /api/observations/scopes/<scope-id>/archive`
+with `expectedHeadRevision` and `expectedArchiveVersion` set to the `headRevision` and
+`archiveVersion` the scope has now. The rules above are the same, and
+`GET /api/observations/scopes?includeArchived=true` lists archived scopes too.
+
 ## Short-lived Observations for triage and investigation
 
 During active alert triage, incident investigation, or debugging a hard-to-reproduce production issue, you often need targeted live evidence (specific function arguments, locals, return values, branch outcomes, or exception details) without modifying permanent baseline monitoring or opening a debug-logging PR.

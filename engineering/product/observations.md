@@ -58,6 +58,21 @@ See `a_published_observation_reaches_an_sdk_and_the_consumer`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 
+## OBS-12 — Archive only a scope that offers nothing
+
+The administrator key or a person with the admin role can archive a scope with
+`PUT /api/observations/scopes/{scope_id}/archive`, at the head revision and archive version they read.
+A baseline Observation, even a paused one, a live overlay or a configuration still being built refuses
+it with 409. The scope leaves the default list. Its ID, its history and what SDKs download do not
+change. There is no separate undo: the next successful publication reopens the scope, and drafts made
+before it was archived or reopened are refused with `scope_archive_state_stale`.
+
+See `an_archived_scope_leaves_the_list_and_its_sdk_reads_on_until_a_publication_reopens_it`,
+`a_live_overlay_keeps_an_empty_scope_from_being_archived_until_it_ends_or_expires` and
+`an_archive_takes_the_administrator_key_and_the_scope_as_it_was_read`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
 ## OBS-5 — Reserve preview capacity against the combined configuration
 
 A preview shares the SDK's encoding slots with published definitions and other previews. For example,

@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::json;
 use struct_api::observations::model::ObservationActor;
 use struct_api::observations::publication::Publisher;
-use struct_api::observations::request::create_draft;
+use struct_api::observations::request::{create_draft, ArchiveScopeRequest};
 use struct_api::observations::runtime::Descriptor;
 use struct_api::observations::store::{reads_due_by, ObservationStore, StoreError, StoreResult};
 use struct_api::observations::{encodings_by_id, Failure, Observations, ObservationsConfig};
@@ -364,6 +364,190 @@ async fn a_publication_that_reaches_the_scope_s_lock_after_it_moved_on_is_refuse
         "observation_outbox",
     ] {
         assert_eq!(db.count(table).await, 0, "{table}");
+    }
+    db.finish().await;
+}
+
+/// The administrator key, and an API key that may publish.
+async fn keys(db: &TestDb) {
+    sqlx::query(
+        "INSERT INTO struct.keys (id, kind, name, prefix, key_hash, scopes) VALUES \
+         ('admin', 'admin', 'administrator', 'ak-aaaaa', repeat('a', 64), '{}'), \
+         ('publisher', 'api', 'ci', 'sk-aaaaa', repeat('b', 64), '{observations:publish}')",
+    )
+    .execute(&db.admin)
+    .await
+    .unwrap();
+}
+
+fn seen(head: i64, version: i64) -> ArchiveScopeRequest {
+    ArchiveScopeRequest {
+        expected_head_revision: head,
+        expected_archive_version: version,
+    }
+}
+
+fn refused<T: std::fmt::Debug>(result: Result<T, Failure>) -> (u16, String) {
+    match result {
+        Err(Failure::Observation(error)) => (error.status.as_u16(), error.code),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// Until a session of this database waits for a lock.
+async fn until_waiting(db: &TestDb) {
+    let waiting = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    for _ in 0..500 {
+        let found: i64 = sqlx::query_scalar(waiting)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        if found > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("nothing waited for the lock");
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn an_archive_changes_only_the_scope_and_only_for_an_administrator() {
+    let db = TestDb::create("obs_archive_scope").await;
+    let observations = observations(&db, true).await;
+    keys(&db).await;
+    let actor = ObservationActor::key("admin");
+    let draft = observations
+        .create_draft(&actor, &request(0))
+        .await
+        .unwrap();
+    let scope = draft.scope_id.clone();
+    observations.publish(&admin(), &draft.id).await.unwrap();
+    let archive = |caller: Publisher, head, version| {
+        let (observations, scope) = (&observations, &scope);
+        async move {
+            observations
+                .archive_scope(&caller, scope, &seen(head, version))
+                .await
+        }
+    };
+    let not_empty = (409, "scope_not_empty".to_owned());
+    assert_eq!(refused(archive(admin(), 1, 0).await), not_empty);
+    let remove = create_draft(Some(&json!({
+        "serviceName": "checkout", "environment": "production", "target": {"kind": "baseline"},
+        "expectedTargetRevision": 1,
+        "operations": [{"kind": "removeObservation", "observationId": "job.done"}],
+    })))
+    .unwrap();
+    let remove = observations.create_draft(&actor, &remove).await.unwrap();
+    observations.publish(&admin(), &remove.id).await.unwrap();
+    let not_ready = (409, "scope_empty_config_not_ready".to_owned());
+    assert_eq!(refused(archive(admin(), 2, 0).await), not_ready);
+    observations.builder().drain().await;
+
+    // An API key that may publish, however it is described, is not the administrator key.
+    let forbidden = (403, "scope_archive_forbidden".to_owned());
+    for api_key in [true, false] {
+        let publisher = Publisher {
+            key_id: "publisher".into(),
+            api_key,
+            ..admin()
+        };
+        assert_eq!(refused(archive(publisher, 2, 0).await), forbidden);
+    }
+    assert_eq!(archive_state(&db).await, (false, 0, 2));
+
+    let kept = [
+        "observation_publications",
+        "observation_history_records",
+        "observation_outbox",
+        "observation_artifacts",
+        "observation_drafts",
+    ];
+    let mut before = Vec::new();
+    for table in kept {
+        before.push(db.count(table).await);
+    }
+    // What SDKs are offered, whose ETag leaves out only the time of the answer.
+    let now = chrono::Utc::now();
+    let config = || observations.runtime_config("local", "checkout", "production", now);
+    let offered = config().await.unwrap().etag();
+    // The same request four times at once archives once, and each is answered with the scope.
+    let answers = futures_util::future::join_all((0..4).map(|_| archive(admin(), 2, 0))).await;
+    for answer in &answers {
+        let archived = answer.as_ref().unwrap();
+        assert_eq!((archived.archive_version, archived.head_revision), (1, 2));
+        assert_eq!(
+            archived.archived_at,
+            answers[0].as_ref().unwrap().archived_at
+        );
+    }
+    assert_eq!(archive_state(&db).await, (true, 1, 2));
+    for (table, count) in kept.into_iter().zip(before) {
+        assert_eq!(db.count(table).await, count, "{table}");
+    }
+    assert_eq!(config().await.unwrap().etag(), offered);
+
+    let fresh = observations
+        .create_draft(&actor, &request(2))
+        .await
+        .unwrap();
+    observations.publish(&admin(), &fresh.id).await.unwrap();
+    assert_eq!(archive_state(&db).await, (false, 2, 3));
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn an_archive_waits_for_the_scope_s_lock_and_then_checks_the_scope_and_its_caller() {
+    let db = TestDb::create("obs_archive_waits").await;
+    let observations = observations(&db, true).await;
+    keys(&db).await;
+    let draft = observations
+        .create_draft(&ObservationActor::key("admin"), &request(0))
+        .await
+        .unwrap();
+    // A lock held past the archive's wait: busy, and nothing written.
+    let mut holder = db.admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM struct.observation_scopes FOR UPDATE")
+        .fetch_all(&mut *holder)
+        .await
+        .unwrap();
+    let busy = observations
+        .archive_scope(&admin(), &draft.scope_id, &seen(0, 0))
+        .await;
+    assert_eq!(refused(busy), (503, "scope_archive_busy".to_owned()));
+    holder.rollback().await.unwrap();
+    assert_eq!(archive_state(&db).await, (false, 0, 0));
+
+    // Another session changes a row the archive locks, and commits once the archive waits for it.
+    for (change, expected) in [
+        (
+            "UPDATE struct.observation_scopes SET head_revision = head_revision + 1",
+            (409, "scope_archive_conflict"),
+        ),
+        (
+            "DELETE FROM struct.keys WHERE id = 'admin'",
+            (403, "scope_archive_forbidden"),
+        ),
+    ] {
+        let (_, _, head) = archive_state(&db).await;
+        let mut holder = db.admin.begin().await.unwrap();
+        sqlx::query(change).execute(&mut *holder).await.unwrap();
+        let archiving = tokio::spawn({
+            let (observations, scope) = (observations.clone(), draft.scope_id.clone());
+            async move {
+                observations
+                    .archive_scope(&admin(), &scope, &seen(head, 0))
+                    .await
+            }
+        });
+        until_waiting(&db).await;
+        holder.commit().await.unwrap();
+        let (status, code) = refused(archiving.await.unwrap());
+        assert_eq!((status, code.as_str()), expected);
+        assert!(!archive_state(&db).await.0);
     }
     db.finish().await;
 }

@@ -243,7 +243,7 @@
     {"method": "GET", "path": "/observations/drafts/{draft_id}/diff/observations", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
     {"method": "GET", "path": "/observations/scopes", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
     {"method": "GET", "path": "/observations/scopes/{scope_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
-    {"method": "PUT", "path": "/observations/scopes/{scope_id}/archive", "group": "observations", "status": "later", "credential": "admin", "reason": "First release can read archive state but does not change it."},
+    {"method": "PUT", "path": "/observations/scopes/{scope_id}/archive", "group": "observation-archive", "status": "first_release", "credential": "admin", "reason": "In a group of its own: the CLI sends the observations group's routes to Cloud's observability API, which does not serve this one."},
     {"method": "GET", "path": "/observations/scopes/{scope_id}/observations", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
     {"method": "GET", "path": "/observations/scopes/{scope_id}/observations/{observation_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
     {"method": "GET", "path": "/observations/definitions", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
