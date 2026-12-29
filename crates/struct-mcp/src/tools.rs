@@ -14,7 +14,7 @@ use http::Method;
 use serde_json::{json, Map, Value};
 
 /// Where a tool's arguments go besides the path and the query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Body {
     /// No body.
     None,
@@ -22,6 +22,9 @@ pub enum Body {
     Rest,
     /// The value of this one argument, an object, as the JSON body.
     Argument(&'static str),
+    /// What this makes of the arguments [`Body::Rest`] sends, as the JSON body: for a tool that
+    /// takes them in another shape than its route.
+    Shaped(fn(Map<String, Value>) -> Map<String, Value>),
 }
 
 /// Another route a tool may call instead of its own: `method`, `path`, `query` and `body` as
@@ -143,6 +146,86 @@ fn pick_status(arguments: &Map<String, Value>) -> Result<Option<usize>, String> 
     })
 }
 
+/// A synthetic monitor's body: its tools take what counts as a pass as arguments of their own, and
+/// its routes as one object, `assertions`. An argument given as null is one left out.
+fn synthetic_monitor(mut arguments: Map<String, Value>) -> Map<String, Value> {
+    arguments.retain(|_, value| !value.is_null());
+    let assertions: Map<String, Value> = ["statuses", "max_duration_ms", "body_contains"]
+        .into_iter()
+        .filter_map(|name| arguments.remove_entry(name))
+        .collect();
+    if !assertions.is_empty() {
+        arguments.insert("assertions".into(), Value::Object(assertions));
+    }
+    arguments
+}
+
+/// The body of a synthetic monitor's test, which stores nothing: the route takes a definition whole,
+/// and so with a name.
+fn synthetic_monitor_test(arguments: Map<String, Value>) -> Map<String, Value> {
+    let mut body = synthetic_monitor(arguments);
+    body.insert("name".into(), json!("test"));
+    body
+}
+
+/// The request of a synthetic monitor and what counts as a pass, as its create, update and test
+/// take them.
+fn synthetic_monitor_request() -> Map<String, Value> {
+    let fields = json!({
+        "url": {"type": "string", "description": "A public http or https URL. It is shown to every \
+            reader: put a secret in a header, not here"},
+        "method": {"type": "string", "enum": ["GET", "HEAD"]},
+        "headers": {"type": "object", "additionalProperties": {"type": "string"},
+            "description": "Up to 20 request headers, name to value. Values are stored encrypted \
+                and never read back"},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 20,
+            "description": "How long one attempt may take; 10 when left out of a new one"},
+        "statuses": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 10,
+            "description": "Accepted statuses: codes such as \"200\" and classes such as \"2xx\" \
+                (the default)"},
+        "max_duration_ms": {"type": "integer", "minimum": 1, "maximum": 20000,
+            "description": "The longest an answer may take"},
+        "body_contains": {"type": "string", "minLength": 1, "maxLength": 256,
+            "description": "A text the body must contain (GET only), looked for in its first 1 MiB"}
+    });
+    match fields {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+/// A synthetic monitor's fields, as create and update take them.
+fn synthetic_monitor_fields() -> Map<String, Value> {
+    let mut fields = synthetic_monitor_request();
+    for (name, schema) in [
+        (
+            "name",
+            json!({"type": "string", "description": "Unique, 1 to 100 characters"}),
+        ),
+        (
+            "interval_seconds",
+            json!({"type": "integer", "enum": [60, 300, 900, 3600]}),
+        ),
+        (
+            "enabled",
+            json!({"type": "boolean", "description": "False stores it without running it"}),
+        ),
+        (
+            "alert",
+            json!({"type": "boolean", "description": "Whether it has an alert; true for a new one \
+                when left out"}),
+        ),
+        (
+            "notification_group_ids",
+            json!({"type": "array", "items": {"type": "string"}, "maxItems": 20,
+                "description": "Groups the alert notifies (list_notification_groups)"}),
+        ),
+    ] {
+        fields.insert(name.into(), schema);
+    }
+    fields
+}
+
 /// A notification group's destinations, as the group routes take them. A destination's `config`
 /// stays open: the route checks it and names what it refuses.
 fn destinations() -> Value {
@@ -218,6 +301,8 @@ pub fn catalog() -> Vec<ToolDef> {
     let create_monitor = monitor_fields();
     let mut update_monitor = monitor_fields();
     update_monitor.insert("monitor_id".into(), id("The monitor's id"));
+    let mut update_synthetic_monitor = synthetic_monitor_fields();
+    update_synthetic_monitor.insert("monitor_id".into(), id("The synthetic monitor's id"));
     vec![
         // ── Notification groups (the administrator key) ──
         ToolDef {
@@ -548,6 +633,138 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({}), &[]),
             hints: READ,
+            alternates: None,
+        },
+        // ── Synthetic monitors (reading takes monitors:read, everything else the administrator key:
+        // a test and a run make Struct call a URL the caller names) ──
+        ToolDef {
+            name: "list_synthetic_monitors",
+            description: "List the synthetic monitors: the GET or HEAD requests Struct sends to \
+                public endpoints on a schedule. Each has its url, method, interval, what counts as a \
+                pass (assertions), whether it is on, the id of the monitor that alerts for it \
+                (alertMonitorId) and how its last run went: lastRunAt, lastSuccessAt, \
+                lastStatusCode, lastError and consecutiveFailures (failed runs in a row; its alert \
+                fires at 2). Header values are never returned: each header reads back as its name \
+                with the value ********. maxMonitors is how many there can be.",
+            method: Method::GET,
+            path: "/api/synthetic-monitors",
+            query: &[],
+            body: Body::None,
+            schema: object(json!({}), &[]),
+            hints: READ,
+            alternates: None,
+        },
+        ToolDef {
+            name: "get_synthetic_monitor",
+            description: "Read one synthetic monitor: its request, what counts as a pass, its \
+                schedule and its last run. Its runs are stored as the metrics \
+                synthetic.monitor.success, synthetic.monitor.duration, synthetic.monitor.attempts \
+                and synthetic.monitor.tls.days_remaining, with \
+                resource.struct.synthetic.monitor_id set to its id: use query_telemetry for its \
+                history.",
+            method: Method::GET,
+            path: "/api/synthetic-monitors/{monitor_id}",
+            query: &[],
+            body: Body::None,
+            schema: object(
+                json!({"monitor_id": id("The synthetic monitor's id")}),
+                &["monitor_id"],
+            ),
+            hints: READ,
+            alternates: None,
+        },
+        ToolDef {
+            name: "create_synthetic_monitor",
+            description: "Create a synthetic monitor: Struct sends the request on a schedule, stores \
+                each run as metrics, and alerts after two failed runs in a row. It is not run first: \
+                call test_synthetic_monitor with the same request and pass values (url, method, \
+                headers, timeout_seconds, statuses, max_duration_ms, body_contains) to check it. One \
+                that is on has its first run within about a minute. Unless alert is false, a monitor \
+                is created with it (severity critical, named \"Synthetic monitor: <name>\") that \
+                notifies notification_group_ids; if that monitor can't be created the synthetic \
+                monitor is not kept. Refused with 400 unsafe_synthetic_monitor_url for a URL that is \
+                not public or carries credentials, 400 invalid_synthetic_monitor for a definition a \
+                run could not send, and 409 synthetic_monitor_name_taken. A header value given here \
+                reaches your model provider with the rest of this call.",
+            method: Method::POST,
+            path: "/api/synthetic-monitors",
+            query: &[],
+            body: Body::Shaped(synthetic_monitor),
+            schema: object(
+                Value::Object(synthetic_monitor_fields()),
+                &["name", "url"],
+            ),
+            hints: &[Hint::OpenWorld],
+            alternates: None,
+        },
+        ToolDef {
+            name: "update_synthetic_monitor",
+            description: "Change a synthetic monitor. Only supplied fields change. headers replaces \
+                every header: send the ones to keep with the value ******** and they keep their \
+                stored values. statuses, max_duration_ms and body_contains are one group: supplying \
+                any of them replaces all three, so send the ones to keep too. The alert's name, \
+                condition and on/off follow the synthetic monitor; alert: true creates the alert if \
+                there is none and alert: false deletes it. If the answer is an error from the alert \
+                (400, 409, 429 or 503), the synthetic monitor's own change is stored: send the same \
+                change again to bring the alert in step. Refused with 409 synthetic_monitor_changed \
+                when someone else kept changing it: read it and send the change again.",
+            method: Method::PATCH,
+            path: "/api/synthetic-monitors/{monitor_id}",
+            query: &[],
+            body: Body::Shaped(synthetic_monitor),
+            schema: object(Value::Object(update_synthetic_monitor), &["monitor_id"]),
+            hints: &[Hint::Destructive, Hint::Idempotent, Hint::OpenWorld],
+            alternates: None,
+        },
+        ToolDef {
+            name: "delete_synthetic_monitor",
+            description: "Delete a synthetic monitor, its alert and its stored headers. Metrics \
+                already stored stay until they expire.",
+            method: Method::DELETE,
+            path: "/api/synthetic-monitors/{monitor_id}",
+            query: &[],
+            body: Body::None,
+            schema: object(
+                json!({"monitor_id": id("The synthetic monitor's id")}),
+                &["monitor_id"],
+            ),
+            hints: &[Hint::Destructive, Hint::Idempotent],
+            alternates: None,
+        },
+        ToolDef {
+            name: "test_synthetic_monitor",
+            description: "Make one run of a definition now and return how it went. Nothing is stored \
+                and no alert is created. Returns passed, attempts (2 when the first attempt failed \
+                and was tried once more), statusCode, durationSeconds and, on a fail, errorType \
+                (dns, connect, tls, timeout, status, assertion, redirect or unsafe_url) and error. \
+                It can take up to about 50 seconds for an endpoint that does not answer. Refused \
+                with 503 runner_busy when Struct could not make the run just now: nothing was learnt \
+                about the endpoint, so try again in a few seconds. The arguments are \
+                create_synthetic_monitor's request and pass values.",
+            method: Method::POST,
+            path: "/api/synthetic-monitors/test",
+            query: &[],
+            body: Body::Shaped(synthetic_monitor_test),
+            schema: object(Value::Object(synthetic_monitor_request()), &["url"]),
+            hints: &[Hint::OpenWorld],
+            alternates: None,
+        },
+        ToolDef {
+            name: "run_synthetic_monitor",
+            description: "Make one run of a stored synthetic monitor now and return how it went, as \
+                test_synthetic_monitor does. Nothing is stored: not its metrics, not its last run, \
+                not when its next run is due, not the count its alert reads, so it neither fires nor \
+                resolves an alert. Refused with 503 runner_busy when Struct could not make the run \
+                just now.",
+            method: Method::POST,
+            path: "/api/synthetic-monitors/{monitor_id}/run",
+            query: &[],
+            body: Body::None,
+            schema: object(
+                json!({"monitor_id": id("The synthetic monitor's id")}),
+                &["monitor_id"],
+            ),
+            hints: &[Hint::OpenWorld],
             alternates: None,
         },
         // ── Telemetry ──

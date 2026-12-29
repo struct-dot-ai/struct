@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::Router;
@@ -18,6 +19,7 @@ use struct_api::observations::{MemoryObservations, Observations, ObservationsCon
 use struct_api::store::monitoring::{MemoryMonitorStore, Monitoring, SaveChecks, TableResolver};
 use struct_api::store::telemetry::{MemoryTelemetry, Telemetry};
 use struct_api::store::MemoryStore;
+use struct_api::synthetic::{HeaderSealer, Refusal, Synthetics};
 use struct_api::time::FixedClock;
 use struct_api::{router, ApiConfig, App, AppParts, InstallationKeys, Limits};
 use struct_mcp::{origin, McpConfig};
@@ -43,6 +45,21 @@ pub struct Server {
 impl Server {
     pub async fn start() -> Server {
         Self::start_with(|app| app).await
+    }
+
+    /// A server that also keeps synthetic monitors, in memory, whose requests reach only public
+    /// addresses, as a server's do unless its operator allows more.
+    pub async fn with_synthetics() -> Server {
+        Self::start_with(|app| {
+            app.with_synthetics(
+                Synthetics {
+                    retry_pause: Duration::ZERO,
+                    ..Synthetics::in_memory()
+                }
+                .with_header_sealer(Arc::new(Sealer)),
+            )
+        })
+        .await
     }
 
     /// A server that also reads telemetry, from an empty store in memory.
@@ -191,15 +208,39 @@ impl Server {
         body["result"].clone()
     }
 
-    pub async fn tool_names(&self, key: &str) -> Vec<String> {
+    pub async fn tools(&self, key: &str) -> Vec<Value> {
         let (status, body) = self.modern(key, "tools/list", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        body["result"]["tools"]
-            .as_array()
-            .unwrap()
+        body["result"]["tools"].as_array().unwrap().clone()
+    }
+
+    pub async fn tool_names(&self, key: &str) -> Vec<String> {
+        self.tools(key)
+            .await
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    /// The names of the tools `key` sees out of `names`, in order.
+    pub async fn seen(&self, key: &str, names: &[&'static str]) -> Vec<&'static str> {
+        let seen = self.tool_names(key).await;
+        let mut names = names.to_vec();
+        names.retain(|name| seen.iter().any(|tool| tool == name));
+        names
+    }
+}
+
+/// Keeps header values as JSON: what a real one encrypts is tested where it is.
+struct Sealer;
+
+impl HeaderSealer for Sealer {
+    fn seal(&self, _id: &str, headers: &[(String, String)]) -> Result<String, Refusal> {
+        Ok(json!(headers).to_string())
+    }
+
+    fn open(&self, _id: &str, sealed: &str) -> Result<Vec<(String, String)>, String> {
+        serde_json::from_str(sealed).map_err(|error| error.to_string())
     }
 }
 

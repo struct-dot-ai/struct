@@ -123,8 +123,8 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
 
 ## The MCP server
 
-The [MCP server](mcp.md) at `/mcp` has tools for notification groups, monitors, firings, telemetry
-and Observations. It does not have:
+The [MCP server](mcp.md) at `/mcp` has tools for notification groups, monitors, firings, synthetic
+monitors, telemetry and Observations. It does not have:
 
 - **Tools for keys.** Use the API for them.
 - **`stop_observation`.** Stop a baseline Observation with a `stopObservation` draft and its

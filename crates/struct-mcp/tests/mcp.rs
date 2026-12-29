@@ -245,9 +245,11 @@ async fn a_key_sees_and_calls_only_what_its_routes_let_it() {
             "get_monitor",
             "get_monitor_firing",
             "get_monitor_timeseries",
+            "get_synthetic_monitor",
             "list_monitor_firings",
             "list_monitor_templates",
             "list_monitors",
+            "list_synthetic_monitors",
             "preview_monitor",
         ]
     );
