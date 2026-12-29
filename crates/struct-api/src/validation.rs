@@ -458,21 +458,28 @@ pub fn required<'a>(
     }
 }
 
+fn datetime_parsing(
+    issues: &mut Issues,
+    at: &Path,
+    value: &Value,
+    reason: &str,
+) -> Option<DateTime<Utc>> {
+    issues.push(
+        "datetime_parsing",
+        at,
+        format!("Input should be a valid datetime, {reason}"),
+        value.clone(),
+        Some(json!({ "error": reason })),
+    );
+    None
+}
+
 /// A datetime field: ISO 8601 text or Unix seconds. Text without an offset is UTC.
 pub fn datetime(issues: &mut Issues, at: &Path, value: &Value) -> Option<DateTime<Utc>> {
     match value {
         Value::String(text) => match time::parse_datetime_text(text) {
             Ok(at_time) => Some(at_time),
-            Err(reason) if reason == time::IN_YEAR_0 => {
-                issues.push(
-                    "datetime_parsing",
-                    at,
-                    format!("Input should be a valid datetime, {reason}"),
-                    value.clone(),
-                    Some(json!({ "error": reason })),
-                );
-                None
-            }
+            Err(reason) if reason == time::IN_YEAR_0 => datetime_parsing(issues, at, value, reason),
             Err(reason) => {
                 issues.push(
                     "datetime_from_date_parsing",
@@ -484,18 +491,9 @@ pub fn datetime(issues: &mut Issues, at: &Path, value: &Value) -> Option<DateTim
                 None
             }
         },
-        Value::Number(number) => match number.as_f64().and_then(time::datetime_from_number) {
-            Some(at_time) => Some(at_time),
-            None => {
-                issues.push(
-                    "datetime_parsing",
-                    at,
-                    "Input should be a valid datetime",
-                    value.clone(),
-                    None,
-                );
-                None
-            }
+        Value::Number(number) => match time::unix_time(number.as_f64().unwrap_or(f64::INFINITY)) {
+            Ok(at_time) => Some(at_time),
+            Err(reason) => datetime_parsing(issues, at, value, reason),
         },
         other => {
             issues.push(
@@ -1122,6 +1120,30 @@ mod tests {
                 json!({"detail": [{"type": "json_invalid", "loc": ["body", position], "msg": "JSON decode error",
                     "input": {}, "ctx": {"error": reason}}]}),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_time_no_datetime_holds_is_refused_as_the_hosted_api_refuses_it() {
+        let after = "dates after 9999 are not supported as unix timestamps";
+        let before = "dates before 0000 are not supported as unix timestamps";
+        for (value, reason) in [
+            // Unix time in microseconds.
+            (json!(1_766_200_000_000_000_i64), after),
+            (json!(1e20), after),
+            (json!(-1e14), before),
+            (json!("0000-01-01T00:00:00Z"), "year 0 is out of range"),
+        ] {
+            let mut issues = Issues::new();
+            assert_eq!(datetime(&mut issues, &Path::body(), &value), None);
+            assert_eq!(
+                ApiError::validation(issues.into_vec()).body(),
+                json!({ "detail": [{
+                    "type": "datetime_parsing", "loc": ["body"], "input": value,
+                    "msg": format!("Input should be a valid datetime, {reason}"),
+                    "ctx": { "error": reason },
+                }] })
             );
         }
     }

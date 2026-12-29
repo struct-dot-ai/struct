@@ -7,7 +7,9 @@
 
 use std::sync::Mutex;
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, TimeZone, Utc,
+};
 use serde::Serializer;
 
 /// Where the server reads the time. Tests use [`FixedClock`].
@@ -98,17 +100,43 @@ pub fn parse_datetime_text(text: &str) -> Result<DateTime<Utc>, &'static str> {
             return whole;
         }
         if let Some(at) = text.parse::<f64>().ok().and_then(datetime_from_number) {
-            return Ok(at);
+            return in_years_held(at);
         }
     }
-    if let Some(at) = parse_datetime(text.as_bytes()) {
-        return Ok(at);
+    let at = match parse_datetime(text.as_bytes()) {
+        Some(at) => at,
+        None => {
+            let date = parse_date_prefix(text.as_bytes())?;
+            if text.len() > 10 {
+                return Err("unexpected extra characters at the end of the input");
+            }
+            Utc.from_utc_datetime(&date.and_time(NaiveTime::MIN))
+        }
+    };
+    // The year as written counts, whatever year its offset makes it in UTC.
+    if text.starts_with("0000") {
+        return Err(IN_YEAR_0);
     }
-    let date = parse_date_prefix(text.as_bytes())?;
-    if text.len() > 10 {
-        return Err("unexpected extra characters at the end of the input");
+    Ok(at)
+}
+
+/// Unix time in the years 1 to 9999, which Python's `datetime` holds, or the hosted API's refusal.
+fn in_years_held(at: DateTime<Utc>) -> Result<DateTime<Utc>, &'static str> {
+    match at.year() {
+        1..=9999 => Ok(at),
+        0 => Err(IN_YEAR_0),
+        ..0 => Err(BEFORE_YEAR_0),
+        _ => Err(AFTER_YEAR_9999),
     }
-    Ok(Utc.from_utc_datetime(&date.and_time(NaiveTime::MIN)))
+}
+
+/// A number given for a datetime ([`datetime_from_number`]), or why the hosted API refuses it.
+pub fn unix_time(number: f64) -> Result<DateTime<Utc>, &'static str> {
+    match datetime_from_number(number) {
+        Some(at) => in_years_held(at),
+        None if number < 0.0 => Err(BEFORE_YEAR_0),
+        None => Err(AFTER_YEAR_9999),
+    }
 }
 
 /// The hosted API's refusal of whole-number Unix time before the year 0.
@@ -392,5 +420,34 @@ mod tests {
         // Past a signed 64-bit number the digits are read as a date, as the hosted API reads them.
         let past = parse_datetime_text("9223372036854775808").unwrap_err();
         assert_ne!(past, AFTER_YEAR_9999);
+    }
+
+    #[test]
+    fn a_time_outside_the_years_1_to_9999_is_refused() {
+        // Unix time in microseconds, which reads as milliseconds of the year 57938.
+        for (number, expected) in [
+            (1_766_200_000_000_000.0, Err(AFTER_YEAR_9999)),
+            (253_402_300_800_000.0, Err(AFTER_YEAR_9999)),
+            (f64::MAX, Err(AFTER_YEAR_9999)),
+            (-62_135_596_801_000.0, Err(IN_YEAR_0)),
+            (-100_000_000_000_000.0, Err(BEFORE_YEAR_0)),
+            (f64::MIN, Err(BEFORE_YEAR_0)),
+            (1_766_200_000.0, Ok(at("2025-12-20T03:06:40Z"))),
+        ] {
+            assert_eq!(unix_time(number), expected, "{number}");
+        }
+        for (text, expected) in [
+            ("0000-01-01", Err(IN_YEAR_0)),
+            ("0000-12-31T23:30:00-01:00", Err(IN_YEAR_0)),
+            ("0000-02-30", Err("day value is outside expected range")),
+            ("1766200000000000.5", Err(AFTER_YEAR_9999)),
+            // Written in those years, though in UTC it is past them.
+            (
+                "9999-12-31T23:30:00-01:00",
+                Ok(at("9999-12-31T23:30:00Z") + Duration::hours(1)),
+            ),
+        ] {
+            assert_eq!(parse_datetime_text(text), expected, "{text}");
+        }
     }
 }
