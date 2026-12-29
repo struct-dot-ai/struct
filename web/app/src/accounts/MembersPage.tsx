@@ -12,6 +12,7 @@ import {
   invite,
   makeResetLink,
   memberReads,
+  membersQuery,
   removeMember,
   revokeInvitation,
   setRole,
@@ -102,11 +103,7 @@ export function MembersPage() {
   const { csrf, me, signal } = useSession();
   const client = useQueryClient();
   const isAdmin = me.permission === 'admin';
-  const members = useQuery({
-    queryKey: ['members'],
-    queryFn: ({ signal }) => memberReads.members(csrf, signal),
-    staleTime: 30_000,
-  });
+  const members = useQuery(membersQuery(csrf));
   const invitations = useQuery({
     queryKey: ['invitations'],
     queryFn: ({ signal }) => memberReads.invitations(csrf, signal),

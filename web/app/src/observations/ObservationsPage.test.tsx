@@ -205,6 +205,72 @@ it('keeps the earlier History entries and retries the failed cursor, without loo
   ]);
 });
 
+const riley = {
+  userId: 'user-riley',
+  email: 'riley@example.test',
+  name: ' Riley Example ',
+  role: 'admin',
+  joinedAt: '2026-01-01T00:00:00Z',
+};
+const unnamed = { ...riley, userId: 'user-unnamed', email: 'unnamed@example.test', name: null };
+
+function by(userId: string, channel: string, revision: number) {
+  return { ...entry, id: `by-${revision}`, revision, actor: { kind: 'person', channel, userId } };
+}
+
+it('names the people in History, never by email, from one read of the members', async () => {
+  const sent = stubServer((request) => {
+    if (request.url === '/api/members') return json(200, { members: [riley, unnamed] });
+    if (request.url === `${root}/history`) {
+      return json(200, {
+        entries: [
+          by(riley.userId, 'web', 12),
+          by(riley.userId, 'cli', 11),
+          by(unnamed.userId, 'web', 10),
+          by('user-removed', 'unknown', 9),
+          { ...entry, id: 'none', revision: 8, actor: null },
+          entry,
+        ],
+      });
+    }
+    return read(request);
+  });
+  open('/observations/history');
+  expect(await screen.findByText('Riley Example via web')).toBeVisible();
+  expect(
+    screen.getAllByRole('listitem').map((item) => item.querySelectorAll('p')[1].textContent)
+  ).toEqual([
+    'Riley Example via web',
+    'Riley Example via CLI',
+    'Workspace member via web',
+    'Workspace member',
+    'Unknown actor',
+    'API key',
+  ]);
+  expect(sent.filter(({ url }) => url === '/api/members')).toHaveLength(1);
+  expect(document.body.textContent).not.toContain('@example.test');
+  expect(document.body.textContent).not.toContain('user-');
+});
+
+it('says who added an observation by name, and what they are when the members are refused', async () => {
+  let members = json(200, { members: [riley] });
+  stubServer((request) => {
+    if (request.url === '/api/members') return members;
+    if (request.url.startsWith(`${root}/history?`)) {
+      return json(200, { entries: [entry, by(riley.userId, 'web', 6)] });
+    }
+    return read(request);
+  });
+  const view = open(detail);
+  expect(await screen.findByText('Riley Example via web')).toBeVisible();
+  expect(screen.getByText('Added by').nextSibling).toHaveTextContent('Riley Example via web');
+  view.unmount();
+
+  members = json(403, { detail: { code: 'admin_required', message: 'Admins only.' } });
+  open(detail);
+  expect(await screen.findByText('Workspace member via web')).toBeVisible();
+});
+
 it.each([
   [401, 'Your session has ended. Sign in again.'],
   [403, 'Your role does not allow this.'],

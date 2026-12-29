@@ -8,6 +8,7 @@ export type {
   ObservationSource,
   QueryTelemetry,
 } from './source';
+export { changeActor, type ObservationActor } from './changeActor';
 export { ObservationsListPage } from './ObservationsListPage';
 export { ObservationHistory, ObservationReadPane } from './ObservationHistory';
 export { ObservationPage } from './ObservationPage';

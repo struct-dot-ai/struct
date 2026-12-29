@@ -1,13 +1,15 @@
-import type {
-  ObservationApi,
-  ObservationChanges,
-  ObservationHistoryEntry,
+import {
+  changeActor,
+  type ObservationActor,
+  type ObservationApi,
+  type ObservationChanges,
+  type ObservationHistoryEntry,
 } from 'struct-web-ui/observations';
 import { ApiError, apiRequest, describeApiError, NOT_STRUCT, withParams } from '../api';
 
 type Answer<K extends keyof ObservationApi> = Awaited<ReturnType<ObservationApi[K]>>;
 type HistoryEntry = Omit<ObservationHistoryEntry, 'actor'> & {
-  actor?: { kind: string; channel: string } | null;
+  actor?: ObservationActor | null;
 };
 
 function invalid(): never {
@@ -123,7 +125,7 @@ export function observationApi(csrf: string): ObservationApi {
       return {
         entries: data.entries.map(({ actor, ...entry }) => ({
           ...entry,
-          actor: actor?.kind === 'api_key' ? { label: 'API key' } : null,
+          actor: changeActor(actor),
         })),
         nextCursor: data.nextCursor,
       };
