@@ -21,22 +21,21 @@ const SIGNAL_ORDER: ReadonlyArray<{ key: SignalKey; label: string }> = [
   { key: 'logs', label: 'Logs' },
   { key: 'metrics', label: 'Metrics' },
 ];
-
 const fullCount = new Intl.NumberFormat('en-US');
 
 /** `GET /api/telemetry/services` window for a range: 1m–30d matches; fixed/<1m falls back to 7d. */
 export function signalsWindowFor(state: TimeRangeState): SignalsWindow {
   if ('range' in state) {
     const range = state.range.trim();
-    const duration = rangeDuration(range);
-    const seconds = duration !== null ? Math.round(duration / 1000) : null;
+    const ms = rangeDuration(range);
+    const sec = ms !== null ? Math.round(ms / 1000) : null;
     if (
-      seconds !== null &&
-      seconds >= MIN_SERVICES_LOOKBACK_SECONDS &&
-      seconds <= MAX_SERVICES_LOOKBACK_SECONDS
+      sec !== null &&
+      sec >= MIN_SERVICES_LOOKBACK_SECONDS &&
+      sec <= MAX_SERVICES_LOOKBACK_SECONDS
     ) {
       return {
-        sinceSeconds: seconds,
+        sinceSeconds: sec,
         shortLabel: `last ${range}`,
         longLabel: rangeLabel(range).toLowerCase(),
         matchesRange: true,
@@ -57,12 +56,8 @@ function signalCount(value: unknown): number | undefined {
   return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? count : undefined;
 }
 
-/** Parses a `GET /api/telemetry/services` answer into service names, per-signal counts and truncation. */
-export function readServiceArrivals(data: unknown): {
-  names: string[];
-  byService: Map<string, ServiceSignals>;
-  truncated: boolean;
-} {
+/** Parses `GET /api/telemetry/services` into service names, per-signal counts and truncation. */
+export function readServiceArrivals(data: unknown) {
   const names: string[] = [];
   const byService = new Map<string, ServiceSignals>();
   if (!isRecord(data) || !Array.isArray(data.services)) {
@@ -96,15 +91,14 @@ export function signalEntries(signals: ServiceSignals | undefined) {
 
 export function signalsSummary(
   signals: ServiceSignals | undefined,
-  window: SignalsWindow,
-  truncated = false
+  w: SignalsWindow,
+  trunc = false
 ) {
   const entries = signalEntries(signals);
   if (!entries.length) {
-    return truncated
-      ? `Signal counts unavailable (${window.longLabel}; response truncated at 1,000 services)`
-      : `No telemetry records in the ${window.longLabel}`;
+    return trunc
+      ? `Signal counts unavailable (${w.longLabel}; response truncated at 1,000 services)`
+      : `No telemetry records in the ${w.longLabel}`;
   }
-  const counts = entries.map((e) => `${e.label}: ${fullCount.format(e.count)}`).join(' · ');
-  return `${counts} (${window.longLabel})`;
+  return `${entries.map((e) => `${e.label}: ${fullCount.format(e.count)}`).join(' · ')} (${w.longLabel})`;
 }

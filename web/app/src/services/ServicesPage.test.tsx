@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { useSearch } from '../search/useSearch';
 import { json, renderSignedIn, stubServer, type SentRequest } from '../test/server';
 import { ServicesPage } from './ServicesPage';
 
@@ -25,47 +26,36 @@ function telemetry(document: Document) {
   };
 }
 
-const arrivalRow = (
-  serviceName: string,
-  counts: { traces?: number; logs?: number; metrics?: number }
-) => ({
+type Counts = { traces?: number; logs?: number; metrics?: number };
+const row = (serviceName: string, c: Counts) => ({
   serviceName,
-  traces: counts.traces !== undefined ? { count: counts.traces } : null,
-  logs: counts.logs !== undefined ? { count: counts.logs } : null,
-  metrics: counts.metrics !== undefined ? { count: counts.metrics } : null,
+  traces: c.traces !== undefined ? { count: c.traces } : null,
+  logs: c.logs !== undefined ? { count: c.logs } : null,
+  metrics: c.metrics !== undefined ? { count: c.metrics } : null,
 });
 
-function serviceArrivals(url: string) {
-  const sinceSeconds = Number(
-    new URL(url, 'http://app.test').searchParams.get('since_seconds') ?? '604800'
-  );
-  if (sinceSeconds === 604800) {
-    return {
-      since: '2026-12-22T09:00:00Z',
-      truncated: false,
-      services: [
-        arrivalRow('audit-logger', { logs: 2500 }),
-        arrivalRow('cart', { traces: 9000, logs: 1200 }),
-        arrivalRow('checkout=blue', { traces: 45000, metrics: 18000 }),
-        arrivalRow('incomplete-traces', { traces: 18 }),
-        arrivalRow('quiet', { metrics: 30 }),
-        arrivalRow('struct-ingest', { metrics: 48200 }),
-      ],
-    };
-  }
-  const s = sinceSeconds === 14400 ? 2 : 1;
-  return {
-    since: '2026-12-29T08:00:00Z',
-    truncated: false,
-    services: [
-      arrivalRow('audit-logger', { logs: 42 * s }),
-      arrivalRow('cart', { traces: 320 * s, logs: 85 * s }),
-      arrivalRow('checkout=blue', { traces: 1500 * s, metrics: 600 * s }),
-      arrivalRow('incomplete-traces', { traces: 18 * s }),
-      ...(sinceSeconds === 2592000 ? [arrivalRow('legacy=logs', { logs: 140 })] : []),
-      arrivalRow('struct-ingest', { metrics: 4820 * s }),
-    ],
-  };
+function serviceArrivals(url: string, ingest7d = 48200, ingest1h = 4820) {
+  const since = Number(new URL(url, 'http://app.test').searchParams.get('since_seconds') ?? 604800);
+  const s = since === 14400 ? 2 : 1;
+  const services =
+    since === 604800
+      ? [
+          row('audit-logger', { logs: 2500 }),
+          row('cart', { traces: 9000, logs: 1200 }),
+          row('checkout=blue', { traces: 45000, metrics: 18000 }),
+          row('incomplete-traces', { traces: 18 }),
+          row('quiet', { metrics: 30 }),
+          row('struct-ingest', { metrics: ingest7d }),
+        ]
+      : [
+          row('audit-logger', { logs: 42 * s }),
+          row('cart', { traces: 320 * s, logs: 85 * s }),
+          row('checkout=blue', { traces: 1500 * s, metrics: 600 * s }),
+          row('incomplete-traces', { traces: 18 * s }),
+          ...(since === 2592000 ? [row('legacy=logs', { logs: 140 })] : []),
+          row('struct-ingest', { metrics: (since === 3600 ? ingest1h : 4820) * s }),
+        ];
+  return { since: '2026-12-22T09:00:00Z', truncated: false, services };
 }
 
 function struct({ url, body }: SentRequest) {
@@ -153,27 +143,30 @@ function drawn(chart: HTMLElement) {
   }));
 }
 
-function serviceGets(sent: SentRequest[], sinceSeconds?: number) {
-  return sent.filter(({ url }) =>
-    sinceSeconds === undefined
-      ? url.startsWith('/api/telemetry/services')
-      : url === `/api/telemetry/services?since_seconds=${sinceSeconds}`
-  );
-}
-
-function healthyRow(service: string) {
-  return within(screen.getByRole('region', { name: 'Healthy' }))
+const SVC = '/api/telemetry/services';
+const svcUrl = (s: number) => `${SVC}?since_seconds=${s}`;
+const svcGets = (sent: SentRequest[], s?: number) =>
+  sent.filter(({ url }) => (s === undefined ? url.startsWith(SVC) : url === svcUrl(s)));
+const err503 = (message: string) => json(503, { detail: { code: 'unavailable', message } });
+const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+const col = (name: RegExp) => screen.findByRole('columnheader', { name });
+const healthyRow = (name: string) =>
+  within(screen.getByRole('region', { name: 'Healthy' }))
     .getAllByRole('row')
-    .find((item) => within(item).queryByRole('link', { name: service }))!;
-}
-
-const healthySignalCell = (service: string) => within(healthyRow(service)).getAllByRole('cell')[1];
-
-const rowValues = (row: HTMLElement) =>
-  within(row)
+    .find((r) => within(r).queryByRole('link', { name }))!;
+const cell1 = (name: string) => within(healthyRow(name)).getAllByRole('cell')[1];
+const rowValues = (r: HTMLElement) =>
+  within(r)
     .getAllByRole('cell')
     .slice(1)
     .map((c) => c.textContent);
+
+function LoadedSearch({ query }: { query: string }) {
+  const req = { query, page: null, enabled: true };
+  const { search } = useSearch([{ title: 'Services', url: '/services' }], req);
+  const hits = (search.data?.results ?? []).filter((r) => r.type === 'service').map((r) => r.title);
+  return <output aria-label="Search matches">{hits.join(',')}</output>;
+}
 
 describe('ServicesPage', () => {
   it('reads services, their traffic and their monitors from the open API', async () => {
@@ -181,33 +174,18 @@ describe('ServicesPage', () => {
     renderSignedIn(<ServicesPage />);
 
     const tile = await screen.findByRole('article', { name: 'cart' });
-    for (const text of [
-      'Firing',
-      '38 min',
-      'Cart errors',
-      'Traces',
-      '320',
-      'Logs',
-      '85',
-      'last 1h',
-    ]) {
-      expect(within(tile).getByText(text)).toBeInTheDocument();
-    }
+    const tileText = ['Firing', '38 min', 'Cart errors', 'Traces', '320', 'Logs', '85', 'last 1h'];
+    for (const t of tileText) expect(within(tile).getByText(t)).toBeInTheDocument();
     expect(within(tile).getByRole('img', { name: 'cart error rate' })).toBeInTheDocument();
 
     const healthy = screen.getByRole('region', { name: 'Healthy' });
-    const headers = within(healthy)
+    const cols = within(healthy)
       .getAllByRole('columnheader')
       .map((c) => c.textContent?.replace(/i$/, ''));
-    expect(headers).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
+    expect(cols).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
     const rows = within(healthy).getAllByRole('row').slice(1);
-    expect(rows.map((r) => within(r).getAllByRole('cell')[0].textContent)).toEqual([
-      'checkout=blue',
-      'audit-logger',
-      'incomplete-traces',
-      'quiet',
-      'struct-ingest',
-    ]);
+    const names = ['checkout=blue', 'audit-logger', 'incomplete-traces', 'quiet', 'struct-ingest'];
+    expect(rows.map((r) => within(r).getAllByRole('cell')[0].textContent)).toEqual(names);
     expect(rowValues(rows[1])).toEqual(['Logs42', '–', '–', '–']);
     expect(rowValues(rows[2])).toEqual(['Traces18', '–', '–', '–']);
     expect(within(rows[4]).getAllByRole('cell')[1]).toHaveAttribute(
@@ -215,30 +193,20 @@ describe('ServicesPage', () => {
       'Metrics: 4,820 (last 1 hour)'
     );
     expect(rowValues(rows[4])).toEqual(['Metrics4.8K', '–', '–', '–']);
-
     expect(within(tile).getByRole('link', { name: 'cart' })).toHaveAttribute(
       'href',
       '/services/cart'
     );
-    const links = new Set(
+    const hrefs = new Set(
       within(healthy)
         .getAllByRole('link')
         .map((l) => l.getAttribute('href'))
     );
-    expect([...links]).toEqual([
-      '/services/checkout%3Dblue',
-      '/services/audit-logger',
-      '/services/incomplete-traces',
-      '/services/quiet',
-      '/services/struct-ingest',
-    ]);
+    expect([...hrefs]).toEqual(names.map((n) => `/services/${encodeURIComponent(n)}`));
 
-    const serviceReads = serviceGets(sent);
-    expect(serviceReads.map(({ url }) => url).sort()).toEqual([
-      '/api/telemetry/services?since_seconds=3600',
-      '/api/telemetry/services?since_seconds=604800',
-    ]);
-    expect(serviceReads.every(({ init }) => (init.method ?? 'GET') === 'GET')).toBe(true);
+    const reads = svcGets(sent);
+    expect(reads.map(({ url }) => url).sort()).toEqual([svcUrl(3600), svcUrl(604800)]);
+    expect(reads.every(({ init }) => (init.method ?? 'GET') === 'GET')).toBe(true);
     const queries = sent.filter(({ url }) => url === '/api/telemetry/query');
     expect(queries.map(({ init }) => init.method)).toEqual(['POST', 'POST']);
     const docs = queries.map(
@@ -253,143 +221,177 @@ describe('ServicesPage', () => {
       target: { value: 'zzz' },
     });
     expect(screen.getByText('No services match')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Show all services' }));
+    click('Show all services');
     expect(screen.getByRole('article', { name: 'cart' })).toBeInTheDocument();
   });
 
-  it('tracks selected relative ranges, reuses 7d inventory, refreshes stale reselections and falls back on fixed windows', async () => {
+  it('tracks ranges, refreshes stale 1h and shared 7d with search, guards in-flight reselections and falls back on fixed windows', async () => {
     let ingest1h = 4820;
-    const sent = stubServer((request) => {
-      if (request.url === '/api/telemetry/services?since_seconds=3600') {
-        const res = serviceArrivals(request.url);
-        res.services[res.services.length - 1] = arrivalRow('struct-ingest', { metrics: ingest1h });
-        return json(200, res);
+    let ingest7d = 48200;
+    let defer7d = false;
+    let pending: { signal?: AbortSignal | null; resolve: (r: Response) => void } | undefined;
+    const sent = stubServer((req) => {
+      if (req.url === svcUrl(604800) && defer7d) {
+        defer7d = false;
+        return new Promise<Response>((resolve) => {
+          pending = { signal: req.init.signal, resolve };
+        });
       }
-      return struct(request);
+      if (req.url.startsWith(SVC)) return json(200, serviceArrivals(req.url, ingest7d, ingest1h));
+      return struct(req);
     });
-    const { client } = renderSignedIn(<ServicesPage />);
-    client.setDefaultOptions({ queries: { retry: false, staleTime: 5 * 60 * 1000 } });
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+    try {
+      const { client } = renderSignedIn(
+        <>
+          <ServicesPage />
+          <LoadedSearch query="ingest" />
+        </>
+      );
+      client.setDefaultOptions({ queries: { retry: false, staleTime: 5 * MINUTE } });
+      expect(await col(/Signals \(last 1h\)/)).toBeVisible();
+      const searchOut = () => screen.getByLabelText('Search matches');
+      await waitFor(() => expect(searchOut()).toHaveTextContent('struct-ingest'));
 
-    const clickRange = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
-    const col = (name: RegExp) => screen.findByRole('columnheader', { name });
-    expect(await col(/Signals \(last 1h\)/)).toBeVisible();
+      ingest1h = 7777;
+      nowSpy.mockReturnValue(baseNow + 6 * MINUTE);
+      const posts = sent.filter(({ url }) => url === '/api/telemetry/query').length;
+      click('1h, last 1 hour');
+      await waitFor(() => expect(svcGets(sent, 3600)).toHaveLength(2));
+      expect(sent.filter(({ url }) => url === '/api/telemetry/query').length).toBeGreaterThan(
+        posts
+      );
+      await waitFor(() => expect(cell1('struct-ingest')).toHaveTextContent('Metrics7.8K'));
 
-    ingest1h = 7777;
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * MINUTE);
-    const postsBefore = sent.filter(({ url }) => url === '/api/telemetry/query').length;
-    clickRange('1h, last 1 hour');
-    await waitFor(() => expect(serviceGets(sent, 3600)).toHaveLength(2));
-    expect(sent.filter(({ url }) => url === '/api/telemetry/query').length).toBeGreaterThan(
-      postsBefore
-    );
-    await waitFor(() =>
-      expect(healthySignalCell('struct-ingest')).toHaveTextContent('Metrics7.8K')
-    );
-    nowSpy.mockRestore();
+      const readsBefore7d = svcGets(sent).length;
+      nowSpy.mockReturnValue(baseNow + 1 * MINUTE);
+      click('7d, last 7 days');
+      expect(await col(/Signals \(last 7d\)/)).toBeVisible();
+      expect(cell1('quiet')).toHaveTextContent('Metrics30');
+      expect(svcGets(sent)).toHaveLength(readsBefore7d);
 
-    const readsBefore7d = serviceGets(sent).length;
-    clickRange('7d, last 7 days');
-    expect(await col(/Signals \(last 7d\)/)).toBeVisible();
-    expect(healthySignalCell('quiet')).toHaveTextContent('Metrics30');
-    expect(serviceGets(sent)).toHaveLength(readsBefore7d);
+      ingest7d = 61200;
+      nowSpy.mockReturnValue(baseNow + 7 * MINUTE);
+      click('7d, last 7 days');
+      await waitFor(() => expect(cell1('struct-ingest')).toHaveTextContent('Metrics61.2K'));
+      expect(svcGets(sent, 604800)).toHaveLength(2);
+      expect(searchOut()).toHaveTextContent('struct-ingest');
 
-    clickRange('4h, last 4 hours');
-    expect(await col(/Signals \(last 4h\)/)).toBeVisible();
-    expect(serviceGets(sent, 14400)).toHaveLength(1);
-    expect(healthySignalCell('struct-ingest')).toHaveTextContent('Metrics9.6K');
+      const startDeferred = async (min: number, expected: number) => {
+        defer7d = true;
+        nowSpy.mockReturnValue(baseNow + min * MINUTE);
+        click('7d, last 7 days');
+        await waitFor(() => expect(svcGets(sent, 604800)).toHaveLength(expected));
+        const active = pending!;
+        nowSpy.mockReturnValue(baseNow + (min + 1) * MINUTE);
+        click('7d, last 7 days');
+        expect(svcGets(sent, 604800)).toHaveLength(expected);
+        expect(active.signal?.aborted).toBe(false);
+        return active;
+      };
+      const okReq = await startDeferred(13, 3);
+      okReq.resolve(json(200, serviceArrivals(svcUrl(604800), 72400)));
+      await waitFor(() => expect(cell1('struct-ingest')).toHaveTextContent('Metrics72.4K'));
+      expect(svcGets(sent, 604800)).toHaveLength(3);
 
-    clickRange('30d, last 30 days');
-    expect(await col(/Signals \(last 30d\)/)).toBeVisible();
-    const legacy = healthyRow('legacy=logs');
-    expect(within(legacy).getByRole('link', { name: 'legacy=logs' })).toHaveAttribute(
-      'href',
-      '/services/legacy%3Dlogs?range=30d'
-    );
-    expect(rowValues(legacy)).toEqual(['Logs140', '–', '–', '–']);
+      const errReq = await startDeferred(20, 4);
+      errReq.resolve(err503('Shared 7d refresh down.'));
+      expect(await screen.findByText('Could not load services')).toBeInTheDocument();
+      expect(screen.getByText('Shared 7d refresh down.')).toBeInTheDocument();
+      ingest7d = 83500;
+      click('Try again');
+      await waitFor(() => expect(cell1('struct-ingest')).toHaveTextContent('Metrics83.5K'));
+      expect(svcGets(sent, 604800)).toHaveLength(5);
 
-    clickRange('1h, last 1 hour');
-    await waitFor(() => expect(screen.queryByRole('link', { name: 'legacy=logs' })).toBeNull());
+      click('4h, last 4 hours');
+      expect(await col(/Signals \(last 4h\)/)).toBeVisible();
+      expect(svcGets(sent, 14400)).toHaveLength(1);
+      expect(cell1('struct-ingest')).toHaveTextContent('Metrics9.6K');
 
-    clickRange('Earlier');
-    expect(await col(/Signals \(last 7d\)/)).toBeVisible();
-    fireEvent.focus(
-      within(screen.getByRole('region', { name: 'Healthy' })).getByRole('button', {
+      click('30d, last 30 days');
+      expect(await col(/Signals \(last 30d\)/)).toBeVisible();
+      const legacy = healthyRow('legacy=logs');
+      expect(within(legacy).getByRole('link', { name: 'legacy=logs' })).toHaveAttribute(
+        'href',
+        '/services/legacy%3Dlogs?range=30d'
+      );
+      expect(rowValues(legacy)).toEqual(['Logs140', '–', '–', '–']);
+
+      click('1h, last 1 hour');
+      await waitFor(() => expect(screen.queryByRole('link', { name: 'legacy=logs' })).toBeNull());
+      click('Earlier');
+      expect(await col(/Signals \(last 7d\)/)).toBeVisible();
+      const info = within(screen.getByRole('region', { name: 'Healthy' })).getByRole('button', {
         name: 'About signal counts',
-      })
-    );
-    expect(await screen.findByRole('tooltip')).toHaveTextContent(
-      /up to 1 day ahead for clock skew/
-    );
+      });
+      fireEvent.focus(info);
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(/up to 1 day ahead/);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('recovers selected-window 503/network failures, deduplicates shared 604800 retries and aborts superseded reads', async () => {
     let mode: '503' | 'network' | 'ok' = '503';
-    const sent = stubServer((request) => {
-      if (request.url === '/api/telemetry/services?since_seconds=3600') {
-        if (mode === '503')
-          return json(503, {
-            detail: { code: 'unavailable', message: 'Services index unavailable.' },
-          });
+    const sent = stubServer((req) => {
+      if (req.url === svcUrl(3600)) {
+        if (mode === '503') return err503('Services index unavailable.');
         if (mode === 'network') return Promise.reject(new TypeError('Failed to fetch'));
       }
-      return struct(request);
+      return struct(req);
     });
     const { unmount } = renderSignedIn(<ServicesPage />);
     expect(await screen.findByText('Could not load services')).toBeInTheDocument();
     expect(screen.getByText('Services index unavailable.')).toBeInTheDocument();
-    expect(serviceGets(sent, 3600)).toHaveLength(1);
-
+    expect(svcGets(sent, 3600)).toHaveLength(1);
     mode = 'network';
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(
-      await screen.findByText('Explore could not run the query. Try again.')
-    ).toBeInTheDocument();
+    click('Try again');
+    expect(await screen.findByText('Explore could not run the query. Try again.')).toBeVisible();
     expect(screen.queryByText(/Failed to fetch/)).not.toBeInTheDocument();
-
     mode = 'ok';
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    click('Try again');
     expect(await screen.findByRole('link', { name: 'struct-ingest' })).toBeInTheDocument();
-    expect(serviceGets(sent, 3600)).toHaveLength(3);
+    expect(svcGets(sent, 3600)).toHaveLength(3);
     unmount();
 
-    let deferredSignal: AbortSignal | undefined;
-    let fail604800 = false;
-    const sent2 = stubServer((request) => {
-      if (request.url === '/api/telemetry/services?since_seconds=3600' && !deferredSignal) {
-        deferredSignal = request.init.signal ?? undefined;
+    let sig: AbortSignal | undefined;
+    let fail7d = false;
+    const sent2 = stubServer((req) => {
+      if (req.url === svcUrl(3600) && !sig) {
+        sig = req.init.signal ?? undefined;
         return new Promise<Response>((_, reject) =>
-          request.init.signal?.addEventListener('abort', () =>
+          req.init.signal?.addEventListener('abort', () =>
             reject(new DOMException('The operation was aborted.', 'AbortError'))
           )
         );
       }
-      if (request.url === '/api/telemetry/services?since_seconds=604800' && fail604800) {
-        return json(503, { detail: { code: 'unavailable', message: 'Shared 7d down.' } });
-      }
-      return struct(request);
+      if (req.url === svcUrl(604800) && fail7d) return err503('Shared 7d down.');
+      return struct(req);
     });
     renderSignedIn(<ServicesPage />);
-    await waitFor(() => expect(deferredSignal).toBeDefined());
-    fireEvent.click(screen.getByRole('button', { name: '4h, last 4 hours' }));
-    await waitFor(() => expect(deferredSignal?.aborted).toBe(true));
-    expect(await screen.findByRole('columnheader', { name: /Signals \(last 4h\)/ })).toBeVisible();
-
-    const earlierCheck = async () =>
-      within(await screen.findByRole('region', { name: 'Healthy' })).getByRole('button', {
-        name: 'About signal counts',
-      });
+    await waitFor(() => expect(sig).toBeDefined());
+    click('4h, last 4 hours');
+    await waitFor(() => expect(sig?.aborted).toBe(true));
+    expect(await col(/Signals \(last 4h\)/)).toBeVisible();
     for (const [button, check] of [
-      ['7d, last 7 days', () => screen.findByRole('columnheader', { name: /Signals \(last 7d\)/ })],
-      ['Earlier', earlierCheck],
+      ['7d, last 7 days', () => col(/Signals \(last 7d\)/)],
+      [
+        'Earlier',
+        async () =>
+          within(await screen.findByRole('region', { name: 'Healthy' })).getByRole('button', {
+            name: 'About signal counts',
+          }),
+      ],
     ] as const) {
-      fail604800 = true;
-      fireEvent.click(screen.getByRole('button', { name: button }));
+      fail7d = true;
+      click(button);
       expect(await screen.findByText('Shared 7d down.')).toBeInTheDocument();
-      const beforeRetry = serviceGets(sent2, 604800).length;
-      fail604800 = false;
-      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      const before = svcGets(sent2, 604800).length;
+      fail7d = false;
+      click('Try again');
       expect(await check()).toBeVisible();
-      expect(serviceGets(sent2, 604800)).toHaveLength(beforeRetry + 1);
+      expect(svcGets(sent2, 604800)).toHaveLength(before + 1);
     }
   });
 

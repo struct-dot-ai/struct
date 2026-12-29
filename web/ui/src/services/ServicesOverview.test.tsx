@@ -192,7 +192,6 @@ describe('ServicesOverview', () => {
   });
 
   it('shows signal chips, record counts and window when signalsWindow is provided', () => {
-    const signalsWindow = signalsWindowFor({ range: '1h' });
     const signals = new Map<string, ServiceSignals>([
       ['orders-api', { traces: 12450, logs: 3100, metrics: 9640 }],
       ['struct-ingest', { metrics: 4820 }],
@@ -204,26 +203,24 @@ describe('ServicesOverview', () => {
       traffic: table(['orders-api', { requests: 12.5, error_rate: 0.4, p95: 81 }]),
       monitors: new Map([['checkout-api', [firing]]]),
       signals,
-      signalsWindow,
+      signalsWindow: signalsWindowFor({ range: '1h' }),
     });
-
     const tile = screen.getByRole('article', { name: 'checkout-api' });
-    for (const text of ['Metrics', '1.2K', 'last 1h', '– · – · –']) {
-      expect(within(tile).getByText(text)).toBeInTheDocument();
-    }
+    const tileText = ['Metrics', '1.2K', 'last 1h', '– · – · –'];
+    for (const t of tileText) expect(within(tile).getByText(t)).toBeVisible();
 
     const healthy = screen.getByRole('region', { name: 'Healthy' });
-    const heads = within(healthy)
-      .getAllByRole('columnheader')
-      .map((c) => c.textContent?.replace(/i$/, ''));
-    expect(heads).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
-    const rows = within(healthy).getAllByRole('row').slice(1);
-    expect(rows.map((r) => within(r).getByRole('link').textContent)).toEqual([
-      'orders-api',
-      'audit-logger',
-      'quiet-api',
-      'struct-ingest',
+    const cols = within(healthy).getAllByRole('columnheader');
+    expect(cols.map((c) => c.textContent?.replace(/i$/, ''))).toEqual([
+      'Service',
+      'Signals (last 1h)',
+      'Requests',
+      'Errors',
+      'p95',
     ]);
+    const rows = within(healthy).getAllByRole('row').slice(1);
+    const names = ['orders-api', 'audit-logger', 'quiet-api', 'struct-ingest'];
+    expect(rows.map((r) => within(r).getByRole('link').textContent)).toEqual(names);
     const ordersSignals = within(rows[0]).getAllByRole('cell')[1];
     expect(ordersSignals).toHaveAttribute(
       'title',
@@ -254,49 +251,38 @@ describe('ServicesOverview', () => {
       signals: new Map<string, ServiceSignals>([['struct-ingest', { metrics: 5 }]]),
       signalsTruncated: true,
     };
-    const { unmount } = renderOverview({
-      ...shared,
-      inventoryTruncated: true,
-      signalsWindow: fallback,
-    });
+    const r1 = renderOverview({ ...shared, inventoryTruncated: true, signalsWindow: fallback });
     fireEvent.focus(infoBtn(screen.getByRole('region', { name: 'Healthy' })));
-    expect(await screen.findByRole('tooltip')).toHaveTextContent(
-      /up to 1 day ahead for clock skew/
-    );
-    expect(
-      screen.getByText('Showing the first 1,000 services by name in the last 7 days.')
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(/up to 1 day ahead/);
+    const invMsg = 'Showing the first 1,000 services by name in the last 7 days.';
+    expect(screen.getByText(invMsg)).toBeVisible();
     expect(screen.queryByText(/Signal counts are shown/)).not.toBeInTheDocument();
 
     const tip = 'Signal counts unavailable (last 7 days; response truncated at 1,000 services)';
     const lateTile = screen.getByRole('article', { name: 'z-late-alert' });
-    expect(within(lateTile).getByText('Unavailable')).toBeInTheDocument();
+    expect(within(lateTile).getByText('Unavailable')).toBeVisible();
     expect(lateTile.querySelector('[title*="Signal counts unavailable"]')).toHaveAttribute(
       'title',
       tip
     );
-    const lateCell = within(
-      screen.getAllByRole('row').find((row) => row.textContent?.includes('z-late-busy'))!
-    ).getAllByRole('cell')[1];
+    const lateRow = screen.getAllByRole('row').find((r) => r.textContent?.includes('z-late-busy'))!;
+    const lateCell = within(lateRow).getAllByRole('cell')[1];
     expect(lateCell).toHaveTextContent('Unavailable');
     expect(lateCell).toHaveAttribute('title', tip);
-    unmount();
+    r1.unmount();
 
-    const attentionOnly = renderOverview({
-      inventory: [],
+    const r2 = renderOverview({
       monitors: new Map([['z-late-alert', [firing]]]),
       signals: new Map(),
       signalsWindow: fallback,
     });
     fireEvent.focus(infoBtn(screen.getByRole('article', { name: 'z-late-alert' })));
     expect(await screen.findByRole('tooltip')).toHaveTextContent(/does not support fixed ranges/);
-    attentionOnly.unmount();
+    r2.unmount();
 
     renderOverview({ ...shared, signalsWindow: signalsWindowFor({ range: '30d' }) });
-    expect(
-      screen.getByText(
-        'Signal counts are shown for the first 1,000 services by name in the last 30 days.'
-      )
-    ).toBeInTheDocument();
+    const sigMsg =
+      'Signal counts are shown for the first 1,000 services by name in the last 30 days.';
+    expect(screen.getByText(sigMsg)).toBeVisible();
   });
 });
