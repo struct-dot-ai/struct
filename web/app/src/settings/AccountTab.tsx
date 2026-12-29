@@ -1,0 +1,138 @@
+import { useMutation } from '@tanstack/react-query';
+import { Loader2 } from 'lucide-react';
+import { useState } from 'react';
+import { toast } from 'sonner';
+import { AuthAlert, PasswordField } from 'struct-web-ui/auth';
+import { Button } from 'struct-web-ui/redesign/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from 'struct-web-ui/redesign/dialog';
+import { SettingsCard } from 'struct-web-ui/settings';
+import { changePassword } from '../accounts/api';
+import { problemText } from '../accounts/problems';
+import { useSession } from '../session';
+
+/**
+ * Asks for the current password and the new one twice. They stay in this dialog and the one
+ * request, and closing the dialog forgets them.
+ */
+function PasswordDialog({ onClose }: { onClose: () => void }) {
+  const { csrf, me, signal } = useSession();
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [again, setAgain] = useState('');
+  const [problem, setProblem] = useState<string>();
+  const save = useMutation({
+    mutationFn: () => changePassword(csrf, current, next, signal),
+    onSuccess: () => {
+      toast.success('Your password has been updated.');
+      onClose();
+    },
+    onError: (error) => setProblem(problemText(error)),
+  });
+  const submit = () => {
+    if (save.isPending) return;
+    if (!current || !next || !again) {
+      setProblem('Fill in every field.');
+    } else if (next !== again) {
+      setProblem("Passwords don't match.");
+    } else {
+      setProblem(undefined);
+      save.mutate();
+    }
+  };
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !save.isPending) onClose();
+      }}
+    >
+      <DialogContent className="sm:max-w-[420px]">
+        <DialogHeader>
+          <DialogTitle>Update password</DialogTitle>
+          <DialogDescription>
+            This signs you out everywhere else, in other browsers and the CLI.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          aria-label="Update password"
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            submit();
+          }}
+          className="flex flex-col gap-4"
+        >
+          <input
+            type="text"
+            name="email"
+            autoComplete="username"
+            value={me.user.email ?? ''}
+            readOnly
+            hidden
+          />
+          <PasswordField
+            label="Current password"
+            name="current-password"
+            autoComplete="current-password"
+            value={current}
+            onChange={({ target: { value } }) => setCurrent(value)}
+          />
+          <PasswordField
+            label="New password"
+            name="new-password"
+            autoComplete="new-password"
+            value={next}
+            onChange={({ target: { value } }) => setNext(value)}
+            hint="12 to 128 characters."
+          />
+          <PasswordField
+            label="Confirm password"
+            name="confirm-password"
+            autoComplete="new-password"
+            value={again}
+            onChange={({ target: { value } }) => setAgain(value)}
+          />
+          {problem ? <AuthAlert>{problem}</AuthAlert> : null}
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={save.isPending} onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={save.isPending}>
+              {save.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+              Save
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Settings' Account tab: who is signed in, and their password. Everyone signed in has it. */
+export function AccountTab() {
+  const { me } = useSession();
+  const [updating, setUpdating] = useState(false);
+  return (
+    <SettingsCard title="Your account" description="Manage your password.">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0 text-[12px]">
+          <p className="m-0 font-medium">{me.user.name || 'Your profile'}</p>
+          {me.user.email ? (
+            <p className="text-muted-foreground m-0 break-all">{me.user.email}</p>
+          ) : null}
+        </div>
+        <Button variant="outline" onClick={() => setUpdating(true)}>
+          Update password
+        </Button>
+      </div>
+      {updating ? <PasswordDialog onClose={() => setUpdating(false)} /> : null}
+    </SettingsCard>
+  );
+}

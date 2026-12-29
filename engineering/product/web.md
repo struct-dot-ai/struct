@@ -164,12 +164,10 @@ Verified by: [Accounts.test.tsx](../../web/app/src/accounts/Accounts.test.tsx)
 
 ## WEB-13 — Settings → Ingestion: scrape endpoints, admin role only, tested before they are added
 
-For a signed-in person with the admin role, the Settings gear in the sidebar's foot opens
-`/settings`, laid out as Struct's hosted Settings: tabs over a reading column, the open tab in the
-link's `?tab=`. Its Ingestion tab (`/settings?tab=ingestion`, which a link naming no tab also
-opens) holds the Scrape endpoints card from the shared `web/ui` ingestion pages, which the hosted
-app renders too. The card lists the endpoints from `GET /api/metric-scrape-endpoints`, read again
-every minute, each with its preset,
+For a signed-in person with the admin role, Settings (WEB-17) has an Ingestion tab,
+`/settings?tab=ingestion`. It holds the Scrape endpoints card from the shared `web/ui` ingestion
+pages, which the hosted app renders too. The card lists the endpoints from
+`GET /api/metric-scrape-endpoints`, read again every minute, each with its preset,
 its last scrape and its state (Off, No scrape yet, Failing with the last error, or OK with its
 sample count). An endpoint's name is the `service.name` of everything it scrapes, so each name links
 to `/services/:serviceName`. Turn on and Turn off send `PATCH` with `enabled`; Remove asks first,
@@ -177,7 +175,7 @@ then sends `DELETE`. **Add endpoint** opens `/settings/scrape-endpoints/new`, wh
 presets, asks only for what the chosen preset needs, and sends
 `POST /api/metric-scrape-endpoints/test` before `POST /api/metric-scrape-endpoints`: an endpoint
 whose test scrape failed is not added. A password or token goes only in those two requests and is
-never shown again. Other roles see no Settings gear; `/settings` and its add page tell them that
+never shown again. Other roles see no Ingestion tab; its address and the add page tell them that
 only an admin can manage ingestion, and read nothing.
 
 Verified by: [ScrapeEndpointsPage.test.tsx](../../web/app/src/scrape/ScrapeEndpointsPage.test.tsx)
@@ -225,3 +223,16 @@ the pointer during playback, on the held frame and with reduced motion. Narrowin
 plays again from 0.
 
 Verified by: [auth.test.tsx](../../web/ui/src/auth/auth.test.tsx)
+
+## WEB-17 — Settings → Account: everyone changes their own password
+
+The Settings gear in the sidebar's foot opens `/settings` for everyone signed in, laid out as
+Struct's hosted Settings: tabs over a reading column, the open tab in the link's `?tab=`. Account
+comes first and is the tab a link naming no tab opens. It names the person and their email; the
+admin role also has Ingestion (WEB-13). **Update password** asks for the current password and the
+new one twice, and sends `POST /api/auth/password` only when the two match. A refusal shows the
+server's reason and keeps the dialog open. The person stays signed in here and is signed out
+everywhere else (ACCOUNT-7 in [Accounts](accounts.md)). The passwords stay in the dialog and that
+one request, and closing it forgets them.
+
+Verified by: [SettingsPage.test.tsx](../../web/app/src/settings/SettingsPage.test.tsx)
