@@ -25,18 +25,11 @@ const PEOPLE = {
 /** Telemetry and monitors: each person's server holds one service named for them. */
 function reads({ url }: SentRequest, email: string) {
   if (url.startsWith('/api/telemetry/services')) {
-    const service = email === RILEY ? 'checkout=blue' : 'billing';
+    const serviceName = email === RILEY ? 'checkout=blue' : 'billing';
     return json(200, {
       since: '2026-12-22T09:00:00Z',
       truncated: false,
-      services: [
-        {
-          serviceName: service,
-          traces: { lastSeenAt: '2026-12-29T09:00:00Z', count: 12 },
-          logs: null,
-          metrics: null,
-        },
-      ],
+      services: [{ serviceName, traces: { count: 12 }, logs: null, metrics: null }],
     });
   }
   if (url === '/api/telemetry/query') {

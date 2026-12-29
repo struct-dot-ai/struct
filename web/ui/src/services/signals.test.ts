@@ -30,11 +30,13 @@ describe('signalsWindowFor', () => {
       longLabel: 'last 7 days',
       matchesRange: false,
     };
-    expect(signalsWindowFor({ from: '2026-12-28T08:00:00Z', to: '2026-12-28T09:00:00Z' })).toEqual(
-      fallback
-    );
-    expect(signalsWindowFor({ range: '30s' })).toEqual(fallback);
-    expect(signalsWindowFor({ range: 'invalid' })).toEqual(fallback);
+    for (const state of [
+      { from: '2026-12-28T08:00:00Z', to: '2026-12-28T09:00:00Z' },
+      { range: '30s' },
+      { range: 'invalid' },
+    ]) {
+      expect(signalsWindowFor(state)).toEqual(fallback);
+    }
   });
 });
 
@@ -61,16 +63,13 @@ describe('readServiceArrivals', () => {
     });
     expect(parsed.byService.get('struct-ingest')).toEqual({ metrics: 4820 });
     expect(parsed.byService.get('audit-logger')).toEqual({ logs: 0 });
-    expect(readServiceArrivals(null)).toEqual({
-      names: [],
-      byService: new Map(),
-      truncated: false,
-    });
-    expect(readServiceArrivals({ services: 'bad' })).toEqual({
-      names: [],
-      byService: new Map(),
-      truncated: false,
-    });
+    for (const bad of [null, { services: 'bad' }]) {
+      expect(readServiceArrivals(bad)).toEqual({
+        names: [],
+        byService: new Map(),
+        truncated: false,
+      });
+    }
   });
 });
 

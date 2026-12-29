@@ -2,19 +2,13 @@ import { rangeDuration, rangeLabel } from '../redesign/timeWords';
 import type { TimeRangeState } from '../redesign/useTimeRange';
 import { isRecord } from './documents';
 
-/** How far back the services inventory looks, in seconds (`GET /api/telemetry/services`). */
+/** Lookback bounds for `GET /api/telemetry/services` (`since_seconds`). */
 export const INVENTORY_LOOKBACK_SECONDS = 7 * 86_400;
-/** Shortest `since_seconds` accepted by `GET /api/telemetry/services`. */
 export const MIN_SERVICES_LOOKBACK_SECONDS = 60;
-/** Longest `since_seconds` accepted by `GET /api/telemetry/services` (30-day retention). */
 export const MAX_SERVICES_LOOKBACK_SECONDS = 30 * 86_400;
 
 export type SignalKey = 'traces' | 'logs' | 'metrics';
-
-/** Record counts per signal for one service, from `GET /api/telemetry/services`. */
 export type ServiceSignals = Partial<Record<SignalKey, number>>;
-
-/** What time window signal record counts cover, and whether it matches the page's range. */
 export type SignalsWindow = {
   sinceSeconds: number;
   shortLabel: string;
@@ -30,11 +24,7 @@ const SIGNAL_ORDER: ReadonlyArray<{ key: SignalKey; label: string }> = [
 
 const fullCount = new Intl.NumberFormat('en-US');
 
-/**
- * The `GET /api/telemetry/services` window for the page's selected time range. Relative ranges
- * between 1 minute and 30 days match the selected range; fixed windows and ranges under 1 minute
- * fall back to the 7-day inventory window because the endpoint only accepts `since_seconds`.
- */
+/** `GET /api/telemetry/services` window for a range: 1m–30d matches; fixed/<1m falls back to 7d. */
 export function signalsWindowFor(state: TimeRangeState): SignalsWindow {
   if ('range' in state) {
     const range = state.range.trim();
@@ -62,9 +52,7 @@ export function signalsWindowFor(state: TimeRangeState): SignalsWindow {
 }
 
 function signalCount(value: unknown): number | undefined {
-  if (!isRecord(value)) {
-    return undefined;
-  }
+  if (!isRecord(value)) return undefined;
   const { count } = value;
   return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? count : undefined;
 }
@@ -82,24 +70,18 @@ export function readServiceArrivals(data: unknown): {
   }
   const seen = new Set<string>();
   for (const item of data.services as unknown[]) {
-    if (!isRecord(item) || typeof item.serviceName !== 'string' || !item.serviceName) {
-      continue;
-    }
+    if (!isRecord(item) || typeof item.serviceName !== 'string' || !item.serviceName) continue;
     const name = item.serviceName;
     if (!seen.has(name)) {
       seen.add(name);
       names.push(name);
     }
-    const traces = signalCount(item.traces);
-    const logs = signalCount(item.logs);
-    const metrics = signalCount(item.metrics);
     const signals: ServiceSignals = {};
-    if (traces !== undefined) signals.traces = traces;
-    if (logs !== undefined) signals.logs = logs;
-    if (metrics !== undefined) signals.metrics = metrics;
-    if (Object.keys(signals).length) {
-      byService.set(name, signals);
+    for (const { key } of SIGNAL_ORDER) {
+      const count = signalCount(item[key]);
+      if (count !== undefined) signals[key] = count;
     }
+    if (Object.keys(signals).length) byService.set(name, signals);
   }
   return { names, byService, truncated: data.truncated === true };
 }
@@ -108,9 +90,7 @@ export function readServiceArrivals(data: unknown): {
 export function signalEntries(
   signals: ServiceSignals | undefined
 ): Array<{ key: SignalKey; label: string; count: number }> {
-  if (!signals) {
-    return [];
-  }
+  if (!signals) return [];
   return SIGNAL_ORDER.flatMap(({ key, label }) => {
     const count = signals[key];
     return typeof count === 'number' && Number.isFinite(count) ? [{ key, label, count }] : [];
@@ -129,8 +109,6 @@ export function signalsSummary(
       ? `Signal counts unavailable (${window.longLabel}; response truncated at 1,000 services)`
       : `No telemetry records in the ${window.longLabel}`;
   }
-  const counts = entries
-    .map(({ label, count }) => `${label}: ${fullCount.format(count)}`)
-    .join(' · ');
+  const counts = entries.map((e) => `${e.label}: ${fullCount.format(e.count)}`).join(' · ');
   return `${counts} (${window.longLabel})`;
 }

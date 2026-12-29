@@ -1,8 +1,9 @@
 import { cn } from '../cn';
 import { focusRing } from '../classes';
+import { InfoMark } from '../redesign/InfoMark';
 import { formatCount } from './format';
 import { STATE_WORDS, type ServiceState } from './health';
-import { signalEntries, type ServiceSignals } from './signals';
+import { signalEntries, type ServiceSignals, type SignalsWindow } from './signals';
 
 /** One point of a series over the page's range: when, and its value or a gap. */
 export type RangePoint = { at: number; value: number | null };
@@ -138,6 +139,19 @@ export function SignalChips({
         </span>
       ))}
     </span>
+  );
+}
+
+/** Explains the signal-count window and the endpoint's forward-timestamp allowance. */
+export function SignalsInfo({ window }: { window: SignalsWindow }) {
+  const skew =
+    'Trace and log counts include records timestamped up to 1 day ahead for clock skew; metric counts have no upper timestamp bound.';
+  return (
+    <InfoMark label="About signal counts">
+      {window.matchesRange
+        ? `Counts come from GET /api/telemetry/services starting ${window.longLabel.replace(/^last /, '')} ago. ${skew}`
+        : `Counts cover the last 7 days because GET /api/telemetry/services does not support fixed ranges or ranges under 1 minute. ${skew}`}
+    </InfoMark>
   );
 }
 

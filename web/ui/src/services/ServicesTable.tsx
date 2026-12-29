@@ -2,9 +2,8 @@ import { Link } from 'react-router-dom';
 import { CellLink } from '../CellLink';
 import { focusRing } from '../classes';
 import { cn } from '../cn';
-import { InfoMark } from '../redesign/InfoMark';
 import { formatMs, formatPercent, formatRate } from './format';
-import { bodyCell, headCell, numberCell, SignalChips } from './parts';
+import { bodyCell, headCell, numberCell, SignalChips, SignalsInfo } from './parts';
 import type { ServiceRow } from './rows';
 import { signalsSummary, type SignalsWindow } from './signals';
 
@@ -59,12 +58,7 @@ export function ServicesTable({
               <th className={headCell}>
                 <span className="inline-flex items-center gap-1">
                   {`Signals (${signalsWindow.shortLabel})`}
-                  {!signalsWindow.matchesRange ? (
-                    <InfoMark label="About signal counts">
-                      Signal record counts cover the last 7 days. Fixed time ranges and ranges under
-                      1 minute are not supported by the services endpoint.
-                    </InfoMark>
-                  ) : null}
+                  <SignalsInfo window={signalsWindow} />
                 </span>
               </th>
             ) : null}

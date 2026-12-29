@@ -25,50 +25,39 @@ function telemetry(document: Document) {
   };
 }
 
-function arrival(count?: number) {
-  return count === undefined ? null : { lastSeenAt: '2026-12-29T09:00:00Z', count };
-}
-
-function arrivalRow(
+const arrivalRow = (
   serviceName: string,
   counts: { traces?: number; logs?: number; metrics?: number }
-) {
-  return {
-    serviceName,
-    traces: arrival(counts.traces),
-    logs: arrival(counts.logs),
-    metrics: arrival(counts.metrics),
-  };
-}
+) => ({
+  serviceName,
+  traces: counts.traces !== undefined ? { count: counts.traces } : null,
+  logs: counts.logs !== undefined ? { count: counts.logs } : null,
+  metrics: counts.metrics !== undefined ? { count: counts.metrics } : null,
+});
 
 function serviceArrivals(url: string) {
   const sinceSeconds = Number(
     new URL(url, 'http://app.test').searchParams.get('since_seconds') ?? '604800'
   );
   if (sinceSeconds === 604800) {
-    return {
-      since: '2026-12-22T09:00:00Z',
-      truncated: false,
-      services: [
-        arrivalRow('audit-logger', { logs: 2500 }),
-        arrivalRow('cart', { traces: 9000, logs: 1200 }),
-        arrivalRow('checkout=blue', { traces: 45000, metrics: 18000 }),
-        arrivalRow('quiet', { metrics: 30 }),
-        arrivalRow('struct-ingest', { metrics: 48200 }),
-      ],
-    };
+    const services = [
+      arrivalRow('audit-logger', { logs: 2500 }),
+      arrivalRow('cart', { traces: 9000, logs: 1200 }),
+      arrivalRow('checkout=blue', { traces: 45000, metrics: 18000 }),
+      arrivalRow('quiet', { metrics: 30 }),
+      arrivalRow('struct-ingest', { metrics: 48200 }),
+    ];
+    return { since: '2026-12-22T09:00:00Z', truncated: false, services };
   }
-  const scale = sinceSeconds === 14400 ? 2 : 1;
-  return {
-    since: '2026-12-29T08:00:00Z',
-    truncated: false,
-    services: [
-      arrivalRow('audit-logger', { logs: 42 * scale }),
-      arrivalRow('cart', { traces: 320 * scale, logs: 85 * scale }),
-      arrivalRow('checkout=blue', { traces: 1500 * scale, metrics: 600 * scale }),
-      arrivalRow('struct-ingest', { metrics: 4820 * scale }),
-    ],
-  };
+  const s = sinceSeconds === 14400 ? 2 : 1;
+  const services = [
+    arrivalRow('audit-logger', { logs: 42 * s }),
+    arrivalRow('cart', { traces: 320 * s, logs: 85 * s }),
+    arrivalRow('checkout=blue', { traces: 1500 * s, metrics: 600 * s }),
+    ...(sinceSeconds === 2592000 ? [arrivalRow('legacy=logs', { logs: 140 })] : []),
+    arrivalRow('struct-ingest', { metrics: 4820 * s }),
+  ];
+  return { since: '2026-12-29T08:00:00Z', truncated: false, services };
 }
 
 function struct({ url, body }: SentRequest) {
@@ -164,12 +153,19 @@ function serviceGets(sent: SentRequest[], sinceSeconds?: number) {
   );
 }
 
-function healthySignalCell(service: string) {
-  const row = within(screen.getByRole('region', { name: 'Healthy' }))
+function healthyRow(service: string) {
+  return within(screen.getByRole('region', { name: 'Healthy' }))
     .getAllByRole('row')
-    .find((item) => within(item).queryByRole('link', { name: service }));
-  return within(row!).getAllByRole('cell')[1];
+    .find((item) => within(item).queryByRole('link', { name: service }))!;
 }
+
+const healthySignalCell = (service: string) => within(healthyRow(service)).getAllByRole('cell')[1];
+
+const rowValues = (row: HTMLElement) =>
+  within(row)
+    .getAllByRole('cell')
+    .slice(1)
+    .map((c) => c.textContent);
 
 describe('ServicesPage', () => {
   it('reads services, their traffic and their monitors from the open API', async () => {
@@ -177,21 +173,25 @@ describe('ServicesPage', () => {
     renderSignedIn(<ServicesPage />);
 
     const tile = await screen.findByRole('article', { name: 'cart' });
-    expect(within(tile).getByText('Firing')).toBeInTheDocument();
-    expect(within(tile).getByText('38 min')).toBeInTheDocument();
-    expect(within(tile).getByText('Cart errors')).toBeInTheDocument();
-    expect(within(tile).getByText('Traces')).toBeInTheDocument();
-    expect(within(tile).getByText('320')).toBeInTheDocument();
-    expect(within(tile).getByText('Logs')).toBeInTheDocument();
-    expect(within(tile).getByText('85')).toBeInTheDocument();
-    expect(within(tile).getByText('last 1h')).toBeInTheDocument();
+    for (const text of [
+      'Firing',
+      '38 min',
+      'Cart errors',
+      'Traces',
+      '320',
+      'Logs',
+      '85',
+      'last 1h',
+    ]) {
+      expect(within(tile).getByText(text)).toBeInTheDocument();
+    }
     expect(within(tile).getByRole('img', { name: 'cart error rate' })).toBeInTheDocument();
 
     const healthy = screen.getByRole('region', { name: 'Healthy' });
     expect(
       within(healthy)
         .getAllByRole('columnheader')
-        .map((cell) => cell.textContent)
+        .map((cell) => cell.textContent?.replace(/i$/, ''))
     ).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
     const rows = within(healthy).getAllByRole('row').slice(1);
     expect(rows.map((row) => within(row).getAllByRole('cell')[0].textContent)).toEqual([
@@ -200,18 +200,12 @@ describe('ServicesPage', () => {
       'quiet',
       'struct-ingest',
     ]);
-    const logsOnlyCells = within(rows[1]).getAllByRole('cell');
-    expect(logsOnlyCells[1]).toHaveTextContent('Logs42');
-    expect(logsOnlyCells[2]).toHaveTextContent('–');
-    expect(logsOnlyCells[3]).toHaveTextContent('–');
-    expect(logsOnlyCells[4]).toHaveTextContent('–');
-
-    const metricsOnlyCells = within(rows[3]).getAllByRole('cell');
-    expect(metricsOnlyCells[1]).toHaveTextContent('Metrics4.8K');
-    expect(metricsOnlyCells[1]).toHaveAttribute('title', 'Metrics: 4,820 (last 1 hour)');
-    expect(metricsOnlyCells[2]).toHaveTextContent('–');
-    expect(metricsOnlyCells[3]).toHaveTextContent('–');
-    expect(metricsOnlyCells[4]).toHaveTextContent('–');
+    expect(rowValues(rows[1])).toEqual(['Logs42', '–', '–', '–']);
+    expect(within(rows[3]).getAllByRole('cell')[1]).toHaveAttribute(
+      'title',
+      'Metrics: 4,820 (last 1 hour)'
+    );
+    expect(rowValues(rows[3])).toEqual(['Metrics4.8K', '–', '–', '–']);
 
     expect(within(tile).getByRole('link', { name: 'cart' })).toHaveAttribute(
       'href',
@@ -221,7 +215,7 @@ describe('ServicesPage', () => {
       ...new Set(
         within(healthy)
           .getAllByRole('link')
-          .map((link) => link.getAttribute('href'))
+          .map((l) => l.getAttribute('href'))
       ),
     ]).toEqual([
       '/services/checkout%3Dblue',
@@ -269,14 +263,14 @@ describe('ServicesPage', () => {
     const { client } = renderSignedIn(<ServicesPage />);
     client.setDefaultOptions({ queries: { retry: false, staleTime: 5 * 60 * 1000 } });
 
-    const healthy = await screen.findByRole('region', { name: 'Healthy' });
-    expect(within(healthy).getByRole('columnheader', { name: 'Signals (last 1h)' })).toBeVisible();
+    const clickRange = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    const col = (name: RegExp) => screen.findByRole('columnheader', { name });
+    expect(await col(/Signals \(last 1h\)/)).toBeVisible();
 
-    // Reselecting 1h after the 5-minute freshness window refreshes signal counts alongside traffic.
     ingest1h = 7777;
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * MINUTE);
     const postsBefore = sent.filter(({ url }) => url === '/api/telemetry/query').length;
-    fireEvent.click(screen.getByRole('button', { name: '1h, last 1 hour' }));
+    clickRange('1h, last 1 hour');
     await waitFor(() => expect(serviceGets(sent, 3600)).toHaveLength(2));
     expect(sent.filter(({ url }) => url === '/api/telemetry/query').length).toBeGreaterThan(
       postsBefore
@@ -286,23 +280,39 @@ describe('ServicesPage', () => {
     );
     nowSpy.mockRestore();
 
-    // Switching to 7d within its freshness window reuses the cached 7d inventory read.
     const readsBefore7d = serviceGets(sent).length;
-    fireEvent.click(screen.getByRole('button', { name: '7d, last 7 days' }));
-    expect(await screen.findByRole('columnheader', { name: 'Signals (last 7d)' })).toBeVisible();
+    clickRange('7d, last 7 days');
+    expect(await col(/Signals \(last 7d\)/)).toBeVisible();
     expect(healthySignalCell('quiet')).toHaveTextContent('Metrics30');
     expect(serviceGets(sent)).toHaveLength(readsBefore7d);
 
-    // Switching to 4h reads signal counts for 14,400 seconds.
-    fireEvent.click(screen.getByRole('button', { name: '4h, last 4 hours' }));
-    expect(await screen.findByRole('columnheader', { name: 'Signals (last 4h)' })).toBeVisible();
+    clickRange('4h, last 4 hours');
+    expect(await col(/Signals \(last 4h\)/)).toBeVisible();
     expect(serviceGets(sent, 14400)).toHaveLength(1);
     expect(healthySignalCell('struct-ingest')).toHaveTextContent('Metrics9.6K');
 
-    // Stepping to an earlier fixed window falls back to the 7d window and explains why.
-    fireEvent.click(screen.getByRole('button', { name: 'Earlier' }));
-    expect(await screen.findByRole('columnheader', { name: /Signals \(last 7d\)/ })).toBeVisible();
-    expect(screen.getByRole('button', { name: 'About signal counts' })).toBeVisible();
+    clickRange('30d, last 30 days');
+    expect(await col(/Signals \(last 30d\)/)).toBeVisible();
+    const legacy = healthyRow('legacy=logs');
+    expect(within(legacy).getByRole('link', { name: 'legacy=logs' })).toHaveAttribute(
+      'href',
+      '/services/legacy%3Dlogs?range=30d'
+    );
+    expect(rowValues(legacy)).toEqual(['Logs140', '–', '–', '–']);
+
+    clickRange('1h, last 1 hour');
+    await waitFor(() => expect(screen.queryByRole('link', { name: 'legacy=logs' })).toBeNull());
+
+    clickRange('Earlier');
+    expect(await col(/Signals \(last 7d\)/)).toBeVisible();
+    fireEvent.focus(
+      within(screen.getByRole('region', { name: 'Healthy' })).getByRole('button', {
+        name: 'About signal counts',
+      })
+    );
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      /up to 1 day ahead for clock skew/
+    );
   });
 
   it('recovers selected-window 503/network failures, deduplicates shared 604800 retries and aborts superseded reads', async () => {
@@ -356,11 +366,17 @@ describe('ServicesPage', () => {
     await waitFor(() => expect(deferredSignal).toBeDefined());
     fireEvent.click(screen.getByRole('button', { name: '4h, last 4 hours' }));
     await waitFor(() => expect(deferredSignal?.aborted).toBe(true));
-    expect(await screen.findByRole('columnheader', { name: 'Signals (last 4h)' })).toBeVisible();
+    expect(await screen.findByRole('columnheader', { name: /Signals \(last 4h\)/ })).toBeVisible();
 
     for (const [button, check] of [
-      ['7d, last 7 days', () => screen.findByRole('columnheader', { name: 'Signals (last 7d)' })],
-      ['Earlier', () => screen.findByRole('button', { name: 'About signal counts' })],
+      ['7d, last 7 days', () => screen.findByRole('columnheader', { name: /Signals \(last 7d\)/ })],
+      [
+        'Earlier',
+        async () =>
+          within(await screen.findByRole('region', { name: 'Healthy' })).getByRole('button', {
+            name: 'About signal counts',
+          }),
+      ],
     ] as const) {
       fail604800 = true;
       fireEvent.click(screen.getByRole('button', { name: button }));

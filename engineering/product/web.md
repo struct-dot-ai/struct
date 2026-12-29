@@ -75,10 +75,13 @@ loaded workspace search draw only from this capped 7-day inventory, so services 
 includes up to the 1,000 busiest services with trace traffic in the selected window, up to the first
 1,000 alphabetical services in the selected signal-count response, and any service targeted by a
 monitor. Each row and attention tile shows which signals the service sent and each signal's record
-count over the selected relative range (from 1 minute to 30 days via `GET /api/telemetry/services`),
-or over the last 7 days when the selected range is a fixed window or under 1 minute, naming the
+count from `GET /api/telemetry/services` for the selected relative range (1 minute to 30 days),
+or for the last 7 days when the selected range is a fixed window or under 1 minute, naming the
 window covered; reselecting a stale relative window refreshes its signal counts alongside traffic.
-When a signal-count response is truncated, services retained only from traffic or monitors report
+Because `GET /api/telemetry/services` reads from `now - since_seconds` onward—allowing trace and
+log timestamps up to 1 day ahead for clock skew and applying no upper timestamp bound to metric
+counts—the Services page discloses that timestamp allowance beside the signal counts. When a
+signal-count response is truncated, services retained only from traffic or monitors report
 unavailable signal counts rather than claiming no records. Services without traces show dashes for
 requests, error rate and p95. Open firings are read 200 at a time until a page says
 `hasMore: false` or 10 pages were read; a firing read twice is kept once, and a state whose firing

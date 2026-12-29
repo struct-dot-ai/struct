@@ -208,16 +208,15 @@ describe('ServicesOverview', () => {
     });
 
     const tile = screen.getByRole('article', { name: 'checkout-api' });
-    expect(within(tile).getByText('Metrics')).toBeInTheDocument();
-    expect(within(tile).getByText('1.2K')).toBeInTheDocument();
-    expect(within(tile).getByText('last 1h')).toBeInTheDocument();
-    expect(within(tile).getByText('– · – · –')).toBeInTheDocument();
+    for (const text of ['Metrics', '1.2K', 'last 1h', '– · – · –']) {
+      expect(within(tile).getByText(text)).toBeInTheDocument();
+    }
 
     const healthy = screen.getByRole('region', { name: 'Healthy' });
     expect(
       within(healthy)
         .getAllByRole('columnheader')
-        .map((c) => c.textContent)
+        .map((c) => c.textContent?.replace(/i$/, ''))
     ).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
 
     const rows = within(healthy).getAllByRole('row').slice(1);
@@ -249,11 +248,10 @@ describe('ServicesOverview', () => {
     expect(quietSignals).toHaveTextContent('–');
   });
 
-  it('notes fallback to 7-day counts on fixed ranges and marks omitted counts unavailable when truncated', () => {
-    const fallback = signalsWindowFor({
-      from: '2026-12-28T08:00:00Z',
-      to: '2026-12-28T09:00:00Z',
-    });
+  it('notes fallback to 7-day counts on fixed ranges and marks omitted counts unavailable when truncated', async () => {
+    const infoBtn = (el: HTMLElement) =>
+      within(el).getByRole('button', { name: 'About signal counts' });
+    const fallback = signalsWindowFor({ from: '2026-12-28T08:00:00Z', to: '2026-12-28T09:00:00Z' });
     const shared = {
       inventory: ['struct-ingest'],
       traffic: table(['z-late-busy', { requests: 9.1, error_rate: 0.1, p95: 40 }]),
@@ -266,7 +264,10 @@ describe('ServicesOverview', () => {
       inventoryTruncated: true,
       signalsWindow: fallback,
     });
-    expect(screen.getByRole('button', { name: 'About signal counts' })).toBeInTheDocument();
+    fireEvent.focus(infoBtn(screen.getByRole('region', { name: 'Healthy' })));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      /up to 1 day ahead for clock skew/
+    );
     expect(
       screen.getByText('Showing the first 1,000 services by name in the last 7 days.')
     ).toBeInTheDocument();
@@ -285,6 +286,16 @@ describe('ServicesOverview', () => {
     expect(lateCell).toHaveTextContent('Unavailable');
     expect(lateCell).toHaveAttribute('title', tip);
     unmount();
+
+    const attentionOnly = renderOverview({
+      inventory: [],
+      monitors: new Map([['z-late-alert', [firing]]]),
+      signals: new Map(),
+      signalsWindow: fallback,
+    });
+    fireEvent.focus(infoBtn(screen.getByRole('article', { name: 'z-late-alert' })));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(/does not support fixed ranges/);
+    attentionOnly.unmount();
 
     renderOverview({ ...shared, signalsWindow: signalsWindowFor({ range: '30d' }) });
     expect(

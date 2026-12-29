@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { focusRing } from '../classes';
 import { cn } from '../cn';
-import { SignalChips, StateMark, TextButton } from './parts';
+import { SignalChips, SignalsInfo, StateMark, TextButton } from './parts';
 import { trafficLine, type ServiceRow } from './rows';
 import { signalsSummary, type SignalsWindow } from './signals';
 
@@ -65,7 +65,10 @@ export function AttentionTile({
           className="border-hair flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t pt-2 text-[11px]"
         >
           <SignalChips signals={row.signals} truncated={signalsTruncated} />
-          <span className="text-ink-mid whitespace-nowrap">{signalsWindow.shortLabel}</span>
+          <span className="text-ink-mid inline-flex items-center gap-1 whitespace-nowrap">
+            {signalsWindow.shortLabel}
+            <SignalsInfo window={signalsWindow} />
+          </span>
         </div>
       ) : null}
     </article>
