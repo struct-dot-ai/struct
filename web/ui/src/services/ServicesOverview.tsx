@@ -3,6 +3,7 @@ import { AttentionTile } from './AttentionTile';
 import { ROWS_READ } from './documents';
 import type { ServiceRow } from './rows';
 import { ServicesTable } from './ServicesTable';
+import { INVENTORY_LOOKBACK_SECONDS, type SignalsWindow } from './signals';
 
 /**
  * The Services list once it has rows: the services that need attention as tiles, worst first,
@@ -17,6 +18,8 @@ export function ServicesOverview({
   onRetrySparks,
   trafficTruncated,
   inventoryTruncated,
+  signalsWindow,
+  signalsTruncated = false,
 }: {
   attention: readonly ServiceRow[];
   healthy: readonly ServiceRow[];
@@ -28,7 +31,14 @@ export function ServicesOverview({
   onRetrySparks: () => void;
   trafficTruncated: boolean;
   inventoryTruncated: boolean;
+  /** When set, shows per-service signal counts and names the window they cover. */
+  signalsWindow?: SignalsWindow;
+  signalsTruncated?: boolean;
 }) {
+  const showSignalsTruncated =
+    signalsTruncated &&
+    signalsWindow !== undefined &&
+    signalsWindow.sinceSeconds !== INVENTORY_LOOKBACK_SECONDS;
   return (
     <div className="flex flex-col gap-6">
       {attention.length ? (
@@ -45,6 +55,7 @@ export function ServicesOverview({
                 chart={chartFor(row)}
                 sparkError={sparkError}
                 onRetry={onRetrySparks}
+                signalsWindow={signalsWindow}
               />
             ))}
           </div>
@@ -55,7 +66,7 @@ export function ServicesOverview({
           <h2 id="services-healthy" className="text-ink m-0 pb-1 text-[13px] font-medium">
             Healthy
           </h2>
-          <ServicesTable rows={healthy} linkFor={linkFor} />
+          <ServicesTable rows={healthy} linkFor={linkFor} signalsWindow={signalsWindow} />
         </section>
       ) : null}
       {trafficTruncated ? (
@@ -65,7 +76,14 @@ export function ServicesOverview({
       ) : null}
       {inventoryTruncated ? (
         <p className="text-ink-mid m-0 text-[12px]">
-          {`Showing the ${ROWS_READ.toLocaleString('en-US')} services with the most spans in the last 7 days.`}
+          {signalsWindow
+            ? `Showing the first ${ROWS_READ.toLocaleString('en-US')} services by name in the last 7 days.`
+            : `Showing the ${ROWS_READ.toLocaleString('en-US')} services with the most spans in the last 7 days.`}
+        </p>
+      ) : null}
+      {showSignalsTruncated ? (
+        <p className="text-ink-mid m-0 text-[12px]">
+          {`Signal counts are shown for the first ${ROWS_READ.toLocaleString('en-US')} services by name in the ${signalsWindow.longLabel}.`}
         </p>
       ) : null}
     </div>

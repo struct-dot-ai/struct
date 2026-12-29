@@ -36,6 +36,19 @@ export function formatMs(value: number | null | undefined): string {
   return value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${Math.round(value)} ms`;
 }
 
+const compactCount = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
+
+/** A record count: "0", "42", "1.2K", "4.8K", "1.5M". */
+export function formatCount(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return '–';
+  }
+  return compactCount.format(value);
+}
+
 /** Bytes in binary units: "512 MiB", "2 GiB". */
 export function formatBytes(value: number | null | undefined): string {
   if (value === null || value === undefined) {

@@ -1,18 +1,22 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
-  inventoryDocument,
-  isTruncated,
   monitorsByService,
-  readTable,
   type OpenFiringSource,
   type QueryDocument,
   type ServiceMonitorSource,
 } from 'struct-web-ui';
 import { readCatalog } from 'struct-web-ui/services/catalog';
 import { refusedAsAbsent } from 'struct-web-ui/services/documents';
-import { ExploreRejected } from 'struct-web-ui/services';
+import {
+  ExploreRejected,
+  INVENTORY_LOOKBACK_SECONDS,
+  readServiceArrivals,
+  signalsWindowFor,
+  type ServiceSignalsRead,
+} from 'struct-web-ui/services';
 import { readOpenFirings } from 'struct-web-ui/monitors';
+import type { TimeRangeControl } from 'struct-web-ui/redesign/useTimeRange';
 import { apiRequest, withParams } from '../api';
 import { useSession } from '../session';
 
@@ -62,21 +66,46 @@ export function useServiceRead(
   });
 }
 
+/** Query key for `GET /api/telemetry/services` reads, shared by inventory, signals and search. */
+export function servicesInventoryQueryKey(sinceSeconds = INVENTORY_LOOKBACK_SECONDS) {
+  return ['services-inventory', sinceSeconds] as const;
+}
+
+function useTelemetryServices(sinceSeconds: number, enabled = true) {
+  const { csrf } = useSession();
+  const read = useQuery({
+    queryKey: servicesInventoryQueryKey(sinceSeconds),
+    enabled,
+    queryFn: ({ signal }) =>
+      apiRequest<unknown>(
+        csrf,
+        withParams('/telemetry/services', { since_seconds: sinceSeconds }),
+        {
+          signal,
+        }
+      ),
+  });
+  const parsed = useMemo(() => readServiceArrivals(read.data), [read.data]);
+  return { read, ...parsed };
+}
+
 /**
- * Every service that sent spans over the last 7 days, busiest first. `truncated` when there were
- * more than one read returns.
+ * Every service that sent traces, logs or metrics over the last 7 days, by name. `truncated`
+ * when there were more than the server's 1,000-service cap.
  */
 export function useInventory(enabled = true) {
-  const document = useMemo(() => inventoryDocument(), []);
-  const read = useServiceRead(document, enabled);
-  const names = useMemo(
-    () =>
-      readTable(read.data?.result).flatMap((row) =>
-        row.group['service.name'] ? [row.group['service.name']] : []
-      ),
-    [read.data]
-  );
-  return { read, names, truncated: isTruncated(read.data?.result) };
+  const { read, names, truncated } = useTelemetryServices(INVENTORY_LOOKBACK_SECONDS, enabled);
+  return { read, names, truncated };
+}
+
+/**
+ * Per-service signal record counts for the selected relative range (1 minute to 30 days), or
+ * for the 7-day inventory window when the range is fixed or shorter than 1 minute.
+ */
+export function useServiceSignals(time: TimeRangeControl): ServiceSignalsRead {
+  const window = useMemo(() => signalsWindowFor(time.state), [time.state]);
+  const { read, byService, truncated } = useTelemetryServices(window.sinceSeconds, true);
+  return { read, byService, window, truncated };
 }
 
 type OpenFiring = OpenFiringSource & { id: string };

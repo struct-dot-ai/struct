@@ -5,6 +5,7 @@ import type { TableRow } from './documents';
 import type { ServiceMonitor } from './health';
 import { arrangeRows, attentionNames, serviceRows, trafficLine } from './rows';
 import { ServicesOverview } from './ServicesOverview';
+import { signalsWindowFor, type ServiceSignals, type SignalsWindow } from './signals';
 
 const firing: ServiceMonitor = {
   id: 'mon_1',
@@ -21,13 +22,19 @@ function renderOverview({
   inventory = [] as string[],
   traffic = [] as TableRow[],
   monitors = new Map<string, ServiceMonitor[]>(),
+  signals = undefined as ReadonlyMap<string, ServiceSignals> | undefined,
+  signalsWindow = undefined as SignalsWindow | undefined,
+  signalsTruncated = false,
   linkFor = (name: string) => `/services/${encodeURIComponent(name)}` as string | undefined,
   sparkError = false,
   onRetrySparks = vi.fn(),
   trafficTruncated = false,
   inventoryTruncated = false,
 } = {}) {
-  const { attention, healthy } = arrangeRows(serviceRows(inventory, traffic, monitors), '');
+  const { attention, healthy } = arrangeRows(
+    serviceRows(inventory, traffic, monitors, signals),
+    ''
+  );
   return render(
     <MemoryRouter>
       <ServicesOverview
@@ -39,6 +46,8 @@ function renderOverview({
         onRetrySparks={onRetrySparks}
         trafficTruncated={trafficTruncated}
         inventoryTruncated={inventoryTruncated}
+        signalsWindow={signalsWindow}
+        signalsTruncated={signalsTruncated}
       />
     </MemoryRouter>
   );
@@ -179,6 +188,114 @@ describe('ServicesOverview', () => {
     ).toBeInTheDocument();
     expect(
       screen.getByText('Showing the 1,000 services with the most spans in the last 7 days.')
+    ).toBeInTheDocument();
+  });
+
+  it('shows signal chips, record counts and window when signalsWindow is provided', () => {
+    const signalsWindow = signalsWindowFor({ range: '1h' });
+    const signals = new Map<string, ServiceSignals>([
+      ['orders-api', { traces: 12450, logs: 3100, metrics: 9640 }],
+      ['struct-ingest', { metrics: 4820 }],
+      ['audit-logger', { logs: 42 }],
+      ['checkout-api', { metrics: 1200 }],
+    ]);
+    renderOverview({
+      inventory: ['orders-api', 'struct-ingest', 'quiet-api'],
+      traffic: table(['orders-api', { requests: 12.5, error_rate: 0.4, p95: 81 }]),
+      monitors: new Map([['checkout-api', [firing]]]),
+      signals,
+      signalsWindow,
+    });
+
+    const tile = screen.getByRole('article', { name: 'checkout-api' });
+    expect(within(tile).getByText('Metrics')).toBeInTheDocument();
+    expect(within(tile).getByText('1.2K')).toBeInTheDocument();
+    expect(within(tile).getByText('last 1h')).toBeInTheDocument();
+    expect(within(tile).getByText('– · – · –')).toBeInTheDocument();
+
+    const healthy = screen.getByRole('region', { name: 'Healthy' });
+    expect(
+      within(healthy)
+        .getAllByRole('columnheader')
+        .map((c) => c.textContent)
+    ).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
+
+    const rows = within(healthy).getAllByRole('row').slice(1);
+    expect(rows.map((r) => within(r).getByRole('link').textContent)).toEqual([
+      'orders-api',
+      'audit-logger',
+      'quiet-api',
+      'struct-ingest',
+    ]);
+
+    const ordersSignals = within(rows[0]).getAllByRole('cell')[1];
+    expect(ordersSignals).toHaveAttribute(
+      'title',
+      'Traces: 12,450 · Logs: 3,100 · Metrics: 9,640 (last 1 hour)'
+    );
+    expect(ordersSignals).toHaveTextContent('Traces12.5KLogs3.1KMetrics9.6K');
+
+    const ingestCells = within(rows[3]).getAllByRole('cell');
+    expect(ingestCells[1]).toHaveAttribute('title', 'Metrics: 4,820 (last 1 hour)');
+    expect(ingestCells.slice(1).map((c) => c.textContent)).toEqual(['Metrics4.8K', '–', '–', '–']);
+    for (const cell of ingestCells) {
+      expect(cell).toHaveClass('relative');
+      expect(cell.querySelector('a')).toHaveAttribute('href', '/services/struct-ingest');
+    }
+    expect(within(rows[3]).getAllByRole('link')).toHaveLength(1);
+
+    const quietSignals = within(rows[2]).getAllByRole('cell')[1];
+    expect(quietSignals).toHaveAttribute('title', 'No telemetry records in the last 1 hour');
+    expect(quietSignals).toHaveTextContent('–');
+  });
+
+  it('notes fallback to 7-day counts on fixed ranges and shows name-ordered truncation copy', () => {
+    const fallback = signalsWindowFor({
+      from: '2026-12-28T08:00:00Z',
+      to: '2026-12-28T09:00:00Z',
+    });
+    const rows = arrangeRows(
+      serviceRows(['struct-ingest'], [], new Map(), new Map([['struct-ingest', { metrics: 5 }]])),
+      ''
+    );
+    const { rerender } = render(
+      <MemoryRouter>
+        <ServicesOverview
+          {...rows}
+          chartFor={() => null}
+          sparkError={false}
+          onRetrySparks={vi.fn()}
+          trafficTruncated={false}
+          inventoryTruncated
+          signalsWindow={fallback}
+          signalsTruncated
+        />
+      </MemoryRouter>
+    );
+    expect(screen.getByRole('button', { name: 'About signal counts' })).toBeInTheDocument();
+    expect(
+      screen.getByText('Showing the first 1,000 services by name in the last 7 days.')
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Signal counts are shown/)).not.toBeInTheDocument();
+
+    rerender(
+      <MemoryRouter>
+        <ServicesOverview
+          {...rows}
+          chartFor={() => null}
+          sparkError={false}
+          onRetrySparks={vi.fn()}
+          trafficTruncated={false}
+          inventoryTruncated={false}
+          signalsWindow={signalsWindowFor({ range: '30d' })}
+          signalsTruncated
+        />
+      </MemoryRouter>
+    );
+    expect(
+      screen.getByText(
+        'Signal counts are shown for the first 1,000 services by name in the last 30 days.'
+      )
     ).toBeInTheDocument();
   });
 });

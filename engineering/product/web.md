@@ -67,11 +67,17 @@ Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.tes
 
 ## WEB-5 — Services: the last hour, a 7-day inventory and at most 10 pages of open firings
 
-The Services list opens on the last hour unless the link names a range. It lists every service in
-the 7-day inventory, with traffic in the window, or targeted by a monitor. Open firings are read
-200 at a time until a page says `hasMore: false` or 10 pages were read; a firing read twice is kept
-once, and a state whose firing was not read says `time unknown`. A page that fails fails the list,
-and Try again reads every page again from the first.
+The Services list opens on the last hour unless the link names a range. Its 7-day inventory reads
+`GET /api/telemetry/services?since_seconds=604800`, so the list, the service switcher and loaded
+workspace search include every service that sent traces, logs or metrics in the last 7 days. The
+list also includes services with trace traffic or signals in the selected window, or targeted by a
+monitor. Each row and attention tile shows which signals the service sent and each signal's record
+count over the selected relative range (from 1 minute to 30 days via `GET /api/telemetry/services`),
+or over the last 7 days when the selected range is a fixed window or under 1 minute, naming the
+window covered. Services without traces show dashes for requests, error rate and p95. Open firings
+are read 200 at a time until a page says `hasMore: false` or 10 pages were read; a firing read
+twice is kept once, and a state whose firing was not read says `time unknown`. A page that fails
+fails the list, and Try again reads every page again from the first.
 
 Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.test.tsx)
 

@@ -11,17 +11,6 @@ function telemetry(document: Document) {
   if (document.result === 'time_series') {
     return { ok: true, result: { points: [] } };
   }
-  if (document.range?.last === '7d') {
-    return {
-      ok: true,
-      result: {
-        rows: ['checkout=blue', 'cart', 'quiet'].map((name) => ({
-          group: `service.name=${name.replace(/=/g, '\\=')}`,
-          values: { spans: 10 },
-        })),
-      },
-    };
-  }
   return {
     ok: true,
     result: {
@@ -36,7 +25,56 @@ function telemetry(document: Document) {
   };
 }
 
+function arrival(count?: number) {
+  return count === undefined ? null : { lastSeenAt: '2026-12-29T09:00:00Z', count };
+}
+
+function arrivalRow(
+  serviceName: string,
+  counts: { traces?: number; logs?: number; metrics?: number }
+) {
+  return {
+    serviceName,
+    traces: arrival(counts.traces),
+    logs: arrival(counts.logs),
+    metrics: arrival(counts.metrics),
+  };
+}
+
+function serviceArrivals(url: string) {
+  const sinceSeconds = Number(
+    new URL(url, 'http://app.test').searchParams.get('since_seconds') ?? '604800'
+  );
+  if (sinceSeconds === 604800) {
+    return {
+      since: '2026-12-22T09:00:00Z',
+      truncated: false,
+      services: [
+        arrivalRow('audit-logger', { logs: 2500 }),
+        arrivalRow('cart', { traces: 9000, logs: 1200 }),
+        arrivalRow('checkout=blue', { traces: 45000, metrics: 18000 }),
+        arrivalRow('quiet', { metrics: 30 }),
+        arrivalRow('struct-ingest', { metrics: 48200 }),
+      ],
+    };
+  }
+  const scale = sinceSeconds === 14400 ? 2 : 1;
+  return {
+    since: '2026-12-29T08:00:00Z',
+    truncated: false,
+    services: [
+      arrivalRow('audit-logger', { logs: 42 * scale }),
+      arrivalRow('cart', { traces: 320 * scale, logs: 85 * scale }),
+      arrivalRow('checkout=blue', { traces: 1500 * scale, metrics: 600 * scale }),
+      arrivalRow('struct-ingest', { metrics: 4820 * scale }),
+    ],
+  };
+}
+
 function struct({ url, body }: SentRequest) {
+  if (url.startsWith('/api/telemetry/services')) {
+    return json(200, serviceArrivals(url));
+  }
   if (url === '/api/telemetry/query') {
     return json(200, telemetry((body as { document: Document }).document));
   }
@@ -127,14 +165,39 @@ describe('ServicesPage', () => {
     expect(within(tile).getByText('Firing')).toBeInTheDocument();
     expect(within(tile).getByText('38 min')).toBeInTheDocument();
     expect(within(tile).getByText('Cart errors')).toBeInTheDocument();
+    expect(within(tile).getByText('Traces')).toBeInTheDocument();
+    expect(within(tile).getByText('320')).toBeInTheDocument();
+    expect(within(tile).getByText('Logs')).toBeInTheDocument();
+    expect(within(tile).getByText('85')).toBeInTheDocument();
+    expect(within(tile).getByText('last 1h')).toBeInTheDocument();
     expect(within(tile).getByRole('img', { name: 'cart error rate' })).toBeInTheDocument();
 
     const healthy = screen.getByRole('region', { name: 'Healthy' });
+    expect(
+      within(healthy)
+        .getAllByRole('columnheader')
+        .map((cell) => cell.textContent)
+    ).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
     const rows = within(healthy).getAllByRole('row').slice(1);
     expect(rows.map((row) => within(row).getAllByRole('cell')[0].textContent)).toEqual([
       'checkout=blue',
+      'audit-logger',
       'quiet',
+      'struct-ingest',
     ]);
+    const logsOnlyCells = within(rows[1]).getAllByRole('cell');
+    expect(logsOnlyCells[1]).toHaveTextContent('Logs42');
+    expect(logsOnlyCells[2]).toHaveTextContent('–');
+    expect(logsOnlyCells[3]).toHaveTextContent('–');
+    expect(logsOnlyCells[4]).toHaveTextContent('–');
+
+    const metricsOnlyCells = within(rows[3]).getAllByRole('cell');
+    expect(metricsOnlyCells[1]).toHaveTextContent('Metrics4.8K');
+    expect(metricsOnlyCells[1]).toHaveAttribute('title', 'Metrics: 4,820 (last 1 hour)');
+    expect(metricsOnlyCells[2]).toHaveTextContent('–');
+    expect(metricsOnlyCells[3]).toHaveTextContent('–');
+    expect(metricsOnlyCells[4]).toHaveTextContent('–');
+
     expect(within(tile).getByRole('link', { name: 'cart' })).toHaveAttribute(
       'href',
       '/services/cart'
@@ -145,15 +208,27 @@ describe('ServicesPage', () => {
           .getAllByRole('link')
           .map((link) => link.getAttribute('href'))
       ),
-    ]).toEqual(['/services/checkout%3Dblue', '/services/quiet']);
+    ]).toEqual([
+      '/services/checkout%3Dblue',
+      '/services/audit-logger',
+      '/services/quiet',
+      '/services/struct-ingest',
+    ]);
+
+    const serviceReads = sent.filter(({ url }) => url.startsWith('/api/telemetry/services'));
+    expect(serviceReads.map(({ url }) => url).sort()).toEqual([
+      '/api/telemetry/services?since_seconds=3600',
+      '/api/telemetry/services?since_seconds=604800',
+    ]);
+    expect(serviceReads.every(({ init }) => (init.method ?? 'GET') === 'GET')).toBe(true);
 
     const queries = sent.filter(({ url }) => url === '/api/telemetry/query');
-    expect(queries.map(({ init }) => init.method)).toEqual(['POST', 'POST', 'POST']);
+    expect(queries.map(({ init }) => init.method)).toEqual(['POST', 'POST']);
     const documents = queries.map(
       ({ body }) => (body as { document: Record<string, unknown> }).document
     );
-    expect(documents.map((document) => document.result)).toEqual(['table', 'table', 'time_series']);
-    expect(JSON.stringify(documents[2])).toContain("service.name = 'cart'");
+    expect(documents.map((document) => document.result)).toEqual(['table', 'time_series']);
+    expect(JSON.stringify(documents[1])).toContain("service.name = 'cart'");
     expect(sent.find(({ url }) => url.startsWith('/api/monitors/firings?'))?.url).toBe(
       '/api/monitors/firings?open_only=true&limit=200&offset=0'
     );
@@ -164,6 +239,69 @@ describe('ServicesPage', () => {
     expect(screen.getByText('No services match')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Show all services' }));
     expect(screen.getByRole('article', { name: 'cart' })).toBeInTheDocument();
+  });
+
+  it('tracks selected relative ranges for signal counts, reuses 7d inventory and falls back on fixed windows', async () => {
+    const sent = stubServer(struct);
+    const { client } = renderSignedIn(<ServicesPage />);
+    client.setDefaultOptions({ queries: { retry: false, staleTime: 5 * 60 * 1000 } });
+
+    const healthy = await screen.findByRole('region', { name: 'Healthy' });
+    expect(within(healthy).getByRole('columnheader', { name: 'Signals (last 1h)' })).toBeVisible();
+
+    // Switching to 7d reuses the cached 7d inventory read with no extra /api/telemetry/services call.
+    const readsBefore7d = sent.filter(({ url }) =>
+      url.startsWith('/api/telemetry/services')
+    ).length;
+    fireEvent.click(screen.getByRole('button', { name: '7d, last 7 days' }));
+    expect(await screen.findByRole('columnheader', { name: 'Signals (last 7d)' })).toBeVisible();
+    const healthy7d = screen.getByRole('region', { name: 'Healthy' });
+    const quietRow = within(healthy7d)
+      .getAllByRole('row')
+      .find((row) => within(row).queryByRole('link', { name: 'quiet' }));
+    expect(quietRow).toBeDefined();
+    expect(within(quietRow!).getAllByRole('cell')[1]).toHaveTextContent('Metrics30');
+    expect(sent.filter(({ url }) => url.startsWith('/api/telemetry/services'))).toHaveLength(
+      readsBefore7d
+    );
+
+    // Switching to 4h reads signal counts for 14,400 seconds.
+    fireEvent.click(screen.getByRole('button', { name: '4h, last 4 hours' }));
+    expect(await screen.findByRole('columnheader', { name: 'Signals (last 4h)' })).toBeVisible();
+    expect(sent.map(({ url }) => url)).toContain('/api/telemetry/services?since_seconds=14400');
+    const healthy4h = screen.getByRole('region', { name: 'Healthy' });
+    const ingestRow = within(healthy4h)
+      .getAllByRole('row')
+      .find((row) => within(row).queryByRole('link', { name: 'struct-ingest' }));
+    expect(within(ingestRow!).getAllByRole('cell')[1]).toHaveTextContent('Metrics9.6K');
+
+    // Stepping to an earlier fixed window falls back to the 7d window and explains why.
+    fireEvent.click(screen.getByRole('button', { name: 'Earlier' }));
+    expect(await screen.findByRole('columnheader', { name: /Signals \(last 7d\)/ })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'About signal counts' })).toBeVisible();
+  });
+
+  it('fails the list when /api/telemetry/services fails, and Try again recovers', async () => {
+    let refuse = true;
+    const sent = stubServer((request) => {
+      if (request.url.startsWith('/api/telemetry/services') && refuse) {
+        return json(503, {
+          detail: { code: 'unavailable', message: 'Services index unavailable.' },
+        });
+      }
+      return struct(request);
+    });
+    renderSignedIn(<ServicesPage />);
+
+    expect(await screen.findByText('Could not load services')).toBeInTheDocument();
+    expect(screen.getByText('Services index unavailable.')).toBeInTheDocument();
+
+    refuse = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('link', { name: 'struct-ingest' })).toBeInTheDocument();
+    expect(
+      sent.filter(({ url }) => url === '/api/telemetry/services?since_seconds=604800')
+    ).toHaveLength(2);
   });
 
   it('says what the server refused, with Try again', async () => {
@@ -193,6 +331,9 @@ describe('ServicesPage', () => {
 
   it('says so when no service sent telemetry', async () => {
     stubServer(({ url }) => {
+      if (url.startsWith('/api/telemetry/services')) {
+        return json(200, { since: '2026-12-22T09:00:00Z', services: [], truncated: false });
+      }
       if (url === '/api/telemetry/query') {
         return json(200, { ok: true, result: { rows: [] } });
       }

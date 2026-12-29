@@ -1,6 +1,8 @@
 import { cn } from '../cn';
 import { focusRing } from '../classes';
+import { formatCount } from './format';
 import { STATE_WORDS, type ServiceState } from './health';
+import { signalEntries, type ServiceSignals } from './signals';
 
 /** One point of a series over the page's range: when, and its value or a gap. */
 export type RangePoint = { at: number; value: number | null };
@@ -109,6 +111,27 @@ export function TextButton({ children, onClick }: { children: string; onClick: (
     >
       {children}
     </button>
+  );
+}
+
+/** A service's active signals with compact record counts; a dash when none arrived in the window. */
+export function SignalChips({ signals }: { signals: ServiceSignals | undefined }) {
+  const entries = signalEntries(signals);
+  if (!entries.length) {
+    return '–';
+  }
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      {entries.map(({ key, label, count }) => (
+        <span
+          key={key}
+          className="border-edge bg-fill-code inline-flex items-baseline gap-1 whitespace-nowrap rounded-[4px] border px-1.5 py-0.5 text-[11px] leading-none"
+        >
+          <span className="text-ink-sec">{label}</span>
+          <span className="text-ink-mid tabular-nums">{formatCount(count)}</span>
+        </span>
+      ))}
+    </span>
   );
 }
 

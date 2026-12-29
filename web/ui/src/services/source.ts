@@ -10,11 +10,20 @@ import {
   type QueryDocument,
 } from './documents';
 import type { ServiceMonitor } from './health';
+import type { ServiceSignals, SignalsWindow } from './signals';
 import { describeExploreFailure } from '../telemetry/explore-results';
 import { errorMessage } from '../telemetry/transport';
 
 type Read = { isPending: boolean; error: unknown; refetch: () => unknown };
 type Answer = Read & { data?: { result: unknown; evalTime: number } };
+
+export type ServiceSignalsRead = {
+  read: Read;
+  byService: ReadonlyMap<string, ServiceSignals>;
+  window: SignalsWindow;
+  truncated: boolean;
+};
+
 export type ServiceSource = {
   useRead: (
     document: QueryDocument | null,
@@ -22,6 +31,7 @@ export type ServiceSource = {
     optional?: readonly string[]
   ) => Answer;
   useInventory: (enabled?: boolean) => { read: Read; names: string[]; truncated: boolean };
+  useSignals?: (time: TimeRangeControl) => ServiceSignalsRead;
   useMonitors: () => Read & { byService: Map<string, ServiceMonitor[]> };
   useSentMetrics: (service: string) => Read & { data?: Awaited<ReturnType<typeof readCatalog>> };
   RangeChart: ComponentType<RangeChartProps>;

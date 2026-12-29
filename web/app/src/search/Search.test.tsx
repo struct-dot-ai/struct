@@ -1,8 +1,8 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router-dom';
-import { inventoryDocument } from 'struct-web-ui';
 import { observabilityItems, SidebarProvider } from 'struct-web-ui/shell';
 import { expect, it } from 'vitest';
+import { servicesInventoryQueryKey } from '../services/reads';
 import { json, renderSignedIn, stubServer } from '../test/server';
 import { Search } from './Search';
 
@@ -75,8 +75,17 @@ it('debounces two filtered reads, includes only loaded services and opens their 
       : json(200, { rows: [row], nextCursor: null });
   });
   const { client } = renderSearch();
-  client.setQueryData(['services-read', inventoryDocument()], {
-    result: { rows: [{ group: 'service.name=cart\\=blue', values: { spans: 1 } }] },
+  client.setQueryData(servicesInventoryQueryKey(), {
+    since: '2026-12-22T09:00:00Z',
+    truncated: false,
+    services: [
+      {
+        serviceName: 'cart=blue',
+        traces: null,
+        logs: null,
+        metrics: { lastSeenAt: '2026-12-29T09:00:00Z', count: 4820 },
+      },
+    ],
   });
   const input = openSearch();
   type(input, '🛠'.repeat(201));
@@ -111,8 +120,17 @@ it('adds a service loaded after search settles, without more reads or typing', a
   type(openSearch(), 'cart');
   expect(await screen.findByRole('option', { name: /Cart latency/ })).toBeVisible();
   expect(screen.queryByRole('group', { name: /Loaded services/ })).toBeNull();
-  client.setQueryData(['services-read', inventoryDocument()], {
-    result: { rows: [{ group: 'service.name=cart', values: { spans: 1 } }] },
+  client.setQueryData(servicesInventoryQueryKey(), {
+    since: '2026-12-22T09:00:00Z',
+    truncated: false,
+    services: [
+      {
+        serviceName: 'cart',
+        traces: null,
+        logs: { lastSeenAt: '2026-12-29T09:00:00Z', count: 12 },
+        metrics: null,
+      },
+    ],
   });
   expect(await screen.findByRole('group', { name: 'Loaded services (1)' })).toBeVisible();
   expect(sent).toHaveLength(3);

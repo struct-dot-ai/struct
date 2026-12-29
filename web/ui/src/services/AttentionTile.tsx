@@ -2,8 +2,9 @@ import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { focusRing } from '../classes';
 import { cn } from '../cn';
-import { StateMark, TextButton } from './parts';
+import { SignalChips, StateMark, TextButton } from './parts';
 import { trafficLine, type ServiceRow } from './rows';
+import { signalsSummary, type SignalsWindow } from './signals';
 
 /**
  * A service that needs attention: its name (a link to `to`, when there is one), its state, its
@@ -15,6 +16,7 @@ export function AttentionTile({
   chart,
   sparkError,
   onRetry,
+  signalsWindow,
 }: {
   row: ServiceRow;
   to?: string;
@@ -22,6 +24,7 @@ export function AttentionTile({
   sparkError: boolean;
   /** Reads the error rates of every tile again: they share one read. */
   onRetry: () => void;
+  signalsWindow?: SignalsWindow;
 }) {
   const monitor = row.monitors[0];
   return (
@@ -54,6 +57,15 @@ export function AttentionTile({
         <span className="truncate">{monitor?.name}</span>
         <span className="whitespace-nowrap tabular-nums">{trafficLine(row.traffic)}</span>
       </div>
+      {signalsWindow ? (
+        <div
+          title={signalsSummary(row.signals, signalsWindow)}
+          className="border-hair flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t pt-2 text-[11px]"
+        >
+          <SignalChips signals={row.signals} />
+          <span className="text-ink-mid whitespace-nowrap">{signalsWindow.shortLabel}</span>
+        </div>
+      ) : null}
     </article>
   );
 }
