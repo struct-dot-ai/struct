@@ -48,6 +48,16 @@
       "when": "No route has this path."
     },
     {
+      "status": 404,
+      "body": {
+        "detail": {
+          "code": "not_available",
+          "message": "Another service answers this route. This server does not serve it."
+        }
+      },
+      "when": "Another service answers the route (`elsewhere`). Answered before any key check."
+    },
+    {
       "status": 405,
       "body": {
         "detail": "Method Not Allowed"
@@ -245,7 +255,7 @@
     {"method": "GET", "path": "/observations/scopes/{scope_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
     {"method": "PUT", "path": "/observations/scopes/{scope_id}/archive", "group": "observations", "status": "later", "credential": "admin", "reason": "First release can read archive state but does not change it."},
     {"method": "GET", "path": "/observations/scopes/{scope_id}/observations", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
-    {"method": "GET", "path": "/observations/scopes/{scope_id}/observations/{observation_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/scopes/{scope_id}/observations/{observation_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish", "rest_of_path": true},
     {"method": "GET", "path": "/observations/definitions", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
     {"method": "POST", "path": "/observations/drafts/{draft_id}/publish", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
     {"method": "POST", "path": "/observations/drafts/{draft_id}/preview", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
