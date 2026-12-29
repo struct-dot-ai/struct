@@ -79,7 +79,7 @@ required-features = ["api"]
 name = "evaluations_postgres"
 required-features = ["api"]
 
-# The 15 dashboard routes over this crate's dashboard store: ignored by default.
+# The 15 dashboard routes that use rows, over this crate's dashboard store: ignored by default.
 [[test]]
 name = "dashboards_postgres"
 required-features = ["api"]

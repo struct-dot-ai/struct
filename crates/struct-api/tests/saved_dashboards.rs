@@ -153,7 +153,7 @@ fn every_dashboard_route_is_served_in_the_first_release() {
         .into_iter()
         .filter(|(e, _)| e.group == "dashboards")
         .collect();
-    assert_eq!(routes.len(), 15);
+    assert_eq!(routes.len(), 16);
     for (endpoint, handler) in routes {
         assert_eq!(endpoint.status, Status::FirstRelease);
         assert!(handler.is_some(), "{} {}", endpoint.method, endpoint.path);

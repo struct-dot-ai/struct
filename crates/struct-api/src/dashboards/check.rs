@@ -22,6 +22,8 @@ use crate::casefold::casefold;
 use crate::python_printable::isprintable;
 use crate::store::dashboards::FORMAT_V1;
 
+pub mod schema;
+
 /// What the storage keeps of a document that passed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checked {
@@ -233,6 +235,8 @@ enum Schema {
 /// An object definition of the published schema (`additionalProperties`, `oneOf`, `properties`,
 /// `required`, then `type`).
 struct Def {
+    /// Its name in the published schema.
+    name: &'static str,
     /// The fields every panel has, then the definition's own, in the schema's order, each with its
     /// value's schema.
     shared: &'static [(&'static str, Schema)],
@@ -246,10 +250,12 @@ struct Def {
 
 impl Def {
     const fn new(
+        name: &'static str,
         fields: &'static [(&'static str, Schema)],
         required: &'static [&'static str],
     ) -> Def {
         Def {
+            name,
             shared: &[],
             fields,
             required,
@@ -260,12 +266,13 @@ impl Def {
 
     /// A panel type's: the fields every panel has, then its own.
     const fn panel(
+        name: &'static str,
         fields: &'static [(&'static str, Schema)],
         required: &'static [&'static str],
     ) -> Def {
         Def {
             shared: &PANEL_FIELDS,
-            ..Def::new(fields, required)
+            ..Def::new(name, fields, required)
         }
     }
 }
@@ -349,6 +356,7 @@ const ANY_WHOLE: Schema = Schema::Whole {
 };
 
 const ACTOR: Def = Def::new(
+    "Actor",
     &[
         ("type", Schema::Choice(&["person", "agent"])),
         (
@@ -369,8 +377,9 @@ const ACTOR: Def = Def::new(
     &["type", "name"],
 );
 
-const RELATIVE_TIME: Def = Def::new(&[("range", SHIFT)], &["range"]);
+const RELATIVE_TIME: Def = Def::new("RelativeTimeRange", &[("range", SHIFT)], &["range"]);
 const ABSOLUTE_TIME: Def = Def::new(
+    "AbsoluteTimeRange",
     &[
         ("from", Schema::Patterned(&TIMESTAMP)),
         ("to", Schema::Patterned(&TIMESTAMP)),
@@ -390,6 +399,7 @@ const SCALAR: Schema = Schema::AnyOf {
     pick: Pick::Value,
 };
 const VARIABLE: Def = Def::new(
+    "Variable",
     &[
         ("name", NAMED),
         (
@@ -423,6 +433,7 @@ const VARIABLE: Def = Def::new(
 );
 
 const METRIC: Def = Def::new(
+    "MetricAggregation",
     &[
         ("metric", TEXT),
         (
@@ -436,6 +447,7 @@ const METRIC: Def = Def::new(
     &["metric", "space"],
 );
 const PER_ENTITY: Def = Def::new(
+    "PerEntity",
     &[
         (
             "by",
@@ -450,6 +462,7 @@ const PER_ENTITY: Def = Def::new(
     &["by", "aggregation"],
 );
 const ORDER_BY: Def = Def::new(
+    "OrderBy",
     &[
         ("by", TEXT),
         ("direction", Schema::Choice(&["asc", "desc"])),
@@ -457,6 +470,7 @@ const ORDER_BY: Def = Def::new(
     &["by"],
 );
 const SUB_QUERY: Def = Def::new(
+    "DashboardSubQuery",
     &[
         ("name", NAMED),
         ("signal", Schema::Choice(&["traces", "logs", "metrics"])),
@@ -487,6 +501,7 @@ const SUB_QUERY: Def = Def::new(
     &["name", "signal"],
 );
 const TRACE_OPERATOR: Def = Def::new(
+    "TraceOperator",
     &[
         ("name", NAMED),
         ("expression", TEXT),
@@ -496,6 +511,7 @@ const TRACE_OPERATOR: Def = Def::new(
     &["name", "expression"],
 );
 const FORMULA: Def = Def::new(
+    "Formula",
     &[
         ("name", NAMED),
         ("expression", TEXT),
@@ -506,6 +522,7 @@ const FORMULA: Def = Def::new(
 const QUERY_DOCUMENT: Def = Def {
     explained: Some(("derived", DERIVED)),
     ..Def::new(
+        "DashboardQueryDoc",
         &[
             ("version", Schema::Choice(&QUERY_VERSIONS)),
             ("kind", Schema::Constant("query")),
@@ -594,14 +611,16 @@ const PANEL_FIELDS: [(&str, Schema); 4] = [
         },
     ),
 ];
-const STAT_COMPARE: Def = Def::new(&[("shift", SHIFT)], &["shift"]);
+const STAT_COMPARE: Def = Def::new("StatCompare", &[("shift", SHIFT)], &["shift"]);
 const STAT_THRESHOLD: Def = Def::new(
+    "StatThreshold",
     &[("value", Schema::Number), ("role", Schema::Choice(&ROLES))],
     &["value"],
 );
 const MARKER: Def = Def {
     one_of: &[("query", &["value"]), ("value", &["query"])],
     ..Def::new(
+        "HistogramMarker",
         &[
             ("query", QUERY),
             ("value", Schema::Number),
@@ -615,6 +634,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "bars",
         def: Def::panel(
+            "BarsPanel",
             &[
                 ("type", Schema::Constant("bars")),
                 ("query", QUERY),
@@ -633,6 +653,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "chart",
         def: Def::panel(
+            "ChartPanel",
             &[
                 ("type", Schema::Constant("chart")),
                 ("unit", UNIT),
@@ -661,6 +682,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "fields",
         def: Def::panel(
+            "FieldsPanel",
             &[
                 ("type", Schema::Constant("fields")),
                 ("query", QUERY),
@@ -678,10 +700,12 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "heatmap",
         def: Def::panel(
+            "HeatmapPanel",
             &[
                 ("type", Schema::Constant("heatmap")),
                 ("query", QUERY),
                 ("unit", UNIT),
+                ("role", Schema::Choice(&["ok", "error"])),
             ],
             &["type", "query"],
         ),
@@ -689,6 +713,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "histogram",
         def: Def::panel(
+            "HistogramPanel",
             &[
                 ("type", Schema::Constant("histogram")),
                 ("query", QUERY),
@@ -708,6 +733,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "narrative",
         def: Def::panel(
+            "NarrativePanel",
             &[
                 ("type", Schema::Constant("narrative")),
                 (
@@ -733,6 +759,7 @@ const PANEL_TYPES: [Tag; 12] = [
         def: Def {
             one_of: &[("slo", &["service", "time"]), ("service", &["slo", "time"])],
             ..Def::panel(
+                "SloPanel",
                 &[
                     ("type", Schema::Constant("slo")),
                     (
@@ -757,6 +784,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "stat",
         def: Def::panel(
+            "StatPanel",
             &[
                 ("type", Schema::Constant("stat")),
                 ("query", QUERY),
@@ -771,6 +799,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "status",
         def: Def::panel(
+            "StatusPanel",
             &[
                 ("type", Schema::Constant("status")),
                 ("from", Schema::Constant("monitors")),
@@ -789,6 +818,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "table",
         def: Def::panel(
+            "TablePanel",
             &[
                 ("type", Schema::Constant("table")),
                 ("query", QUERY),
@@ -813,6 +843,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "trace.flamegraph",
         def: Def::panel(
+            "TraceFlamegraphPanel",
             &[
                 ("type", Schema::Constant("trace.flamegraph")),
                 ("query", QUERY),
@@ -825,6 +856,7 @@ const PANEL_TYPES: [Tag; 12] = [
     Tag {
         name: "trace.waterfall",
         def: Def::panel(
+            "TraceWaterfallPanel",
             &[
                 ("type", Schema::Constant("trace.waterfall")),
                 ("query", QUERY),
@@ -838,6 +870,7 @@ const MARKS: [Tag; 5] = [
     Tag {
         name: "area",
         def: Def::new(
+            "AreaLayer",
             &[
                 ("query", QUERY),
                 ("role", Schema::Choice(&SERIES_ROLES)),
@@ -852,6 +885,7 @@ const MARKS: [Tag; 5] = [
     Tag {
         name: "bar",
         def: Def::new(
+            "BarLayer",
             &[
                 ("query", QUERY),
                 ("role", Schema::Choice(&SERIES_ROLES)),
@@ -867,6 +901,7 @@ const MARKS: [Tag; 5] = [
     Tag {
         name: "event",
         def: Def::new(
+            "EventLayer",
             &[
                 ("mark", Schema::Constant("event")),
                 ("query", QUERY),
@@ -879,6 +914,7 @@ const MARKS: [Tag; 5] = [
     Tag {
         name: "line",
         def: Def::new(
+            "LineLayer",
             &[
                 ("query", QUERY),
                 ("role", Schema::Choice(&SERIES_ROLES)),
@@ -893,6 +929,7 @@ const MARKS: [Tag; 5] = [
     Tag {
         name: "rule",
         def: Def::new(
+            "RuleLayer",
             &[
                 ("mark", Schema::Constant("rule")),
                 ("y", Schema::Number),
@@ -905,6 +942,7 @@ const MARKS: [Tag; 5] = [
 ];
 
 const LAYOUT_STACK: Def = Def::new(
+    "LayoutStack",
     &[
         (
             "stack",
@@ -938,6 +976,7 @@ const ROWS: Schema = Schema::List {
     max: Some(50),
 };
 const SECTION_REPEAT: Def = Def::new(
+    "SectionRepeat",
     &[
         ("variable", NAMED),
         (
@@ -951,6 +990,7 @@ const SECTION_REPEAT: Def = Def::new(
     &["variable", "max"],
 );
 const SECTION: Def = Def::new(
+    "Section",
     &[
         (
             "title",
@@ -973,6 +1013,7 @@ const SECTIONS: Schema = Schema::List {
 const TAB: Def = Def {
     one_of: &[("layout", &["sections"]), ("sections", &["layout"])],
     ..Def::new(
+        "Tab",
         &[
             (
                 "title",
@@ -1010,6 +1051,7 @@ const DASHBOARD: Def = Def {
         ("tabs", &["layout", "sections"]),
     ],
     ..Def::new(
+        "Dashboard",
         &[
             ("format", Schema::Constant(FORMAT_V1)),
             ("id", Schema::Patterned(&SLUG)),

@@ -673,6 +673,12 @@ pub fn built() -> &'static [Built] {
                 handler: dashboards::list_folders,
                 declares: admin(None, &[(200, "DashboardFolderList")]),
             },
+            Built {
+                method: Method::GET,
+                path: "/dashboard-schema",
+                handler: dashboards::get_schema,
+                declares: read_dashboards(&[(200, "DashboardSchemaResponse")]),
+            },
         ];
         built.extend(slos::routes());
         built.extend(account_routes());

@@ -51,7 +51,7 @@ test('route every projected operation to the correct Cloud origin', () => {
     'POST /dashboards/{dashboard_id}/restore',
   ]);
   const routes = new Set(OBSERVABILITY_ROUTES.map(key));
-  assert.equal(routes.size, 87);
+  assert.equal(routes.size, 88);
   assert.equal(routes.size, OBSERVABILITY_ROUTES.length);
   if (!process.env.STRUCT_CLI_CONTRACTS) {
     assert.equal(cloud.length, 193);

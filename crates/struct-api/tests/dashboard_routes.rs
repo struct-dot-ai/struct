@@ -239,6 +239,9 @@ async fn a_key_reads_and_writes_only_with_its_dashboard_scopes() {
     let listed = send(&router, "GET", "/api/dashboards", &reader, None).await;
     assert_eq!(listed.status, StatusCode::OK);
     assert_eq!(listed.json["dashboards"][0]["id"], id);
+    let schema = send(&router, "GET", "/api/dashboard-schema", &reader, None).await;
+    assert_eq!(schema.status, StatusCode::OK);
+    assert_eq!(schema.json["schema"]["x-format"], "struct.dashboard/v1");
 
     // Visibility, deletion, the home and the folders take the administrator key: an API key is
     // not one.

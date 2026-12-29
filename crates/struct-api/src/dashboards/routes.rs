@@ -982,6 +982,17 @@ pub async fn list_folders(ctx: Ctx, dashboards: Dashboards) -> Result<Response, 
     answer(StatusCode::OK, &folders)
 }
 
+/// `GET /dashboard-schema`: the JSON Schema every saved dashboard follows, whole.
+pub async fn get_schema(ctx: Ctx, _dashboards: Dashboards) -> Result<Response, ApiError> {
+    #[derive(Serialize)]
+    struct Schema {
+        schema: &'static Value,
+    }
+    caller(&ctx)?;
+    let schema = super::check::schema::published();
+    answer(StatusCode::OK, &Schema { schema })
+}
+
 /// The dashboard service a request is served from; a server built without one answers 500.
 fn served(ctx: &Ctx) -> Result<Dashboards, ApiError> {
     ctx.app.dashboards().cloned().ok_or_else(|| {
@@ -1023,5 +1034,6 @@ pub(crate) mod handlers {
         get_home,
         set_home,
         list_folders,
+        get_schema,
     );
 }

@@ -163,8 +163,9 @@ See `the_document_lists_every_served_route_and_no_other`,
 
 Verified by: [openapi.rs](../../crates/struct-api/tests/openapi.rs)
 
-The server serves the 15 dashboard operations from the saved dashboard library, over the
-installation's PostgreSQL. `dashboards:read` reads dashboards, their versions and diffs.
+The server serves the 16 dashboard operations from the saved dashboard library, over the
+installation's PostgreSQL. `dashboards:read` reads dashboards, their versions and diffs, and the JSON
+Schema a dashboard follows, which is made of the definitions a save checks a document against.
 `dashboards:write` creates and saves them and restores a version. Visibility, deletion, undeletion,
 the home dashboard and the folders take the administrator key. Every answer carries
 `Cache-Control: private, no-store`. A save checks the document, then the names its filters read,
@@ -174,6 +175,7 @@ predicate would exceed 10,000 characters, the save probe keeps the valid first e
 fallback does not change viewer selections.
 
 Verified by: [every dashboard route is served](../../crates/struct-api/tests/saved_dashboards.rs#every_dashboard_route_is_served_in_the_first_release)
+Verified by: [the published schema](../../crates/struct-api/src/dashboards/check/schema.rs#a_definition_is_published_as_the_check_applies_it)
 Verified by: [dashboard scopes](../../crates/struct-api/tests/dashboard_routes.rs#a_key_reads_and_writes_only_with_its_dashboard_scopes)
 Verified by: [dashboards in PostgreSQL](../../crates/struct-store/tests/dashboards_postgres.rs#every_dashboard_route_reads_and_writes_postgresql)
 Verified by: [default filter refusal](../../crates/struct-api/tests/saved_dashboards.rs#default_overflow_refuses_before_a_probe_write_or_retry)

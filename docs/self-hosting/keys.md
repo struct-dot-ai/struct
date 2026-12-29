@@ -120,7 +120,7 @@ The answer holds the key in `token`, once, and its `id`, which you need to revok
 | `observations:publish` | Reading, drafting, previewing, publishing and verifying Observations under `/api/observations` |
 | `telemetry:write` | Sending telemetry to `/v1/...` with a signed API key only |
 | `observations:read` | Reading the SDK's Observation configuration for selected service and environment pairs or, when explicitly requested, every pair |
-| `dashboards:read` | Reading saved dashboards: `GET /api/dashboards`, `GET /api/dashboards/{dashboard_id}`, and its `versions`, `versions/{version}` and `diff` |
+| `dashboards:read` | Reading saved dashboards: `GET /api/dashboards`, `GET /api/dashboards/{dashboard_id}`, and its `versions`, `versions/{version}` and `diff`; and `GET /api/dashboard-schema`, the schema a dashboard follows |
 | `dashboards:write` | Making and saving dashboards: `POST /api/dashboards`, `PUT /api/dashboards/{dashboard_id}`, `PUT /api/dashboards/{dashboard_id}/panels/{panel_id}` and `POST /api/dashboards/{dashboard_id}/versions/{version}/restore` |
 | `deployments:write` | Accepted, but it allows nothing in this release |
 

@@ -2105,6 +2105,35 @@
         "x-struct-credential": "admin"
       }
     },
+    "/dashboard-schema": {
+      "get": {
+        "operationId": "getDashboardSchema",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardSchemaResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPermissionError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:dashboards:read"
+      }
+    },
     "/explore/saved-queries": {
       "get": {
         "operationId": "listSavedQueries",
@@ -10571,6 +10600,19 @@
         "required": [
           "folders",
           "noFolderCount"
+        ]
+      },
+      "DashboardSchemaResponse": {
+        "description": "The `struct.dashboard/v1` JSON Schema every saved dashboard follows, whole.",
+        "properties": {
+          "schema": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "type": "object",
+        "required": [
+          "schema"
         ]
       },
       "DashboardHome": {
