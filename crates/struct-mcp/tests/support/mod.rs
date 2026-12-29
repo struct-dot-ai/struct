@@ -50,11 +50,17 @@ impl Server {
     /// A server that also keeps synthetic monitors, in memory, whose requests reach only public
     /// addresses, as a server's do unless its operator allows more.
     pub async fn with_synthetics() -> Server {
+        Self::with_these_synthetics(Synthetics::in_memory()).await
+    }
+
+    /// A server that keeps and sends synthetic monitors as `synthetics` does, and tries a failed
+    /// attempt again at once.
+    pub async fn with_these_synthetics(synthetics: Synthetics) -> Server {
         Self::start_with(|app| {
             app.with_synthetics(
                 Synthetics {
                     retry_pause: Duration::ZERO,
-                    ..Synthetics::in_memory()
+                    ..synthetics
                 }
                 .with_header_sealer(Arc::new(Sealer)),
             )

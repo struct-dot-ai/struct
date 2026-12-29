@@ -681,11 +681,16 @@ pub fn catalog() -> Vec<ToolDef> {
                 headers, timeout_seconds, statuses, max_duration_ms, body_contains) to check it. One \
                 that is on has its first run within about a minute. Unless alert is false, a monitor \
                 is created with it (severity critical, named \"Synthetic monitor: <name>\") that \
-                notifies notification_group_ids; if that monitor can't be created the synthetic \
-                monitor is not kept. Refused with 400 unsafe_synthetic_monitor_url for a URL that is \
-                not public or carries credentials, 400 invalid_synthetic_monitor for a definition a \
-                run could not send, and 409 synthetic_monitor_name_taken. A header value given here \
-                reaches your model provider with the rest of this call.",
+                notifies notification_group_ids. Refused, with nothing stored, with 400 \
+                unsafe_synthetic_monitor_url for a URL that is not public or carries credentials, \
+                400 invalid_synthetic_monitor for a definition a run could not send, and 409 \
+                synthetic_monitor_name_taken. After any other error, such as one from its alert, \
+                Struct tries to delete what it stored but may not manage to, and the synthetic \
+                monitor can stay with no alert (alertMonitorId null): look for its name with \
+                list_synthetic_monitors. If it is there, don't create it again: call \
+                update_synthetic_monitor with alert: true and its notification_group_ids, or delete \
+                it. A header value given here reaches your model provider with the rest of this \
+                call.",
             method: Method::POST,
             path: "/api/synthetic-monitors",
             query: &[],
@@ -705,9 +710,10 @@ pub fn catalog() -> Vec<ToolDef> {
                 any of them replaces all three, so send the ones to keep too. The alert's name, \
                 condition and on/off follow the synthetic monitor; alert: true creates the alert if \
                 there is none and alert: false deletes it. If the answer is an error from the alert \
-                (400, 409, 429 or 503), the synthetic monitor's own change is stored: send the same \
-                change again to bring the alert in step. Refused with 409 synthetic_monitor_changed \
-                when someone else kept changing it: read it and send the change again.",
+                (400, 409, 429, 500 or 503), the synthetic monitor's own change is stored: send the \
+                same change again to bring the alert in step. Refused with 409 \
+                synthetic_monitor_changed when someone else kept changing it: read it and send the \
+                change again.",
             method: Method::PATCH,
             path: "/api/synthetic-monitors/{monitor_id}",
             query: &[],

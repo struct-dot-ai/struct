@@ -93,7 +93,8 @@ A tool takes the fields its route takes, by the names the API's JSON uses in `sn
 (`notification_group_ids`, `silenced_until`), plus the IDs in the route's path (`monitor_id`,
 `group_id`, `firing_id`). `get_monitor_firing` needs the monitor's ID as well as the firing's.
 
-The synthetic monitor tools have the names and arguments of Struct Cloud's. They take what counts as
+The synthetic monitor tools have the names of
+[Struct Cloud's](../mcp/tools/monitors.mdx#synthetic-monitors). They take what counts as
 a pass as three arguments, `statuses`, `max_duration_ms` and `body_contains`, which the API takes
 together as `assertions`: an update that gives one of them replaces all three. Their requests go only
 where the API lets them, so an address that is not public is refused unless you allow its network

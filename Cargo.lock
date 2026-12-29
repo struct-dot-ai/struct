@@ -2685,6 +2685,7 @@ dependencies = [
  "rmcp",
  "serde_json",
  "struct-api",
+ "struct-notify",
  "tokio",
  "tower",
  "tracing",
