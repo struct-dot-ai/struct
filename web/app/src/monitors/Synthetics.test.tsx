@@ -1,10 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { SessionContext } from '../session';
 import { json, ME, stubServer, type SentRequest } from '../test/server';
-import { MonitorsPage, SyntheticPage } from './Monitors';
+import { MonitorPage, MonitorsPage, SyntheticPage } from './Monitors';
 
 vi.mock('../services/RangeChart', () => ({ Plot: () => <div data-testid="plot" /> }));
 
@@ -135,6 +135,7 @@ function visit(path: string, permission: 'member' | 'admin' = 'admin') {
             <Route path="/monitors" element={<MonitorsPage />} />
             <Route path="/monitors/synthetics/new" element={<SyntheticPage />} />
             <Route path="/monitors/synthetics/:checkId/edit" element={<SyntheticPage />} />
+            <Route path="/monitors/:monitorId" element={<MonitorPage />} />
           </Routes>
           <Location />
         </MemoryRouter>
@@ -277,5 +278,37 @@ describe('Synthetics', () => {
       ({ url: to, init }) => to === '/api/synthetic-monitors/s1' && init.method === 'PATCH'
     );
     expect(saved?.body).toEqual({ name: 'Checkout health, EU' });
+  });
+
+  it('edits a check’s alert in the check’s form, and from the Synthetics tab until the check is known', async () => {
+    let list!: (answer: Response) => void;
+    const checks = new Promise<Response>((resolve) => {
+      list = resolve;
+    });
+    stubServer((request) => (request.url === '/api/synthetic-monitors' ? checks : answer(request)));
+    visit('/monitors/r1');
+    const edit = await screen.findByRole('link', { name: 'Edit' });
+    expect(edit).toHaveAttribute('href', '/monitors?tab=synthetics');
+    list(json(200, { maxMonitors: 50, monitors: [quiet, check] }));
+    await waitFor(() => expect(edit).toHaveAttribute('href', '/monitors/synthetics/s1/edit'));
+    fireEvent.click(edit);
+    expect(await screen.findByRole('textbox', { name: 'URL' })).toHaveValue(check.url);
+  });
+
+  it('reads the checks for a check’s alert only, and only for a person who may change it', async () => {
+    const plain = { ...rule, id: 'm1', name: 'Slow checkout', kind: 'metrics' };
+    const sent = stubServer((request) =>
+      request.url === '/api/monitors/m1' ? json(200, plain) : answer(request)
+    );
+    visit('/monitors/m1');
+    expect(await screen.findByRole('link', { name: 'Edit' })).toHaveAttribute(
+      'href',
+      '/monitors/m1/edit'
+    );
+    cleanup();
+    visit('/monitors/r1', 'member');
+    expect(await screen.findByRole('heading', { name: rule.name })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Edit' })).not.toBeInTheDocument();
+    expect(sent.some(({ url }) => url.startsWith('/api/synthetic-monitors'))).toBe(false);
   });
 });

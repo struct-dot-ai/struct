@@ -1,22 +1,33 @@
 //! What a monitor watches and which services (`monitor_kind_and_services`), worked out on read from
 //! its stored rule. Nothing here is stored: an edit changes them at the next read. A rule that can't
-//! be read as a condition has neither (null), and never fails a read.
+//! be read as a condition has neither (null), unless a synthetic monitor owns it, and never fails a
+//! read.
 
+use serde_json::Value;
 use struct_ql::contract::{CompoundKind, Detect, Leaf, Monitor};
 
 use super::monitors_search::{condition_services, condition_source};
 use crate::store::monitoring::MonitorRecord;
+use crate::synthetic::alert::OWNER_LABEL;
 
-/// A monitor's `kind` and `services`: `slo` for a burn-rate condition ([`is_slo_burn`]), else its
-/// first query's signal; and the services its condition is scoped to ([`condition_services`]).
+/// A monitor's `kind` and `services`: `synthetic` for the rule a synthetic monitor owns
+/// ([`OWNER_LABEL`]), `slo` for a burn-rate condition ([`is_slo_burn`]), else its first query's
+/// signal; and the services its condition is scoped to ([`condition_services`]).
 pub(crate) fn kind_and_services(
     monitor: &MonitorRecord,
 ) -> (Option<&'static str>, Option<Vec<String>>) {
+    let owner = monitor.labels.get(OWNER_LABEL).and_then(Value::as_str);
+    let synthetic = owner
+        .is_some_and(|owner| !owner.is_empty())
+        .then_some("synthetic");
     let Some(source) = condition_source(monitor) else {
-        return (None, None);
+        return (synthetic, None);
     };
     let document = &source.document;
     let services = condition_services(document);
+    if synthetic.is_some() {
+        return (synthetic, services);
+    }
     if is_slo_burn(document) {
         return (Some("slo"), services);
     }
@@ -60,7 +71,7 @@ pub(crate) fn is_slo_burn(document: &Monitor) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     use super::*;
 
@@ -180,6 +191,36 @@ mod tests {
                 "{taken}"
             );
         }
+    }
+
+    #[test]
+    fn a_synthetic_monitor_s_rule_is_synthetic_whatever_its_condition_reads_as() {
+        let owned = |mut monitor: MonitorRecord, owner: &str| {
+            monitor.labels = json!({(OWNER_LABEL): owner, "team": "web"});
+            kind_and_services(&monitor)
+        };
+        let logs = || {
+            condition(
+                json!([count("a", "logs", Some("service.name = 'checkout'"))]),
+                json!([]),
+                threshold("a", ">", 1.0),
+            )
+        };
+        let services = Some(vec!["checkout".to_owned()]);
+        assert_eq!(
+            owned(logs(), "syn-1"),
+            (Some("synthetic"), services.clone())
+        );
+        assert_eq!(owned(logs(), ""), (Some("logs"), services));
+        let rule = crate::synthetic::alert::source_config("syn-1", "Checkout", 60);
+        assert_eq!(
+            owned(monitor("condition", rule), "syn-1"),
+            (Some("synthetic"), Some(vec![]))
+        );
+        assert_eq!(
+            owned(monitor("condition", json!({"condition": "nope"})), "syn-1"),
+            (Some("synthetic"), None)
+        );
     }
 
     #[test]

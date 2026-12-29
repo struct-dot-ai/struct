@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import {
+  isSyntheticRule,
   MonitorContext,
   MONITOR_TABS,
   monitorTabs,
@@ -22,7 +23,7 @@ import { useSession } from '../session';
 import { ServerSlos } from '../slos';
 import { NotificationsTab } from './notifications';
 import { firingPath, monitorPath, monitorReads } from './reads';
-import { Synthetics } from './synthetics';
+import { checkHrefs, Synthetics, useSyntheticChecks } from './synthetics';
 
 function Monitors({ children }: { children: ReactNode }) {
   const { csrf, me, signal } = useSession();
@@ -101,13 +102,18 @@ function Monitors({ children }: { children: ReactNode }) {
       });
       return canChange ? writes : null;
     },
-    useEditLinks: (monitor, editable) =>
-      canChange && editable
-        ? {
-            edit: `${monitorPath(monitor.id)}/edit`,
-            duplicate: withParams('/monitors/new', { from: monitor.id }),
-          }
-        : {},
+    useEditLinks(monitor, editable) {
+      const changeable = canChange && editable;
+      // A synthetic check keeps its alert's name and condition in step, so its alert is edited in
+      // the check's form, or from the Synthetics tab while the check is not known.
+      const synthetic = isSyntheticRule(monitor);
+      const checks = useSyntheticChecks(csrf, changeable && synthetic);
+      if (!changeable) return {};
+      const duplicate = withParams('/monitors/new', { from: monitor.id });
+      if (!synthetic) return { edit: `${monitorPath(monitor.id)}/edit`, duplicate };
+      const check = checks.data?.monitors.find((row) => row.alertMonitorId === monitor.id);
+      return { edit: check ? checkHrefs.edit(check.id) : checkHrefs.list, duplicate };
+    },
     newMonitorHref: canChange ? '/monitors/new' : undefined,
     groupsHref: canChange
       ? (group) => withParams('/monitors', { tab: 'notifications', group })
