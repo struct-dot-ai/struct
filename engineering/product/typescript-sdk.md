@@ -522,3 +522,35 @@ integrations by default while honoring explicit options and environment opt-outs
 See the test `enables all AI integrations by default`.
 
 Verified by: [lazy-instrumentation.test.ts](../../sdks/node/test/lazy-instrumentation.test.ts)
+
+## SDK-TS-80 — Count a direct model call once when another library records it too
+
+Anthropic's package, OpenTelemetry's OpenAI instrumentation and an application's own code can
+record model calls too. When Struct records the same call, send Struct both records, each when it ends.
+Normally only Struct's keeps the labels that count a call: the operation, provider, models and
+`gen_ai.usage.*`. It also gets the tokens and the model that only the other one has by then, and the
+kind of a failure that the application couldn't see, but not its text (SDK-TS-28). Other exporters get
+every record unchanged.
+
+The other record repeats Struct's when it started during the call, or was open right around it, and
+names the same model. Leave it as it is when Struct doesn't record the call, when the workspace that
+gets it doesn't get Struct's, and when Struct can't tell, such as with another record in between.
+A request in a stream listener is separate even if it names the same model.
+
+If Struct's record has no tokens and the answer is still coming, count the other record instead.
+After a failure the other record may never end, so Struct's counts immediately, even without tokens.
+Never hold a record back. A call can go uncounted if the application is killed between the ends of its
+two records. A record that has to count and whose end Struct doesn't get goes out once the application
+has let go of it, or at shutdown. The application's own span processors may hide something in it, so
+send only what it counts by and its times. If one of them holds Struct's record back until the other has
+counted, Struct's goes without the labels.
+
+See the tests `counts once: %s`, `keeps the other record as it is when %s`,
+`keeps Anthropic's only record of a listener request to the same model` and
+`counts once and sends nothing that the app hides, when its own processor %s`.
+
+Verified by: [counted-once.test.ts](../../sdks/node/test/integrations/counted-once.test.ts)
+
+See the test `counts a model call once when another library's record goes through the preload`.
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)

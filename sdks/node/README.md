@@ -216,12 +216,21 @@ metricReaders })` in `instrumentation.ts`.
   OpenTelemetry SDK spans.
 
 Run `struct.init()` as well if you want the agent spans described below; it works the same
-alongside your setup. **Then leave OpenTelemetry's OpenAI instrumentation out of your setup:**
-it and Struct's OpenAI integration both wrap `Responses.create`, so with both on each call gets
-two inference spans and its token usage counts twice. Don't list
-`@opentelemetry/instrumentation-openai` in your `instrumentations`, or, with
-`@opentelemetry/auto-instrumentations-node`, add `openai` to
-`OTEL_NODE_DISABLED_INSTRUMENTATIONS`. Keep your HTTP, database and other instrumentations.
+alongside your setup.
+
+**Starting in `0.5.7`, direct model calls normally count once.** `@anthropic-ai/sdk`
+(`0.134.0` or later) and OpenTelemetry's OpenAI instrumentation make their own spans for calls
+that Struct records. So can your own code, with `gen_ai.operation.name` and the same model on a span
+right around the call. Normally only Struct's counts, so you can keep them all. The other stays in the
+trace without its operation, provider, models and `gen_ai.usage.*`. Other exporters get it unchanged.
+
+It still counts if Struct doesn't record a call, such as `chat.completions`. If there's another span
+between your own span and the call, both can count.
+So find model calls by `gen_ai.operation.name = 'chat'`, not by span name.
+
+In `0.5.6` and earlier, each such span counts as a call. For OpenAI, leave
+`@opentelemetry/instrumentation-openai` out there, or, with `@opentelemetry/auto-instrumentations-node`,
+add `openai` to `OTEL_NODE_DISABLED_INSTRUMENTATIONS`.
 
 ### One pipeline: pass your providers to `struct.init()`
 
@@ -737,13 +746,14 @@ Emits attributes per the OTel GenAI semantic conventions:
 
 The OTel conventions ask instrumentations to document the error values they
 report ("Instrumentations SHOULD document the list of errors they report").
-This SDK emits exactly two kinds of value, both alongside span
+This SDK emits exactly three kinds of value, all alongside span
 `StatusCode.ERROR`:
 
 | Value | When | Meaning |
 | --- | --- | --- |
 | exception class name (e.g. `TypeError`, `APIConnectionError`) | the instrumented call threw | We failed to execute the request. Also records an OTel exception event. |
 | `tool_error` | an `execute_tool` span whose result signalled failure **in band** — Anthropic `tool_result` blocks with `is_error: true`, MCP `CallToolResult.isError`, or a LangChain `ToolMessage` with `status: "error"` | The tool ran and reported a failure back to the model (bad arguments, a domain "no"), so the model can self-correct. No exception object exists, so no class name is available. |
+| the error name of `@anthropic-ai/sdk` (e.g. `api_error`) | a `chat` span whose streamed answer failed in a way that only the package saw, for example because the server cut it short | Your app may have seen no error, so there may be no class name. |
 
 `tool_error` groups tool failures under one stable value. For example,
 an MCP tool can return `isError: true` without raising an exception.

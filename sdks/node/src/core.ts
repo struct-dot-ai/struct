@@ -70,6 +70,7 @@ import { startObservations, type ObservationsRuntime } from "./observations/runt
 import { loadRuntime } from "./observations/runtime/load.js";
 import { detectedAttributes, privateIdentity } from "./resource.js";
 import { autoInstrument, releaseAutoInstrument } from "./integrations/index.js";
+import { countCallsOnce } from "./other-records.js";
 import {
   ERROR_TYPE,
   GEN_AI,
@@ -789,9 +790,10 @@ export class StructSDK {
         const spanExporter = buildSpanExporter(target, this._internalLogger);
         const startup = peekNodeStart();
         if (startup?.sdk === this) startup.exporters.push(spanExporter);
-        const spanProcessor = sendAllAtShutdown(
-          new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS }),
-          spanExporter
+        const spanProcessor = countCallsOnce(
+          sendAllAtShutdown(new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS }), spanExporter),
+          target,
+          this._internalLogger
         );
 
         this._spanFanout = new FanoutSpanProcessor();

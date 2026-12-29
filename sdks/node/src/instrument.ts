@@ -8,9 +8,10 @@ import {
   type Tracer,
 } from "@opentelemetry/api";
 
-import { runWithStore, snapshotStore, type StructContext } from "./context.js";
+import { runWithContext, runWithStore, snapshotStore, type StructContext } from "./context.js";
 import { safe, type InternalLogger } from "./core.js";
 import { observeAnswer } from "./observe-answer.js";
+import { recordingCall, type ModelCall } from "./other-records.js";
 
 /**
  * Telemetry callbacks + span config a provider supplies to {@link instrumentCall}.
@@ -21,6 +22,7 @@ export interface CallInstrumentation {
   tracer: Tracer;
   spanName: string;
   spanKind: SpanKind;
+  model: string;
   /** Resolves the parent context for the span (e.g. the enclosing agent span). */
   parentContext: () => Context;
   /** Prefix for `safe()` telemetry-failure sites, e.g. `"openai.create"`. */
@@ -65,11 +67,13 @@ export function instrumentCall(
 
   let span: Span | undefined;
   let spanCtx: Context | undefined;
+  let modelCall: ModelCall | undefined;
   safe(
     () => {
       const parentCtx = parentContext();
       span = tracer.startSpan(spanName, { kind: spanKind }, parentCtx);
       spanCtx = trace.setSpan(parentCtx, span);
+      modelCall = recordingCall(span, inst.model);
     },
     `${sitePrefix}.start_span`,
     internalLogger
@@ -117,7 +121,7 @@ export function instrumentCall(
     if (invoked) return; // idempotent — hostile managers may call twice
     invoked = true;
     try {
-      rawResult = invoke();
+      rawResult = runWithContext({ modelCall, suppressGenAi: undefined }, invoke);
     } catch (err) {
       threw = true;
       thrownErr = err;

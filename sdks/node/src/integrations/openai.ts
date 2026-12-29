@@ -512,6 +512,7 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
       tracer,
       spanName: `chat ${model}`,
       spanKind: SpanKind.CLIENT,
+      model,
       parentContext: childParentContext,
       sitePrefix: "openai.create",
       internalLogger: sdk.getInternalLogger(),
