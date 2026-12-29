@@ -2,7 +2,10 @@ import { ApiError, NOT_STRUCT, readMe } from '../api';
 import type { Session } from '../session';
 import type { SessionAnswer } from './api';
 
-/** What a failed sign-in step says: the server's own message when it gave one. */
+/**
+ * What a failed sign-in or password change says: the server's own message when it gave one, without
+ * the `Value error, ` that a 422 puts before its reason.
+ */
 export function problemText(error: unknown) {
   if (error instanceof ApiError && error.code === NOT_STRUCT) {
     return 'The server at /api did not answer as a Struct server.';
@@ -16,7 +19,7 @@ export function problemText(error: unknown) {
     error.status < 500 &&
     (error.code || error.status === 422)
   ) {
-    return error.message;
+    return error.message.replace(/^Value error, /, '');
   }
   return 'Could not reach the Struct server. Try again.';
 }

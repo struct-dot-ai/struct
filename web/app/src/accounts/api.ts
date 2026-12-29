@@ -81,6 +81,20 @@ export async function signOut(csrf: string) {
   }
 }
 
+/** Change your own password. The server ends your other sessions and keeps this one. */
+export function changePassword(
+  csrf: string,
+  currentPassword: string,
+  newPassword: string,
+  signal?: AbortSignal
+) {
+  return apiRequest<{ changed: boolean }>(csrf, '/auth/password', {
+    method: 'POST',
+    body: { currentPassword, newPassword },
+    signal,
+  });
+}
+
 export const memberReads = {
   members: (csrf: string, signal?: AbortSignal) =>
     apiRequest<{ members: Member[] }>(csrf, '/members', { signal }).then(({ members }) => members),

@@ -134,9 +134,9 @@ function openMenu(name: string) {
 }
 
 describe('Scrape endpoints', () => {
-  it('are a card of Settings’ Ingestion tab, the tab a bare Settings link opens', async () => {
+  it('are a card of Settings’ Ingestion tab', async () => {
     stubServer(answer);
-    visit('/settings');
+    visit('/settings?tab=ingestion');
     expect(screen.getByRole('tab', { name: 'Ingestion' })).toHaveAttribute('aria-selected', 'true');
     const card = screen.getByRole('region', { name: 'Scrape endpoints' });
     expect(await within(card).findByRole('table', { name: 'Endpoints' })).toBeInTheDocument();

@@ -155,7 +155,7 @@ describe('App', () => {
     ).toEqual([]);
   });
 
-  it('offers a member no Settings, and refuses its address without reading', async () => {
+  it('offers a member Settings, and refuses an admin tab’s address without reading', async () => {
     window.history.replaceState(null, '', '/settings?tab=ingestion');
     const member = { ...ME, role: 'member', permission: 'member' as const };
     const sent = stubServer(
@@ -165,8 +165,9 @@ describe('App', () => {
     render(<App />);
     await signInAs();
     expect(await screen.findByText('Only an admin can manage ingestion.')).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Settings' })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('link', { name: 'Settings' }));
+    expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Account']);
     expect(sent.map(({ url }) => url).filter((url) => !url.startsWith('/api/auth/'))).toEqual([
       '/api/me',
     ]);

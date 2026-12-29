@@ -99,6 +99,25 @@ container and run it again with the new file (the volume keeps everything else).
 With several copies, give every copy the same file. A copy that starts with an older file puts the
 older key back.
 
+## In the web app
+
+An admin makes, lists and revokes keys on **Settings** → **API Keys**. The tab lists every active
+key, ingest keys included, with its scopes and the pairs it may read. **Create API key** asks what
+the key is for:
+
+| Purpose | The key |
+|---|---|
+| **SDK & instrumentation** | Sends telemetry and reads Observation configuration, for the pairs you name or for every pair. It is an [ingest key](#ingest-keys), in the format your [issuance mode](#choosing-an-issuance-mode) makes |
+| **Read-only** | An [API key](#api-keys) with `telemetry:read`, `monitors:read` and `dashboards:read` |
+| **Automation & MCP** | The same, with `monitors:write`, `observations:publish` and `dashboards:write` |
+| **Custom** | An API key with the scopes you choose from those six |
+
+The page shows the key once: copy it before you choose **Done**. Its scopes can't change later, but
+you can add and remove the pairs of a key you made for named ones.
+
+The web app makes no key that expires and none that only sends telemetry. Make those with the API;
+one that only sends telemetry needs `signed` issuance.
+
 ## API keys
 
 An API key does only what its scopes allow. Make one with the administrator key:
