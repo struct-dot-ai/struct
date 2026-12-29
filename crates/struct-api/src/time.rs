@@ -11,6 +11,7 @@ use chrono::{
     DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, TimeZone, Utc,
 };
 use serde::Serializer;
+use serde_json::Number;
 
 /// Where the server reads the time. Tests use [`FixedClock`].
 pub trait Clock: Send + Sync + 'static {
@@ -130,8 +131,13 @@ fn in_years_held(at: DateTime<Utc>) -> Result<DateTime<Utc>, &'static str> {
     }
 }
 
-/// A number given for a datetime ([`datetime_from_number`]), or why the hosted API refuses it.
-pub fn unix_time(number: f64) -> Result<DateTime<Utc>, &'static str> {
+/// A JSON number given for a datetime, or why the hosted API refuses it: a whole number of
+/// milliseconds exactly, any other number as [`datetime_from_number`] reads it.
+pub fn unix_time(number: &Number) -> Result<DateTime<Utc>, &'static str> {
+    if let Some(whole) = number.as_i64().and_then(whole_milliseconds) {
+        return whole;
+    }
+    let number = number.as_f64().unwrap_or(f64::INFINITY);
     match datetime_from_number(number) {
         Some(at) => in_years_held(at),
         None if number < 0.0 => Err(BEFORE_YEAR_0),
@@ -160,7 +166,11 @@ fn whole_unix_time(text: &str) -> Option<Result<DateTime<Utc>, &'static str>> {
         return None;
     }
     let magnitude: i64 = digits.parse().ok()?;
-    let millis = if negative { -magnitude } else { magnitude };
+    whole_milliseconds(if negative { -magnitude } else { magnitude })
+}
+
+/// A whole number large enough to be milliseconds, read exactly or refused; None for seconds.
+fn whole_milliseconds(millis: i64) -> Option<Result<DateTime<Utc>, &'static str>> {
     if millis.unsigned_abs() <= 20_000_000_000 {
         return None;
     }
@@ -290,6 +300,8 @@ fn parse_datetime(bytes: &[u8]) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn at(text: &str) -> DateTime<Utc> {
@@ -426,14 +438,32 @@ mod tests {
     fn a_time_outside_the_years_1_to_9999_is_refused() {
         // Unix time in microseconds, which reads as milliseconds of the year 57938.
         for (number, expected) in [
-            (1_766_200_000_000_000.0, Err(AFTER_YEAR_9999)),
-            (253_402_300_800_000.0, Err(AFTER_YEAR_9999)),
-            (f64::MAX, Err(AFTER_YEAR_9999)),
-            (-62_135_596_801_000.0, Err(IN_YEAR_0)),
-            (-100_000_000_000_000.0, Err(BEFORE_YEAR_0)),
-            (f64::MIN, Err(BEFORE_YEAR_0)),
-            (1_766_200_000.0, Ok(at("2025-12-20T03:06:40Z"))),
+            (json!(1_766_200_000_000_000_i64), Err(AFTER_YEAR_9999)),
+            (json!(1_766_200_000_000_000.5), Err(AFTER_YEAR_9999)),
+            (json!(253_402_300_800_000_i64), Err(AFTER_YEAR_9999)),
+            (
+                json!(253_402_300_799_999_i64),
+                Ok(at("9999-12-31T23:59:59.999Z")),
+            ),
+            (json!(u64::MAX), Err(AFTER_YEAR_9999)),
+            (json!(f64::MAX), Err(AFTER_YEAR_9999)),
+            (
+                json!(-62_135_596_800_000_i64),
+                Ok(at("0001-01-01T00:00:00Z")),
+            ),
+            (json!(-62_135_596_800_001_i64), Err(IN_YEAR_0)),
+            (json!(-62_135_596_800_000.5), Err(IN_YEAR_0)),
+            (json!(-62_167_219_200_000_i64), Err(IN_YEAR_0)),
+            (json!(-62_167_219_200_001_i64), Err(BEFORE_YEAR_0)),
+            (json!(-1e14), Err(BEFORE_YEAR_0)),
+            (json!(f64::MIN), Err(BEFORE_YEAR_0)),
+            (json!(1_766_200_000), Ok(at("2025-12-20T03:06:40Z"))),
+            (
+                json!(1_766_200_000_000.5),
+                Ok(at("2025-12-20T03:06:40.0005Z")),
+            ),
         ] {
+            let number = number.as_number().unwrap();
             assert_eq!(unix_time(number), expected, "{number}");
         }
         for (text, expected) in [
@@ -441,7 +471,12 @@ mod tests {
             ("0000-12-31T23:30:00-01:00", Err(IN_YEAR_0)),
             ("0000-02-30", Err("day value is outside expected range")),
             ("1766200000000000.5", Err(AFTER_YEAR_9999)),
-            // Written in those years, though in UTC it is past them.
+            ("-62135596801000.5", Err(IN_YEAR_0)),
+            // Written in those years, though in UTC it is before or past them.
+            (
+                "0001-01-01T00:30:00+01:00",
+                Ok(at("0001-01-01T00:30:00Z") - Duration::hours(1)),
+            ),
             (
                 "9999-12-31T23:30:00-01:00",
                 Ok(at("9999-12-31T23:30:00Z") + Duration::hours(1)),

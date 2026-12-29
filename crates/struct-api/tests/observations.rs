@@ -146,6 +146,70 @@ impl Server {
 }
 
 #[tokio::test]
+async fn a_draft_whose_expiry_is_written_in_the_year_0_is_refused_and_not_saved() {
+    let server = Server::start().await;
+    let completion = json!({"expiresAt": "0000-01-01T00:00:00Z"});
+    let draft = |body: Value| {
+        let mut draft = json!({"serviceName": "checkout", "environment": "production",
+            "target": {"kind": "overlay", "id": "triage"}, "expectedTargetRevision": 0, "document": DOCUMENT,
+            "operations": [{"kind": "addObservation", "observationId": "job.done"}]});
+        for (key, value) in body.as_object().unwrap() {
+            draft[key] = value.clone();
+        }
+        draft
+    };
+    for (body, at) in [
+        (
+            json!({"completion": completion}),
+            json!(["body", "completion", "expiresAt"]),
+        ),
+        (
+            json!({"operations": [{"kind": "setOverlayExpiry", "completion": completion}]}),
+            json!([
+                "body",
+                "operations",
+                0,
+                "setOverlayExpiry",
+                "completion",
+                "expiresAt"
+            ]),
+        ),
+    ] {
+        let (status, answer) = server
+            .json(
+                "POST",
+                "/api/observations/drafts",
+                &server.admin,
+                Some(draft(body)),
+            )
+            .await;
+        assert_eq!(status, 422, "{answer}");
+        assert_eq!(
+            answer,
+            json!({"detail": [{"type": "datetime_parsing", "loc": at,
+                "msg": "Input should be a valid datetime, year 0 is out of range"}]})
+        );
+    }
+    // A first draft creates its scope, so without one no draft was saved.
+    let scopes = || server.json("GET", "/api/observations/scopes", &server.admin, None);
+    let (status, answer) = scopes().await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["scopes"], json!([]), "{answer}");
+    let (status, answer) = server
+        .json(
+            "POST",
+            "/api/observations/drafts",
+            &server.admin,
+            Some(draft(
+                json!({"completion": {"expiresAt": "2099-01-01T00:00:00Z"}}),
+            )),
+        )
+        .await;
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(scopes().await.1["scopes"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
     let server = Server::start().await;
     let admin = server.admin.clone();

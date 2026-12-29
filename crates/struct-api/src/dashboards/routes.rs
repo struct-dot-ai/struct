@@ -437,27 +437,6 @@ fn document(issues: &mut Issues, body: &Value) -> Option<String> {
     validation::string(issues, &at, value, None, None)
 }
 
-fn aware_datetime(issues: &mut Issues, at: &Path, value: &Value) -> Option<DateTime<Utc>> {
-    let parsed = validation::datetime(issues, at, value)?;
-    if let Value::String(text) = value {
-        let numeric = text.trim().parse::<f64>().is_ok();
-        let rest = text.get(10..).unwrap_or("");
-        let offset =
-            rest.contains(['Z', 'z', '+']) || rest.get(1..).is_some_and(|r| r.contains('-'));
-        if !numeric && !offset {
-            issues.push(
-                "timezone_aware",
-                at,
-                "Input should have timezone info",
-                value.clone(),
-                None,
-            );
-            return None;
-        }
-    }
-    Some(parsed)
-}
-
 /// PostgreSQL text can't hold NUL: binding one would fail as a 500.
 fn nul_in(name: &str, value: Option<&str>) -> Option<Result<Response, ApiError>> {
     value
@@ -835,7 +814,7 @@ pub async fn set_visibility(ctx: Ctx, dashboards: Dashboards) -> Result<Response
         "expectedUpdatedAt",
         "expected_updated_at",
     )
-    .and_then(|(at, value)| aware_datetime(&mut issues, &at, value));
+    .and_then(|(at, value)| validation::aware_datetime(&mut issues, &at, value));
     if !issues.is_empty() {
         return problems(issues);
     }

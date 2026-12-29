@@ -152,9 +152,27 @@ A key that may not call a route gets an error:
 |---|---|
 | `name` | Required, 1 to 255 characters |
 | `description` | Optional, up to 1000 characters |
-| `expiresAt` | Optional time when the key stops working, such as `"2027-06-30T00:00:00Z"`. It must be in the future |
+| `expiresAt` | Optional time when the key stops working, such as `"2027-06-30T00:00:00Z"`. It must be in the future and in the years 1 to 9999, as described below |
 | `observationReads` | `none`, `granted_pairs` or `every_pair`, as described below |
 | `observationGrants` | For `observations:read`: the pairs of service and environment the key may read, such as `[{"serviceName": "checkout", "environment": "production"}]`. Up to 100 |
+
+### Write the expiry time
+
+`expiresAt` takes a written date and time, or a Unix time. The years 1 to 9999 are checked
+differently for each:
+
+- **A written time** is judged by the year you write. `"0000-01-01"` is refused, and
+  `"9999-12-31T23:30:00-01:00"` is taken, although it is already the year 10000 in UTC. A time
+  without an offset is UTC.
+- **A Unix time** is judged by its year in UTC. It is in seconds, or in milliseconds if it is past
+  20,000,000,000 in either direction. Don't send microseconds: `1766200000000000` is read as
+  milliseconds, in the year 57938, and refused.
+
+Struct answers `422` for a time outside those years, with one of these reasons in `msg`:
+
+- `year 0 is out of range`
+- `dates before 0000 are not supported as unix timestamps`
+- `dates after 9999 are not supported as unix timestamps`
 
 ### Choose what the SDK can read
 

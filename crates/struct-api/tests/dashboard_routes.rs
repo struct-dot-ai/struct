@@ -219,6 +219,37 @@ async fn a_saved_dashboard_is_served_through_the_routes() {
 }
 
 #[tokio::test]
+async fn an_expected_time_must_name_its_offset_whatever_its_year() {
+    let (router, admin) = server(None).await;
+    for (value, kind, msg) in [
+        (
+            "2026-12-03T00:00:00",
+            "timezone_aware",
+            "Input should have timezone info",
+        ),
+        (
+            "0000-01-01",
+            "timezone_aware",
+            "Input should have timezone info",
+        ),
+        (
+            "0000-01-01T00:00:00Z",
+            "datetime_parsing",
+            "Input should be a valid datetime, year 0 is out of range",
+        ),
+    ] {
+        let body = json!({"visibility": "team", "expectedVersion": 1, "expectedUpdatedAt": value});
+        let path = "/api/dashboards/queue/visibility";
+        let refused = send(&router, "PUT", path, &admin, Some(body)).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        assert_eq!(
+            refused.json,
+            json!({"detail": [{"type": kind, "loc": ["body", "expectedUpdatedAt"], "msg": msg}]})
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_key_reads_and_writes_only_with_its_dashboard_scopes() {
     let (router, admin) = server(None).await;
     let reader = api_key(&router, &admin, &["dashboards:read"]).await;
