@@ -15,7 +15,7 @@ function answer({ url }: SentRequest) {
 
 function visit(path: string, me = RILEY) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const { unmount } = render(
     <SessionContext
       value={{ csrf: 'csrf-sample', me, signOut: vi.fn(), signal: new AbortController().signal }}
     >
@@ -28,7 +28,7 @@ function visit(path: string, me = RILEY) {
       </QueryClientProvider>
     </SessionContext>
   );
-  return client;
+  return { client, unmount };
 }
 
 const tabs = () => screen.getAllByRole('tab').map((tab) => tab.textContent);
@@ -70,6 +70,23 @@ describe('Settings', () => {
       expect(sent).toEqual([]);
     }
   );
+
+  it('cancels Ingestion’s reads when an admin goes back to Account', async () => {
+    const sent = stubServer(() => new Promise<Response>(() => {}));
+    visit('/settings');
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Ingestion' }));
+    await waitFor(() =>
+      expect(sent.map(({ url }) => url).sort()).toEqual([
+        '/api/metric-scrape-endpoints',
+        '/api/metric-scrape-endpoints/presets',
+      ])
+    );
+    const cancelled = () => sent.map(({ init }) => init.signal?.aborted);
+    expect(cancelled()).toEqual([false, false]);
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Account' }));
+    expect(await screen.findByRole('region', { name: 'Your account' })).toBeInTheDocument();
+    expect(cancelled()).toEqual([true, true]);
+  });
 });
 
 describe('Account', () => {
@@ -91,7 +108,7 @@ describe('Account', () => {
 
   it('changes a member’s own password, keeping neither password', async () => {
     const sent = stubServer(answer);
-    const client = visit('/settings', MEMBER);
+    const { client } = visit('/settings', MEMBER);
     const { dialog, fill } = openPassword();
     fill('old-sample-password', 'new-sample-password');
     await waitFor(() => expect(dialog).not.toBeInTheDocument());
@@ -102,11 +119,7 @@ describe('Account', () => {
         csrf: 'csrf-sample',
       },
     ]);
-    const kept = client
-      .getMutationCache()
-      .getAll()
-      .map(({ state }) => state);
-    expect(JSON.stringify(kept)).not.toContain('sample-password');
+    expect(client.getMutationCache().getAll()).toEqual([]);
     expect(localStorage.length + sessionStorage.length).toBe(0);
     fireEvent.click(screen.getByRole('button', { name: 'Update password' }));
     expect(screen.getByLabelText('Current password')).toHaveValue('');
@@ -144,5 +157,30 @@ describe('Account', () => {
       )
     );
     expect(within(dialog).getByLabelText('New password')).toHaveValue('short');
+  });
+
+  it('keeps no password in the request cache after a refusal and Cancel', async () => {
+    stubServer(() => json(403, { detail: { code: 'invalid_credentials', message: 'Wrong.' } }));
+    const { client } = visit('/settings', MEMBER);
+    const { dialog, fill } = openPassword();
+    fill('not-the-password', 'new-sample-password');
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Wrong.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(client.getMutationCache().getAll()).toEqual([]);
+  });
+
+  it('keeps no password in the request cache when the page is left before the answer', async () => {
+    let release: (answer: Response) => void = () => undefined;
+    const held = new Promise<Response>((resolve) => (release = resolve));
+    const sent = stubServer(() => held);
+    const { client, unmount } = visit('/settings', MEMBER);
+    openPassword().fill('old-sample-password', 'new-sample-password');
+    await waitFor(() => expect(sent).toHaveLength(1));
+    unmount();
+    expect(client.getMutationCache().getAll()).toEqual([]);
+    release(json(200, { changed: true }));
+    await held;
+    expect(client.getMutationCache().getAll()).toEqual([]);
   });
 });

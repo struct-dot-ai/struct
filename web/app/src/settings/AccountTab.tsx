@@ -1,4 +1,3 @@
-import { useMutation } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
@@ -15,42 +14,49 @@ import {
 import { SettingsCard } from 'struct-web-ui/settings';
 import { changePassword } from '../accounts/api';
 import { problemText } from '../accounts/problems';
+import { ApiError } from '../api';
 import { useSession } from '../session';
 
 /**
  * Asks for the current password and the new one twice. They stay in this dialog and the one
- * request, and closing the dialog forgets them.
+ * request, and closing the dialog forgets them. The request is not a `useMutation`, whose cache
+ * would keep both passwords for minutes after the dialog has closed.
  */
 function PasswordDialog({ onClose }: { onClose: () => void }) {
-  const { csrf, me, signal } = useSession();
+  const { csrf, me, signal, signOut } = useSession();
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [again, setAgain] = useState('');
   const [problem, setProblem] = useState<string>();
-  const save = useMutation({
-    mutationFn: () => changePassword(csrf, current, next, signal),
-    onSuccess: () => {
+  const [saving, setSaving] = useState(false);
+  const save = async () => {
+    setSaving(true);
+    setProblem(undefined);
+    try {
+      await changePassword(csrf, current, next, signal);
       toast.success('Your password has been updated.');
       onClose();
-    },
-    onError: (error) => setProblem(problemText(error)),
-  });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) signOut();
+      setProblem(problemText(error));
+      setSaving(false);
+    }
+  };
   const submit = () => {
-    if (save.isPending) return;
+    if (saving) return;
     if (!current || !next || !again) {
       setProblem('Fill in every field.');
     } else if (next !== again) {
       setProblem("Passwords don't match.");
     } else {
-      setProblem(undefined);
-      save.mutate();
+      void save();
     }
   };
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !save.isPending) onClose();
+        if (!open && !saving) onClose();
       }}
     >
       <DialogContent className="sm:max-w-[420px]">
@@ -101,11 +107,11 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
           />
           {problem ? <AuthAlert>{problem}</AuthAlert> : null}
           <DialogFooter>
-            <Button type="button" variant="outline" disabled={save.isPending} onClick={onClose}>
+            <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" disabled={save.isPending}>
-              {save.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+            <Button type="submit" disabled={saving}>
+              {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
               Save
             </Button>
           </DialogFooter>

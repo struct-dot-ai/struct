@@ -310,6 +310,24 @@ describe('App', () => {
     expect(await screen.findByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
   });
 
+  it('signs the page out when a password change finds the session ended', async () => {
+    window.history.replaceState(null, '', '/settings');
+    const server = accountServer(reads);
+    stubServer((request) =>
+      request.url === '/api/auth/password'
+        ? json(401, { detail: { code: 'auth_required', message: 'Sign in first.' } })
+        : server.handler(request)
+    );
+    render(<App />);
+    await signInAs();
+    fireEvent.click(await screen.findByRole('button', { name: 'Update password' }));
+    for (const label of ['Current password', 'New password', 'Confirm password']) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value: 'sample-password' } });
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
+  });
+
   it('signs the page out when a read finds the session ended', async () => {
     const server = accountServer(reads);
     let ended = false;
