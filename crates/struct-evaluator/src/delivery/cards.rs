@@ -12,14 +12,17 @@
 //!   [`struct_notify::SlackSender::update_message`]) with the receiver's bot token, each answer
 //!   classified as a plain message's is.
 //! - **Which firings get a card** ([`takes_card`]): the hosted service's rule ([`cards::handles`]),
-//!   for the families this release posts ([`CARD_FAMILIES`]: the threshold family, A, and a value
-//!   unusual for its time, C, an anomaly monitor's). A monitor
+//!   for the families this release posts ([`CARD_FAMILIES`]: the threshold family, A, a value
+//!   unusual for its time, C, an anomaly monitor's, and "went quiet", E: a monitor that alerts when
+//!   nothing arrives or the newest is too old, and any monitor's no-data alert). A monitor
 //!   whose cards roll up into one per channel (`rollup.rolls_up`: a threshold or template monitor
-//!   that groups) posts one card
-//!   for its groups ([`ROLLUP_FAMILIES`]: A while one group fires, B's several-groups card from the
-//!   second), whose episode the card machine runs: this host answers its reads of the monitor's
-//!   firings from the installation's tables, and of its groups' series from
-//!   [`ChartSeries::read_groups`] (`GET /monitors/{id}/timeseries` with `end`). Its join events are
+//!   that groups) posts one card for its groups ([`ROLLUP_FAMILIES`]: A while one group fires, B's
+//!   several-groups card from the second, and E's), whose episode the card machine runs: this host
+//!   answers its reads of the monitor's firings from the installation's tables, and of its groups'
+//!   series from [`ChartSeries::read_groups`] (`GET /monitors/{id}/timeseries` with `end`).
+//!   Unlike the hosted service's, the monitor's no-data alert never shares that card, which would
+//!   count it with the groups over the limit ([`shares_card`]): it keeps the plain message while
+//!   the groups' card is open, and otherwise gets a card of its own. The card's join events are
 //!   logged, and it spaces and records its own reminders, so the ledger's check for a reminder
 //!   already replied with is left to it. A monitor made from a template is in the
 //!   threshold family when the sender knows its template's display name
@@ -41,7 +44,9 @@
 //!   conditions; without them its upload is answered "nothing drawn". So is C's chart, the value
 //!   against its learned band, from the evidence the card reads under the same conditions
 //!   ([`ChartSeries::read_band`]): once when the card opens, within [`EVIDENCE_WAIT`], and again for
-//!   a redraw. The
+//!   a redraw. E's evidence, the last hour's columns and the last log line, comes from query
+//!   documents ([`ChartSeries::read_document`]). Its words use it too, so it is read when the card
+//!   opens whether or not the card may have a chart. The
 //!   mute menu's entries (Unmute and the menu, [`CARD_ACTIONS`]) are shown only to a destination
 //!   that holds its Slack app's signing secret ([`offers_mutes`]), whose clicks Struct takes
 //!   ([`super::clicks`]); every other destination's posts and edits leave them out, as the hosted
@@ -79,11 +84,13 @@ use tokio::time::Instant;
 
 use super::{q, NativeSender, Planned};
 
-/// The families whose card this release posts: the threshold family's and the anomaly's.
-pub const CARD_FAMILIES: [&str; 2] = ["A", "C"];
+/// The families whose card this release posts: the threshold family's, the anomaly's and "went
+/// quiet".
+pub const CARD_FAMILIES: [&str; 3] = ["A", "C", "E"];
 /// The families whose card this release posts on a monitor whose cards roll up: the threshold
-/// family's while one group fires, and from the second the several-groups card (B).
-pub const ROLLUP_FAMILIES: [&str; 2] = ["A", "B"];
+/// family's while one group fires, from the second the several-groups card (B), and "went quiet"
+/// (E) for its no-data alert.
+pub const ROLLUP_FAMILIES: [&str; 3] = ["A", "B", "E"];
 /// How often a held lease is tried again while a claim waits (Python's `LEASE_POLL_SECONDS`).
 const LEASE_POLL: Duration = Duration::from_millis(500);
 /// The zone of a mute until tomorrow 9 AM: the hosted service's for a workspace without a zone of
@@ -139,6 +146,15 @@ pub trait ChartSeries: Send + Sync {
         group: &[(String, serde_json::Value)],
         started_at: DateTime<Utc>,
         end: DateTime<Utc>,
+        budget_seconds: f64,
+    ) -> BoxFuture<'static, Result<serde_json::Value, String>>;
+
+    /// What a query `document` the card makes from its monitor's condition reads at `at`, within
+    /// `budget_seconds`: its result, as the API's query route answers it.
+    fn read_document(
+        &self,
+        document: serde_json::Value,
+        at: DateTime<Utc>,
         budget_seconds: f64,
     ) -> BoxFuture<'static, Result<serde_json::Value, String>>;
 }
@@ -473,6 +489,26 @@ pub(super) fn has_card(firing: &CardFiring, channel: &str) -> bool {
     )
 }
 
+/// Whether `details` are a no-data alert's: the monitor's own firing, not one of its groups'.
+fn is_no_data(details: &Json) -> bool {
+    details.get("no_data_alert").is_some_and(Json::truthy)
+}
+
+/// Whether `other` can be on the card of `own`, both open firings of one monitor whose cards roll
+/// up: its groups share a card, and its no-data alert is only ever on its own.
+fn shares_card(own: &CardFiring, other: &CardFiring) -> bool {
+    own.id == other.id
+        || !(is_no_data(&own.evaluation_details) || is_no_data(&other.evaluation_details))
+}
+
+/// Whether the card of the monitor's groups is open in `channel`: a group that still fires is on it.
+fn groups_card_open(facts: &Facts, channel: &str) -> bool {
+    facts.open_firings.iter().flatten().any(|other| {
+        !is_no_data(&other.evaluation_details)
+            && matches!(cards::card_state(&other.evaluation_details, channel), Some(Some(_)))
+    })
+}
+
 /// Whether the card in `channel` replied with a reminder less than `window_seconds` before `now`,
 /// by the card's own record (`reminded_at`, saved right after the reply and before the card is
 /// edited). A reminder tried again after its reply went out, because its edit failed or the
@@ -546,9 +582,10 @@ fn waiting_for_slack(receiver: &Receiver, wait: Duration) -> Sent {
 
 /// Whether the receiver of `channel` gets this delivery as the card: one the firing has already
 /// stays (a firing that joined a roll-up card points at it); a page the firing posted as the plain
-/// message (`plain_thread`) stays that; otherwise the hosted service's rule, for the families this
-/// release posts ([`CARD_FAMILIES`], or [`ROLLUP_FAMILIES`] on a monitor whose cards roll up, B
-/// only as its several-groups card). Anything that can't be told keeps the plain message.
+/// message (`plain_thread`) stays that, and so does a no-data alert while the groups' card is open
+/// ([`groups_card_open`]); otherwise the hosted service's rule, for the families this release posts
+/// ([`CARD_FAMILIES`], or [`ROLLUP_FAMILIES`] on a monitor whose cards roll up, B only as its
+/// several-groups card). Anything that can't be told keeps the plain message.
 pub(super) fn takes_card(
     facts: &Facts,
     channel: &str,
@@ -562,7 +599,8 @@ pub(super) fn takes_card(
     let Some(rolls) = rolls_up(&facts.monitor, setting.parser) else {
         return false;
     };
-    if plain_thread {
+    let no_data = is_no_data(&facts.firing.evaluation_details);
+    if plain_thread || (rolls && no_data && groups_card_open(facts, channel)) {
         return false;
     }
     let nouns = BTreeMap::new();
@@ -817,7 +855,15 @@ impl Host<'_> {
             for (index, action) in step.actions.iter().enumerate() {
                 let asks = index + 1 == count && step.outcome == cards::Outcome::Waiting;
                 let answer = self
-                    .perform(action, open, &mut ended, facts, &firing, &mut chart_until)
+                    .perform(
+                        action,
+                        open,
+                        &mut ended,
+                        facts,
+                        &firing,
+                        setting,
+                        &mut chart_until,
+                    )
                     .await;
                 if let Some(CardEvent::Claimed(claimed)) = &answer {
                     firing = claimed.clone();
@@ -843,6 +889,7 @@ impl Host<'_> {
     }
 
     /// Do `action`, and give the answer the card reads, when it reads one.
+    #[allow(clippy::too_many_arguments)]
     async fn perform(
         &self,
         action: &Action,
@@ -850,6 +897,7 @@ impl Host<'_> {
         ended: &mut Ended,
         facts: &Facts,
         firing: &CardFiring,
+        setting: &Setting<'_>,
         chart_until: &mut Option<Instant>,
     ) -> Option<CardEvent> {
         let slack = self.sender.notifier.slack();
@@ -964,6 +1012,22 @@ impl Host<'_> {
                 let wait = Duration::from_secs_f64(cards::CHART_BUDGET_SECONDS);
                 Some(self.read_band(&facts.monitor.id, firing, wait).await)
             }
+            // E's words are read from its evidence too, so a card that can have no chart reads it as
+            // it opens. The firing opening a card is the one dispatched: on a monitor whose cards
+            // roll up, the lease claimed last may be another group's.
+            Action::Read(read @ EvidenceRead::Gather { family }) if family.letter == "E" => {
+                let opening = if firing.id == facts.firing.id {
+                    firing
+                } else {
+                    &facts.firing
+                };
+                Some(self.read_documents(facts, opening, read, setting).await)
+            }
+            Action::Read(read @ EvidenceRead::Redraw { family, .. })
+                if family.letter == "E" && facts.series =>
+            {
+                Some(self.read_documents(facts, firing, read, setting).await)
+            }
             Action::Read(EvidenceRead::Gather { .. } | EvidenceRead::Redraw { .. }) => {
                 Some(CardEvent::Evidence(None))
             }
@@ -996,7 +1060,10 @@ impl Host<'_> {
             Action::OpenFirings => Some(
                 self.firings(Firings::Open(&facts.monitor.id), ended)
                     .await
-                    .map_or(CardEvent::Failed, CardEvent::Firings),
+                    .map_or(CardEvent::Failed, |mut found| {
+                        found.retain(|other| shares_card(&facts.firing, &other.firing));
+                        CardEvent::Firings(found)
+                    }),
             ),
             Action::Firing { firing_id } => Some(
                 self.firings(Firings::Ids(std::slice::from_ref(firing_id)), ended)
@@ -1156,6 +1223,50 @@ impl Host<'_> {
                 CardEvent::Evidence(None)
             }
         }
+    }
+
+    /// The evidence `read` of the card on `firing`, from its query documents, all run at once within
+    /// [`EVIDENCE_WAIT`]. One that fails or runs out of time is left out, and the card is worded
+    /// without it; so is every one without a reader.
+    async fn read_documents(
+        &self,
+        facts: &Facts,
+        firing: &CardFiring,
+        read: &EvidenceRead,
+        setting: &Setting<'_>,
+    ) -> CardEvent {
+        let nouns = BTreeMap::new();
+        let documents =
+            cards::evidence_documents(facts, firing, read, &setting.context(&nouns));
+        let Some(documents) = documents else {
+            tracing::warn!(firing = %firing.id, "the alert card's evidence queries couldn't be made");
+            return CardEvent::Evidence(None);
+        };
+        let until = Instant::now() + EVIDENCE_WAIT;
+        let series = self.sender.series.as_deref();
+        let reads = documents.iter().filter_map(|(name, document)| {
+            let read = series?.read_document(
+                value(document),
+                setting.now,
+                EVIDENCE_WAIT.as_secs_f64(),
+            );
+            Some(async move {
+                let error = match tokio::time::timeout_at(until, read).await {
+                    Ok(Ok(answer)) => match Json::parse(&answer.to_string()) {
+                        Ok(result) => return Some((*name, result)),
+                        Err(error) => error.to_string(),
+                    },
+                    Ok(Err(error)) => error,
+                    Err(_) => "it ran out of time".to_string(),
+                };
+                tracing::warn!(firing = %firing.id, read = *name, "the alert card's evidence wasn't read: {error}");
+                None
+            })
+        });
+        let results: Vec<(&'static str, Json)> =
+            join_all(reads).await.into_iter().flatten().collect();
+        let ctx = setting.context(&nouns);
+        CardEvent::Evidence(cards::evidence_from(facts, firing, read, &results, &ctx))
     }
 
     /// The firings a roll-up card reads, as stored now; a failed read is the operation's last
@@ -2280,6 +2391,25 @@ mod tests {
             card(&second, Some(vec![open(&first), open(&second)])),
             (Some("B".to_string()), true)
         );
+        // The monitor's no-data alert is on no groups' card: the plain message while that is open in
+        // the channel, and a card of its own otherwise.
+        let no_data = CardFiring {
+            evaluation_details: json(r#"{"no_data_alert": true}"#),
+            group: Vec::new(),
+            ..firing("f_3", "")
+        };
+        let carded = CardFiring {
+            evaluation_details: json(r#"{"slack_cards": {"C0A": {"ts": "1.2", "anchor": "f_1"}}}"#),
+            ..first.clone()
+        };
+        let elsewhere = CardFiring {
+            evaluation_details: json(r#"{"slack_cards": {"C0B": {"ts": "1.2", "anchor": "f_1"}}}"#),
+            ..first.clone()
+        };
+        for (group, takes) in [(&carded, false), (&elsewhere, true), (&first, true)] {
+            let open_now = vec![open(group), open(&no_data)];
+            assert_eq!(card(&no_data, Some(open_now)), (Some("E".to_string()), takes));
+        }
         // Open firings that couldn't be read: the family can't be told, the plain message.
         assert_eq!(card(&second, None), (Some("?".to_string()), false));
         // A page that went out as the plain message keeps it.

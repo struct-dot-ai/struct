@@ -11,8 +11,8 @@ use struct_ql::json::{object, Json};
 
 use super::{
     card_source, evidence_of, field, is_episode, mapping_or_empty, merged, mute_of, number,
-    number_or_bool, parse_at, put, resolved_reason, rollup_monitor, Card, CardSource, ChartImage,
-    CLOSED_WITH_MONITOR,
+    number_or_bool, parse_at, put, resolved_reason, rollup_monitor, Card, CardFiring, CardMonitor,
+    CardSource, ChartImage, CLOSED_WITH_MONITOR,
 };
 use crate::cards_bgh::{self, BCard};
 use crate::families::{self, FamilyCard};
@@ -681,9 +681,10 @@ fn deprecation_line(dep: &[(String, String)]) -> Option<Option<String>> {
 // --------------------------------------------------------------------------- a family's own card
 
 /// The firing as the went-quiet card reads it.
-fn quiet_context<'a>(card: &Card<'a>) -> quiet::Context<'a> {
-    let monitor = &card.facts.monitor;
-    let firing = card.firing;
+pub(super) fn quiet_context<'a>(
+    monitor: &'a CardMonitor,
+    firing: &'a CardFiring,
+) -> quiet::Context<'a> {
     quiet::Context {
         monitor: &monitor.source,
         name: &monitor.name,
@@ -785,7 +786,7 @@ pub(super) fn own_supports(card: &Card<'_>, own: FamilyCard, family: &Family) ->
         }
         FamilyCard::Unusual => TrendCard::Unusual.supports(&monitor.source, family, parser),
         FamilyCard::Projection => TrendCard::Projection.supports(&monitor.source, family, parser),
-        FamilyCard::Quiet => quiet::supports(&quiet_context(card), family, parser),
+        FamilyCard::Quiet => quiet::supports(&quiet_context(monitor, card.firing), family, parser),
         FamilyCard::Rows => rows::supports(&rows_context(card), family, parser),
         FamilyCard::Legs => legs::legs_supports(&monitor.source, parser),
         FamilyCard::HeadsUp => rollup::heads_up_supports(&rollup_monitor(monitor), parser),
@@ -821,7 +822,10 @@ fn own_view(
         FamilyCard::Projection => {
             TrendCard::Projection.view(&trend_firing(card), base, now, nouns, parser)
         }
-        FamilyCard::Quiet => quiet::view(&quiet_context(card), family, base, evidence, now, parser),
+        FamilyCard::Quiet => {
+            let quiet = quiet_context(monitor, card.firing);
+            quiet::view(&quiet, family, base, evidence, now, parser)
+        }
         FamilyCard::Rows => rows::view(&rows_context(card), base, evidence, zone, measure, parser),
         FamilyCard::Legs => legs::legs_view(&legs_firing(card), base, nouns, parser),
         FamilyCard::HeadsUp => rollup::heads_up_view(
@@ -869,7 +873,7 @@ pub(super) fn own_chart(
             .chart(&trend_firing(card), evidence, zone, measure, parser)?
             .map(ChartImage::Spec),
         FamilyCard::Quiet => quiet::chart(
-            &quiet_context(card),
+            &quiet_context(monitor, card.firing),
             family,
             evidence,
             now,

@@ -23,7 +23,8 @@
 //! `cardPreview: null`.
 //!
 //! The alert cards read their charts here too: the live chart ([`chart_series`]), the same per
-//! group ([`group_chart_series`]), and an anomaly's points and bands ([`band_evidence`]).
+//! group ([`group_chart_series`]), an anomaly's points and bands ([`band_evidence`]), and the rows a
+//! monitor counted ([`document_evidence`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -39,12 +40,14 @@ use struct_alerts::seams::{no_metric_display, MetricDisplay, MetricLabel};
 use struct_monitors::monitor_evaluation_service::condition_query_error;
 use struct_monitors::monitor_results::{finite_value, MAX_RESULT_GROUPS};
 use struct_ql::compile::runner::LookedUpType;
+use struct_ql::contract::QueryDoc;
 use struct_ql::errors::Fail;
 use struct_ql::estimate::MonitorStatementOptions;
 use struct_ql::interfaces::GroupResult;
 use struct_ql::json::Json;
 use struct_ql::monitor_conditions::{condition_value_unit, decode_condition_source};
 use struct_ql::pyfmt::{format_g, strip};
+use struct_ql::results::QueryEnd;
 use struct_ql::rollups::{route_monitor_in, Routing};
 use struct_ql::units::standard_unit;
 use struct_ql::{ConditionResult, Monitor, RowValue, Timestamp};
@@ -61,7 +64,7 @@ use crate::store::telemetry::catalog::{self, CatalogError, CatalogMetric};
 use crate::store::telemetry::check::{self, Budget, Inputs, NotBuilt, Ran};
 use crate::store::telemetry::estimate::{estimate_monitor, plan_report, with_estimates, Deadline};
 use crate::store::telemetry::replay::{self, ReplayConfig};
-use crate::store::telemetry::{named_sets, room, Telemetry};
+use crate::store::telemetry::{named_sets, room, run_document, ResultValue, Telemetry};
 use crate::time::format_datetime;
 use crate::validation::{self as v, Issues};
 use crate::App;
@@ -668,6 +671,37 @@ pub async fn band_evidence(
         "bands": bands.iter().map(|band| json!([band.slot, band.center, band.spread])).collect::<Vec<_>>(),
         "model": model,
     }))
+}
+
+/// What a query `document` an alert card makes from its monitor's condition reads at `at`, within
+/// `budget_seconds`: its result (a `time_series`'s `points`, a `raw` one's `rows`), as the query
+/// route answers it. The error says why nothing was read.
+pub async fn document_evidence(
+    app: &App,
+    document: &Value,
+    at: DateTime<Utc>,
+    budget_seconds: f64,
+) -> Result<Value, String> {
+    let telemetry = app.telemetry().ok_or("telemetry is not configured")?;
+    let doc = QueryDoc::from_json(&to_ql(document)).map_err(|error| error.to_string())?;
+    let ran = run_document(
+        telemetry,
+        &app.config().installation_id,
+        doc,
+        at,
+        telemetry.rollup_catalog().await,
+        budget_seconds,
+    )
+    .await
+    .map_err(|refused| format!("Struct QL refused it with HTTP {}", refused.status))?;
+    match ran.end {
+        QueryEnd::Result { value, .. } => {
+            serde_json::to_value(ResultValue(value)).map_err(|error| error.to_string())
+        }
+        QueryEnd::Raised(error) => Err(error.message),
+        // The failure's own words name the store and its version: the log says only that it failed.
+        QueryEnd::Failed(_) => Err("the telemetry store couldn't answer it".to_owned()),
+    }
 }
 
 /// The firing's group as checks key it (`k1=v1|k2=v2`, the keys sorted; empty when ungrouped).

@@ -64,7 +64,7 @@ use crate::rollup::{self, GroupSeriesRead, RollupMonitor};
 use crate::seams::MetricDisplay;
 use crate::shared::{self, MonitorSource};
 use crate::zone::Zone;
-use crate::{format, py, units, wording};
+use crate::{format, py, quiet, units, wording};
 
 mod episode;
 mod view;
@@ -1624,6 +1624,67 @@ pub fn handles(facts: &Facts, channel: &str, action: Dispatch, ctx: &Context<'_>
         ctx,
     };
     view::own_supports(&card, own, &family)
+}
+
+/// The query documents the host runs for an evidence `read` of the card on `firing`, by the name
+/// [`evidence_from`] takes each result by; none for a family read another way. `None` where they
+/// can't be made.
+pub fn evidence_documents(
+    facts: &Facts,
+    firing: &CardFiring,
+    read: &EvidenceRead,
+    ctx: &Context<'_>,
+) -> Option<Vec<(&'static str, Json)>> {
+    let (family, redraw) = match read {
+        EvidenceRead::Gather { family } => (family, false),
+        EvidenceRead::Redraw { family, .. } => (family, true),
+        _ => return Some(Vec::new()),
+    };
+    match families::family_card(Some(family)) {
+        Some(FamilyCard::Quiet) => {
+            let quiet = view::quiet_context(&facts.monitor, firing);
+            quiet::documents(&quiet, family, ctx.now, redraw, ctx.parser)
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// The answer to an evidence `read` of the card on `firing` ([`CardEvent::Evidence`]) from what its
+/// [`evidence_documents`] brought back: `results`, without those that failed or ran out of time.
+pub fn evidence_from(
+    facts: &Facts,
+    firing: &CardFiring,
+    read: &EvidenceRead,
+    results: &[(&'static str, Json)],
+    ctx: &Context<'_>,
+) -> Option<Json> {
+    let result = |name: &str| {
+        results
+            .iter()
+            .find(|(read, _)| *read == name)
+            .map(|(_, result)| result)
+    };
+    let (family, stored) = match read {
+        EvidenceRead::Gather { family } => (family, None),
+        EvidenceRead::Redraw { family, evidence } => (family, Some(evidence)),
+        _ => return None,
+    };
+    match families::family_card(Some(family)) {
+        Some(FamilyCard::Quiet) => {
+            let quiet = view::quiet_context(&facts.monitor, firing);
+            let reads = quiet::Reads {
+                arrivals: result("arrivals"),
+                last_line: result("last_line"),
+            };
+            match stored {
+                None => quiet::gathered(&quiet, family, ctx.now, &reads, ctx.parser),
+                Some(stored) => {
+                    quiet::redrawn(&quiet, family, stored, ctx.now, &reads, ctx.parser)?
+                }
+            }
+        }
+        _ => None,
+    }
 }
 
 /// `StandardCards.family`: the firing's family; a monitor that groups counts its groups firing now

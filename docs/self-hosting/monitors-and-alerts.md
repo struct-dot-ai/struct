@@ -437,6 +437,25 @@ normal*`), and its small line says the normal range now and how many of the minu
 outside it (`normal now 640–940 · outside 13 of 15 min`). It replies with reminders and closes on
 its all-clear as above, but never with a "worse" reply: its normal range moves every hour.
 
+An alert that something **went quiet** gets a card of its own too, as in Struct's hosted service, one
+for each firing. Its sentence is the `headline`, or for a monitor saved without one, how long
+nothing came (`*billing-worker hasn't logged anything for 14 min*`). Its small line says since when,
+and the rule: `silent since 3:14 PM · alerts once it's quiet for 10 min`. For a log query, the last
+line that came is under it. Its chart is the last hour in 2-minute columns, with the quiet stretch
+striped. These alerts get it:
+
+- A threshold on a count that only an empty window meets, such as `count()` below 1.
+- A threshold on how old the newest row is: a formula `now() - A` over `max(timestamp)`.
+- A no-data alert, of any monitor. It says `*No data for 10 min: this monitor can't tell whether
+  things are OK*` whatever the `headline`, and its bar is grey. On a threshold or template monitor
+  with a `groupBy`, it gets this card only when the groups' card isn't open in the channel. While
+  that one is, it keeps the plain message described below, with its all-clear in that message's
+  thread, so the groups' card counts only groups over the limit.
+
+Struct reads the rows and the last line when it posts the card, for at most 3 seconds. If it can't,
+it posts the card without them. Of these cards, only one for the age of the newest row can get a
+"worse" reply.
+
 Every other firing gets a plain message at the top of the channel: one of a monitor with a
 `detect` other than one threshold or one anomaly, and a firing
 whose message an older Struct posted (see [Upgrades](backups-and-upgrades.md#upgrades)). Struct

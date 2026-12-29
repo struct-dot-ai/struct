@@ -94,11 +94,13 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   `receiver_not_available`.
 - **Slack channels by ID only.** A name such as `#alerts` is refused with
   `slack_channel_id_required`.
-- **Slack alert cards for plain threshold, template and anomaly monitors only.** A firing of a
-  condition monitor whose `detect` is one threshold or one anomaly, or of a monitor made from a
-  template, gets the alert card; with a `groupBy`, a threshold or template monitor's groups share
-  one card in each channel. Struct's hosted service has more cards (forecast, several signals at
-  once, went quiet, new rows); in this release those firings get the plain message. The card has
+- **Slack alert cards for threshold, template, anomaly and "went quiet" monitors only.** A firing
+  of a condition monitor whose `detect` is one threshold or one anomaly, or of a monitor made from
+  a template, gets the alert card, and so does any monitor's no-data alert; with a `groupBy`, a
+  threshold or template monitor's groups share one card in each channel. In Struct's hosted
+  service, such a monitor's no-data alert joins that card while it is open; here it gets the plain
+  message then. The hosted service also has more cards (forecast, several signals at once, new
+  rows); in this release those firings get the plain message. The card has
   its `⋯` menu to mute it only where the channel's destination holds its Slack app's signing
   secret, and it has a chart only when the Slack app has the `files:write` and `files:read` scopes.
   See [Slack](monitors-and-alerts.md#slack).
