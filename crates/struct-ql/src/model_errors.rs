@@ -22,17 +22,18 @@
 //!
 //! Refused as unsupported where this port can't tell Pydantic's answer: an `extract` pattern whose
 //! repetitions expand past 2^128 items, a range time that is text this port doesn't read (the
-//! date parser's own words), a range anchored to a deployment (whose fixes name the hosted
-//! service's records, and which one installation doesn't keep), a map's
+//! date parser's own words), a range anchored to a deployment where the caller has no deployments
+//! to look one up in ([`query_document_issues_with`] checks one for a caller that has), a map's
 //! key that its checks refuse, a whole number past what this port reads, and a few rare forms of a
 //! value (an integer as text with `_` or an exponent, a boolean as a fractional number).
 
-use crate::contract::is_name;
+use crate::contract::{is_deployment_id, is_name, Duration, MAX_DEPLOYMENT_NTH};
 use crate::errors::{ConditionError, Fail, Refusal};
 use crate::json::Json;
 use crate::monitor_conditions::issue;
 use crate::parse::percentile_level;
-use crate::pyfmt::{float_repr, str_repr};
+use crate::pyfmt::{float_repr, str_repr, strip};
+use crate::scope::Words;
 
 /// `errors.pydantic_issues`' limit.
 const LIMIT: usize = 20;
@@ -48,6 +49,10 @@ const NAME_PATTERN: &str = "^[A-Za-z][A-Za-z0-9_]{0,31}$";
 const DERIVED_NAME_PATTERN: &str = "^#[A-Za-z][A-Za-z0-9_]{0,31}$";
 const DURATION_PATTERN: &str = "^[1-9][0-9]*(s|m|h|d)$";
 const TRACE_ID_PATTERN: &str = "^[A-Za-z0-9_-]+$";
+const DEPLOYMENT_ID_PATTERN: &str =
+    "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$";
+const DEPLOYMENT_REPOSITORY_PATTERN: &str = r"^[^/\s]+/[^/\s]+$";
+const MAX_DEPLOYMENT_NAME_CHARS: usize = 255;
 const UNITS: [&str; 16] = crate::contract::UNITS;
 
 /// A string's pattern: as Pydantic shows it, and whether a text matches it.
@@ -106,6 +111,8 @@ struct Walk {
     errors: Vec<ModelError>,
     /// Why the answer can't be told, once an error before the limit couldn't be.
     unsupported: Option<String>,
+    /// The caller looks up the deployment a range is anchored to, so such a range is checked.
+    deployments: bool,
 }
 
 fn key(name: &str) -> Loc {
@@ -256,6 +263,15 @@ fn trace_id_text(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// [`DEPLOYMENT_REPOSITORY_PATTERN`]: one `/`, with text free of whitespace on each side.
+fn deployment_repository_text(text: &str) -> bool {
+    text.split_once('/').is_some_and(|(owner, name)| {
+        [owner, name]
+            .iter()
+            .all(|part| !part.is_empty() && !part.contains(|c: char| c == '/' || c.is_whitespace()))
+    })
 }
 
 fn derived_name_text(text: &str) -> bool {
@@ -477,6 +493,20 @@ impl Walk {
             }
         };
         self.bounds(n, loc, ge, le)
+    }
+
+    /// A strict `int` within `ge` and `le`: a JSON whole number and nothing that reads as one.
+    fn strict_int(&mut self, v: &Json, loc: &[Loc], ge: Option<i128>, le: Option<i128>) -> bool {
+        let Json::Int(n) = v else {
+            self.push(
+                "int_type",
+                loc.to_vec(),
+                "Input should be a valid integer",
+                Ctx::None,
+            );
+            return false;
+        };
+        self.bounds(*n, loc, ge, le)
     }
 
     fn bounds(&mut self, n: i128, loc: &[Loc], ge: Option<i128>, le: Option<i128>) -> bool {
@@ -1240,6 +1270,77 @@ fn aware_time(walk: &mut Walk, v: &Json, loc: &[Loc]) -> Option<crate::time::Tim
     }
 }
 
+/// `contract.DeploymentRef`, then `DeploymentRef._one_way` when its fields passed.
+fn deployment_ref(walk: &mut Walk, v: &Json, loc: &[Loc]) {
+    let known = ["id", "repository", "environment", "nth"];
+    let mut environment = "";
+    let Some(items) = walk.model(v, loc, "DeploymentRef", &known, |w, items, loc| {
+        optional(w, items, loc, "id", |w, v, l| {
+            w.text(
+                v,
+                l,
+                None,
+                None,
+                Some((DEPLOYMENT_ID_PATTERN, is_deployment_id)),
+            );
+        });
+        optional(w, items, loc, "repository", |w, v, l| {
+            w.text(
+                v,
+                l,
+                None,
+                Some(MAX_DEPLOYMENT_NAME_CHARS),
+                Some((DEPLOYMENT_REPOSITORY_PATTERN, deployment_repository_text)),
+            );
+        });
+        if let Some(v) = given(items, "environment") {
+            let at = at(loc, key("environment"));
+            environment = w
+                .text(v, &at, Some(1), Some(MAX_DEPLOYMENT_NAME_CHARS), None)
+                .unwrap_or_default();
+        }
+        optional(w, items, loc, "nth", |w, v, l| {
+            w.strict_int(v, l, Some(1), Some(i128::from(MAX_DEPLOYMENT_NTH)));
+        });
+    }) else {
+        return;
+    };
+    let present = |name: &str| given(items, name).is_some();
+    let error = if present("id") {
+        ["repository", "environment", "nth"]
+            .into_iter()
+            .any(present)
+            .then(|| {
+                ConditionError::at(
+                    "range.deployment",
+                    "`id` names one deployment, so it takes no `repository`, `environment` or `nth`",
+                    "keep `id`, or remove it and name `repository` and `environment`",
+                )
+            })
+    } else if !present("repository") || !present("environment") {
+        Some(ConditionError::at(
+            "range.deployment",
+            "a deployment is named by its `id`, or by `repository` and `environment`",
+            "write {\"id\": \"<an id from list_deployments>\"} or {\"repository\": \"acme/checkout\", \"environment\": \"production\"} (add \"nth\": 2 for the one before the latest)",
+        ))
+    } else if environment != strip(environment) {
+        let shown: String = environment.chars().take(40).collect();
+        Some(ConditionError::at(
+            "range.deployment.environment",
+            format!(
+                "`environment` {} has leading or trailing whitespace",
+                str_repr(&shown)
+            ),
+            "write the environment as deployments record it, e.g. \"production\"",
+        ))
+    } else {
+        None
+    };
+    if let Some(error) = error {
+        walk.cause(loc.to_vec(), error, v);
+    }
+}
+
 /// `contract.Range`, then `Range._one_form` when its fields passed.
 fn range(walk: &mut Walk, v: &Json, loc: &[Loc]) {
     let known = ["last", "start", "end", "deployment", "before", "after"];
@@ -1257,9 +1358,15 @@ fn range(walk: &mut Walk, v: &Json, loc: &[Loc]) {
         optional(w, items, loc, "end", |w, v, l| {
             times.1 = aware_time(w, v, l)
         });
-        if given(items, "deployment").is_some() {
-            w.unsupported("ranges anchored to a deployment: this server records no deployments");
-        }
+        optional(w, items, loc, "deployment", |w, v, l| {
+            if w.deployments {
+                deployment_ref(w, v, l);
+            } else {
+                w.unsupported(
+                    "ranges anchored to a deployment: this server records no deployments",
+                );
+            }
+        });
         for duration in ["before", "after"] {
             optional(w, items, loc, duration, |w, v, l| {
                 w.duration(v, l);
@@ -1286,12 +1393,7 @@ fn range(walk: &mut Walk, v: &Json, loc: &[Loc]) {
             "give one form: `last`; or both `start` and `end`; or `deployment` with `before`, `after` or both",
         ))
     } else if anchored {
-        // No deployment (one is refused above): `_check_anchored`'s first check.
-        Some(ConditionError::at(
-            "range.deployment",
-            "`before` and `after` are measured from a deployment, and the range names none",
-            "add \"deployment\": {\"repository\": \"acme/checkout\", \"environment\": \"production\"}, or use `last`, or `start` and `end`",
-        ))
+        anchored_problem(items)
     } else if !present("last") && !(present("start") && present("end")) {
         Some(ConditionError::new(
             "incomplete range",
@@ -1314,6 +1416,46 @@ fn range(walk: &mut Walk, v: &Json, loc: &[Loc]) {
     if let Some(error) = error {
         walk.cause(loc.to_vec(), error, v);
     }
+}
+
+/// `Range._check_anchored` of a range whose fields passed: what it still needs, if anything.
+fn anchored_problem(items: &[(String, Json)]) -> Option<ConditionError> {
+    if given(items, "deployment").is_none() {
+        return Some(ConditionError::at(
+            "range.deployment",
+            "`before` and `after` are measured from a deployment, and the range names none",
+            "add \"deployment\": {\"repository\": \"acme/checkout\", \"environment\": \"production\"}, or use `last`, or `start` and `end`",
+        ));
+    }
+    let length = |name: &str| {
+        given(items, name)
+            .and_then(Json::as_str)
+            .and_then(|text| Duration::parse(text).ok())
+    };
+    let (before, after) = (length("before"), length("after"));
+    if before.is_none() && after.is_none() {
+        return Some(ConditionError::at(
+            "range",
+            "a deployment range needs `before`, `after` or both",
+            "e.g. \"before\": \"30m\", \"after\": \"30m\": how long before and after the deployment to read",
+        ));
+    }
+    let seconds: i64 = [&before, &after]
+        .into_iter()
+        .flatten()
+        .map(Duration::seconds)
+        .sum();
+    (i128::from(seconds) > MAX_DURATION_SECONDS).then(|| {
+        ConditionError::at(
+            "range",
+            format!(
+                "`before` ({}) and `after` ({}) together are longer than 366 days",
+                before.as_ref().map_or("None", Duration::text),
+                after.as_ref().map_or("None", Duration::text)
+            ),
+            "shorten them to at most 366d (8784h) in all",
+        )
+    })
 }
 
 /// `contract.QueryDoc`'s fields, in their order, then the keys it doesn't have: as a member of the
@@ -1594,6 +1736,21 @@ fn top_level_fix(path: &str) -> Option<&'static str> {
     })
 }
 
+/// `errors._DEPLOYMENT_FIXES`, in `words`.
+fn deployment_fix(path: &str, words: &Words) -> Option<String> {
+    let fix = match path {
+        "range.deployment.id" => return Some(format!(
+            "use the id of one of the {}'s deployments, a UUID (list_deployments, `struct deploys list`)",
+            words.place
+        )),
+        "range.deployment.repository" => "write the repository as owner/name, e.g. \"acme/checkout\"",
+        "range.deployment.environment" => "write the environment as deployments record it, e.g. \"production\"",
+        "range.deployment.nth" => "write a whole number from 1 (the latest) to 100",
+        _ => return None,
+    };
+    Some(fix.to_string())
+}
+
 /// `errors._MISPLACED_QUERY_DOC_KEYS`.
 fn misplaced_fix(key: &str) -> Option<&'static str> {
     Some(match key {
@@ -1606,7 +1763,7 @@ fn misplaced_fix(key: &str) -> Option<&'static str> {
 }
 
 /// `errors.pydantic_issues` of a query document's errors.
-fn issues(errors: &[ModelError], surface: &Json) -> Vec<String> {
+fn issues(errors: &[ModelError], surface: &Json, deployments: Option<&Words>) -> Vec<String> {
     errors
         .iter()
         .take(LIMIT)
@@ -1687,8 +1844,11 @@ fn issues(errors: &[ModelError], surface: &Json) -> Vec<String> {
                 };
             }
             if err.kind != "extra_forbidden" {
-                if let Some(top) = top_level_fix(&path) {
-                    fix = top.to_string();
+                let own = top_level_fix(&path)
+                    .map(str::to_string)
+                    .or_else(|| deployment_fix(&path, deployments?));
+                if let Some(own) = own {
+                    fix = own;
                 }
             }
             issue(&path, &message, &fix)
@@ -1697,8 +1857,19 @@ fn issues(errors: &[ModelError], surface: &Json) -> Vec<String> {
 }
 
 /// The issues Pydantic's checks of a query document's fields find (`pydantic_issues`), in order;
-/// empty when they pass. Refused as unsupported where this port can't tell Pydantic's answer.
+/// empty when they pass. Refused as unsupported where this port can't tell Pydantic's answer, and
+/// for a range anchored to a deployment.
 pub fn query_document_issues(surface: &Json) -> Result<Vec<String>, Fail> {
+    query_document_issues_with(surface, None)
+}
+
+/// [`query_document_issues`] for a caller that looks up the deployment a range is anchored to
+/// ([`crate::results::QueryOptions::deployments`]): the range is checked as any other form is, and
+/// `deployments` is what texts call the one whose deployments it finds. `None` where it looks none up.
+pub fn query_document_issues_with(
+    surface: &Json,
+    deployments: Option<&Words>,
+) -> Result<Vec<String>, Fail> {
     let Json::Object(items) = surface else {
         return Err(Fail::Refused(Refusal::invalid(
             "a query document is an object",
@@ -1707,18 +1878,28 @@ pub fn query_document_issues(surface: &Json) -> Result<Vec<String>, Fail> {
     let mut walk = Walk {
         errors: Vec::new(),
         unsupported: None,
+        deployments: deployments.is_some(),
     };
     query_doc(&mut walk, items, false);
     if let Some(feature) = walk.unsupported {
         return Err(Fail::Refused(Refusal::Unsupported { feature }));
     }
-    Ok(issues(&walk.errors, surface))
+    Ok(issues(&walk.errors, surface, deployments))
 }
 
 /// `QueryDoc.model_validate(surface)`'s errors from its fields, in Pydantic's order: none when the
 /// fields pass (its own validator, `QueryDoc._shape`, is the caller's). Refused as unsupported where
 /// [`query_document_issues`] is, among the first 20 errors.
 pub fn query_doc_errors(surface: &Json) -> Result<Vec<ValidationIssue>, Fail> {
+    query_doc_errors_with(surface, None)
+}
+
+/// [`query_doc_errors`] for a caller that looks up the deployment a range is anchored to, with
+/// `deployments` as [`query_document_issues_with`] takes it.
+pub fn query_doc_errors_with(
+    surface: &Json,
+    deployments: Option<&Words>,
+) -> Result<Vec<ValidationIssue>, Fail> {
     let Json::Object(items) = surface else {
         return Err(Fail::Refused(Refusal::invalid(
             "a query document is an object",
@@ -1727,6 +1908,7 @@ pub fn query_doc_errors(surface: &Json) -> Result<Vec<ValidationIssue>, Fail> {
     let mut walk = Walk {
         errors: Vec::new(),
         unsupported: None,
+        deployments: deployments.is_some(),
     };
     query_doc(&mut walk, items, true);
     if let Some(feature) = walk.unsupported {
