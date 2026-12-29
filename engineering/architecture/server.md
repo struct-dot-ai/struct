@@ -177,6 +177,7 @@ fallback does not change viewer selections.
 Verified by: [every dashboard route is served](../../crates/struct-api/tests/saved_dashboards.rs#every_dashboard_route_is_served_in_the_first_release)
 Verified by: [the published schema](../../crates/struct-api/src/dashboards/check/schema.rs#a_definition_is_published_as_the_check_applies_it)
 Verified by: [dashboard scopes](../../crates/struct-api/tests/dashboard_routes.rs#a_key_reads_and_writes_only_with_its_dashboard_scopes)
+Verified by: [the schema's callers and cache header](../../crates/struct-api/tests/dashboard_routes.rs#the_schema_takes_a_dashboard_reader_and_every_answer_of_it_is_private)
 Verified by: [dashboards in PostgreSQL](../../crates/struct-store/tests/dashboards_postgres.rs#every_dashboard_route_reads_and_writes_postgresql)
 Verified by: [default filter refusal](../../crates/struct-api/tests/saved_dashboards.rs#default_overflow_refuses_before_a_probe_write_or_retry)
 Verified by: [probe fallback](../../crates/struct-api/tests/saved_dashboards.rs#the_save_probe_keeps_the_first_filter_only_if_the_second_expansion_overflows)

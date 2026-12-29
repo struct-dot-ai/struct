@@ -675,7 +675,7 @@ pub fn built() -> &'static [Built] {
             },
             Built {
                 method: Method::GET,
-                path: "/dashboard-schema",
+                path: DASHBOARD_SCHEMA,
                 handler: dashboards::get_schema,
                 declares: read_dashboards(&[(200, "DashboardSchemaResponse")]),
             },
@@ -905,6 +905,8 @@ pub(crate) fn takes_rest_of_path(path: &str) -> bool {
 
 /// The latest-evaluation read's path.
 const LATEST_EVALUATIONS: &str = "/monitors/evaluations/latest/query";
+/// The dashboard schema's path.
+const DASHBOARD_SCHEMA: &str = "/dashboard-schema";
 
 /// The largest body a route reads, where it is smaller than the server's.
 pub(crate) fn body_limit(path: &str) -> Option<usize> {
@@ -916,8 +918,12 @@ pub(crate) fn route_header(
     method: &Method,
     template: &str,
 ) -> Option<(http::HeaderName, http::HeaderValue)> {
-    (*method == Method::POST && template.strip_prefix("/api") == Some(LATEST_EVALUATIONS))
-        .then(monitor_evaluations::cache_header)
+    let private = match template.strip_prefix("/api")? {
+        LATEST_EVALUATIONS => *method == Method::POST,
+        DASHBOARD_SCHEMA => true,
+        _ => false,
+    };
+    private.then(monitor_evaluations::cache_header)
 }
 
 /// The answer to a body that is not JSON: on a route whose body carries secrets, without the

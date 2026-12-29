@@ -5,7 +5,7 @@
 //! for the second branch of an `anyOf` and `Dashboard.panels#` for a map's ids. `Panel` stands for
 //! every panel type, unless that type has a text of its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
@@ -18,35 +18,39 @@ const TEXT: &str = include_str!("schema_text.json");
 /// The schema, whole.
 pub fn published() -> &'static Value {
     static SCHEMA: OnceLock<Value> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        let mut builder = Builder {
-            text: serde_json::from_str(TEXT).expect("schema_text.json is valid JSON"),
-            definitions: Map::new(),
-        };
-        let mut schema = builder.definition(&DASHBOARD);
-        schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
-        schema["$id"] = json!("https://struct.ai/schemas/dashboard/v1.json");
-        schema["title"] = json!("Struct Dashboard v1");
-        schema["$defs"] = Value::Object(builder.definitions);
-        schema["x-format"] = json!(FORMAT_V1);
-        merge(&mut schema, &builder.text["guide"]);
-        for (name, signal) in [("traces", Signal::Traces), ("logs", Signal::Logs)] {
-            let kept = rollup_aggregations(signal, &rollups()).unwrap_or_default();
-            let mut fields: Vec<String> = Vec::new();
-            let specs = rollups().into_iter().filter(|spec| spec.signal == signal);
-            for field in specs.flat_map(|spec| spec.dimensions) {
-                if !fields.contains(&field) {
-                    fields.push(field);
-                }
+    SCHEMA.get_or_init(|| build().0)
+}
+
+/// The schema, and the places whose text was looked up.
+fn build() -> (Value, BTreeSet<String>) {
+    let mut builder = Builder {
+        text: serde_json::from_str(TEXT).expect("schema_text.json is valid JSON"),
+        definitions: Map::new(),
+        places: BTreeSet::new(),
+    };
+    let mut schema = builder.definition(&DASHBOARD);
+    schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    schema["$id"] = json!("https://struct.ai/schemas/dashboard/v1.json");
+    schema["title"] = json!("Struct Dashboard v1");
+    schema["$defs"] = Value::Object(builder.definitions);
+    schema["x-format"] = json!(FORMAT_V1);
+    merge(&mut schema, &builder.text["guide"]);
+    for (name, signal) in [("traces", Signal::Traces), ("logs", Signal::Logs)] {
+        let kept = rollup_aggregations(signal, &rollups()).unwrap_or_default();
+        let mut fields: Vec<String> = Vec::new();
+        let specs = rollups().into_iter().filter(|spec| spec.signal == signal);
+        for field in specs.flat_map(|spec| spec.dimensions) {
+            if !fields.contains(&field) {
+                fields.push(field);
             }
-            schema["x-rollups"]["aggregations"][name] = json!(kept);
-            schema["x-rollups"]["fields"][name] = json!(fields);
         }
-        for (key, limits) in repeated_limits(&schema) {
-            merge(&mut schema[key], &limits);
-        }
-        schema
-    })
+        schema["x-rollups"]["aggregations"][name] = json!(kept);
+        schema["x-rollups"]["fields"][name] = json!(fields);
+    }
+    for (key, limits) in repeated_limits(&schema) {
+        merge(&mut schema[key], &limits);
+    }
+    (schema, builder.places)
 }
 
 /// The limits the guide repeats from `schema`'s own definitions.
@@ -111,11 +115,14 @@ struct Builder {
     text: Value,
     /// The definitions met so far, by name.
     definitions: Map<String, Value>,
+    /// Every place [`Self::describe`] was asked about.
+    places: BTreeSet<String>,
 }
 
 impl Builder {
     /// Adds what the text says of `at`: its description, its default and other keywords.
-    fn describe(&self, at: &str, node: &mut Value) {
+    fn describe(&mut self, at: &str, node: &mut Value) {
+        self.places.insert(at.into());
         for (key, kind) in [("description", "descriptions"), ("default", "defaults")] {
             if let Some(text) = self.text[kind].get(at) {
                 node[key] = text.clone();
@@ -233,8 +240,6 @@ impl Builder {
 /// them (`schema_text.json`) to the definitions, to the rest of the check and to the rollup catalog.
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use serde_json::{json, Value};
     use struct_ql::rollups::{ROLLUP_EXCEPTIONS, ROLLUP_TIME_GAPS};
 
@@ -250,7 +255,7 @@ mod tests {
 
     #[test]
     fn every_field_is_described_and_every_text_is_used() {
-        let schema = published();
+        let (schema, places) = build();
         let mut definitions = schema["$defs"].as_object().unwrap().clone();
         definitions.insert("Dashboard".into(), schema.clone());
         definitions.retain(|name, _| !undescribed(name));
@@ -260,11 +265,31 @@ mod tests {
                 assert!(node["description"].is_string(), "{name}.{field}");
             }
         }
-        let whole = schema.to_string();
         let text: Value = serde_json::from_str(TEXT).unwrap();
-        for (at, description) in text["descriptions"].as_object().unwrap() {
-            assert!(whole.contains(&description.to_string()), "{at}");
+        for kind in ["descriptions", "defaults", "keywords"] {
+            for at in text[kind].as_object().unwrap().keys() {
+                assert!(places.contains(at), "{kind}: {at}");
+            }
         }
+    }
+
+    /// What the schema says of a field a save ignores, and of what the viewer does on a click.
+    #[test]
+    fn the_texts_promise_only_what_a_save_and_the_viewer_do() {
+        for (field, _) in STORED_ELSEWHERE {
+            let node = &published()["properties"][field];
+            let said = node["description"].as_str().unwrap();
+            assert!(
+                said.starts_with("Ignored in the document"),
+                "{field}: {said}"
+            );
+            assert_eq!(node["default"], Value::Null, "{field}");
+        }
+        let built_in = published()["x-v1-drilldowns"]["built_in"]
+            .as_array()
+            .unwrap();
+        let actions: Vec<_> = built_in.iter().map(|one| &one["action"]).collect();
+        assert_eq!(actions, ["open_in_explore", "open_point_in_explore"]);
     }
 
     #[test]

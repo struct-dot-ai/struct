@@ -103,6 +103,10 @@ fn get_me(key: &str) -> String {
     format!("GET /api/me HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n")
 }
 
+fn get_schema(key: &str) -> String {
+    get_me(key).replace("/api/me", "/api/dashboard-schema")
+}
+
 #[tokio::test]
 async fn a_request_over_the_in_flight_limit_is_refused_at_once_without_a_store_call() {
     let server = start(Limits {
@@ -140,6 +144,9 @@ async fn a_request_over_the_in_flight_limit_is_refused_at_once_without_a_store_c
         evaluations.header("cache-control"),
         Some("private, no-store")
     );
+    let schema = exchange(server.address, get_schema(&server.admin_key)).await;
+    assert_eq!(schema.status, 503);
+    assert_eq!(schema.header("cache-control"), Some("private, no-store"));
     assert_eq!(
         server.store.lookups(),
         lookups,
@@ -171,8 +178,15 @@ async fn a_request_over_the_time_limit_is_stopped_and_gives_its_place_back() {
     assert_eq!(stopped.status, 503);
     assert_eq!(stopped.body, r#"{"detail":"Request timed out"}"#);
     assert!(took >= Duration::from_millis(250), "stopped after {took:?}");
+    let schema = exchange(server.address, get_schema(&server.admin_key)).await;
+    assert_eq!(schema.body, r#"{"detail":"Request timed out"}"#);
+    assert_eq!(schema.header("cache-control"), Some("private, no-store"));
 
     server.store.release_all();
+    // This server was built without the dashboards.
+    let schema = exchange(server.address, get_schema(&server.admin_key)).await;
+    assert_eq!(schema.status, 500);
+    assert_eq!(schema.header("cache-control"), Some("private, no-store"));
     assert_eq!(
         exchange(server.address, get_me(&server.admin_key))
             .await

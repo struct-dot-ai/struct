@@ -5,9 +5,9 @@
     "Dashboard.id": "URL-safe lowercase slug identifying the dashboard (e.g. 'checkout-failing').",
     "Dashboard.title": "Dashboard title shown in the header and search.",
     "Dashboard.folder": "Optional folder name organizing the dashboard (e.g. `'Payments'`).",
-    "Dashboard.visibility": "Who can view the dashboard (`'private'` or `'team'`).",
-    "Dashboard.owner": "Who controls and can share the dashboard (defaults to the authenticated owner on save).",
-    "Dashboard.author": "Person or agent who wrote this version (server-populated from auth context when omitted).",
+    "Dashboard.visibility": "Ignored in the document, with a warning. The save request's own `visibility` (`'private'` or `'team'`) says who can view a new dashboard. Without it, one a person creates is private and one an API key creates is the team's.",
+    "Dashboard.owner": "Ignored in the document, with a warning. A dashboard belongs to the person who creates it, and one an API key creates belongs to nobody. Struct's answers name the owner beside the document.",
+    "Dashboard.author": "Ignored in the document, with a warning. Struct records who saved each version from the credential of the save, and its answers name them beside the document.",
     "Dashboard.version": "Server-assigned version number. Read-only; set by Struct on save.",
     "Dashboard.saved_at": "ISO-8601 timestamp with explicit timezone offset or 'Z' (seconds optional, e.g. '2026-11-21T12:15-08:00').",
     "Dashboard.link": "Server-assigned permanent URL for the dashboard. Read-only; set by Struct on save.",
@@ -64,7 +64,7 @@
     "DashboardQueryDoc.kind": "Must be `'query'`.",
     "DashboardQueryDoc.result": "Shape of the result: scalar, time_series, table, raw, trace, distribution, or fields.",
     "DashboardQueryDoc.queries": "Named StructQL sub-queries (at most 6).",
-    "DashboardQueryDoc.traceOperators": "Optional trace-structure operators over traces sub-queries (at most 2).",
+    "DashboardQueryDoc.traceOperators": "Trace-structure operators over traces sub-queries (at most 2). Not supported yet: a save refuses them.",
     "DashboardQueryDoc.formulas": "Optional arithmetic formulas combining sub-queries (`unit` required).",
     "DashboardQueryDoc.output": "Which sub-query or formula name(s) to return; defaults to the last formula or sole query.",
     "DashboardQueryDoc.step": "Positive duration such as '30s', '5m', '3h', '7d', or '1w' (at most 366 days).",
@@ -192,7 +192,6 @@
     "Variable.default": "Default value (or a nonempty list when `multi` is true). Use `'all'` to drop the filter predicate."
   },
   "defaults": {
-    "Dashboard.visibility": "private",
     "Panel.height": "m",
     "BarLayer.stack": false,
     "BarsPanel.max_series": 5,
@@ -275,18 +274,13 @@
       "built_in": [
         {
           "action": "open_in_explore",
-          "scope": "every_panel",
-          "behavior": "Opens the panel's StructQL query in Explore narrowed to 5 minutes around the clicked point."
+          "scope": "query_panels",
+          "behavior": "The panel's menu opens its query in Explore over the panel's time range, and lists a chart's layers and a histogram's queries one by one. Narrative, status and SLO panels have no such entry."
         },
         {
-          "action": "copy_link_at",
-          "scope": "every_panel",
-          "behavior": "Copies the dashboard URL with ?at=<ISO-8601 timestamp> pointing at the clicked moment."
-        },
-        {
-          "action": "open_trace_from_cell",
-          "scope": "table_panel",
-          "behavior": "Clicking a trace_id cell in a table opens that trace view directly."
+          "action": "open_point_in_explore",
+          "scope": "chart_panel",
+          "behavior": "Clicking a point of a chart opens that layer's query in Explore, narrowed to the 5 minutes around the point."
         }
       ],
       "deferred_keys": ["drilldown", "links"]
