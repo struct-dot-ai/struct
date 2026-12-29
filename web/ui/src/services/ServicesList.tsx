@@ -15,7 +15,6 @@ import {
   sparklinesDocument,
 } from './documents';
 import { SERVICES_DEFAULT_RANGE, serviceLink } from './serviceLinks';
-import { INVENTORY_LOOKBACK_SECONDS } from './signals';
 import { useServices } from './source';
 import type { ReactNode } from 'react';
 
@@ -90,7 +89,7 @@ export function ServicesList({ setup }: { setup?: ReactNode }) {
         onRetry={() => {
           void table.refetch();
           void inventory.read.refetch();
-          if (signals && signals.window.sinceSeconds !== INVENTORY_LOOKBACK_SECONDS) {
+          if (signals && !signals.sharesInventory) {
             void signals.read.refetch();
           }
           void monitors.refetch();

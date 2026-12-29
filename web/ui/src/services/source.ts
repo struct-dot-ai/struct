@@ -22,6 +22,8 @@ export type ServiceSignalsRead = {
   byService: ReadonlyMap<string, ServiceSignals>;
   window: SignalsWindow;
   truncated: boolean;
+  /** True when `read` shares the underlying query with `useInventory` so retries deduplicate. */
+  sharesInventory?: boolean;
 };
 
 export type ServiceSource = {

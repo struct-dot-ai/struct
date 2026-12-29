@@ -77,7 +77,8 @@ it('debounces two filtered reads, includes only loaded services and opens their 
   const { client } = renderSearch();
   client.setQueryData(servicesInventoryQueryKey(), {
     services: [
-      { serviceName: 'cart=blue', metrics: { lastSeenAt: '2026-12-29T09:00:00Z', count: 4820 } },
+      { serviceName: 'cart=blue', metrics: { count: 4820 } },
+      { serviceName: 'cart-incomplete', traces: { count: 18 } },
     ],
   });
   const input = openSearch();
@@ -86,7 +87,7 @@ it('debounces two filtered reads, includes only loaded services and opens their 
   type(input, 'c');
   type(input, '  CART  ');
   expect(sent).toHaveLength(0);
-  const service = await screen.findByRole('group', { name: 'Loaded services (1)' });
+  const service = await screen.findByRole('group', { name: 'Loaded services (2)' });
   expect(sent.map(({ url }) => url)).toEqual([
     '/api/dashboards?q=CART&limit=3',
     '/api/monitors/?q=CART',
@@ -97,7 +98,8 @@ it('debounces two filtered reads, includes only loaded services and opens their 
   ).toBe(true);
   expect(screen.getByRole('img', { name: 'firing' })).toBeInTheDocument();
   expect(screen.getByRole('img', { name: 'Delivering' })).toBeInTheDocument();
-  fireEvent.click(within(service).getByRole('option'));
+  expect(within(service).getByRole('option', { name: /cart.*incomplete/i })).toBeInTheDocument();
+  fireEvent.click(within(service).getByRole('option', { name: /cart.*=blue/i }));
   expect(screen.getByLabelText('Current path')).toHaveTextContent('/services/cart%3Dblue');
   expect(sent).toHaveLength(3);
 });

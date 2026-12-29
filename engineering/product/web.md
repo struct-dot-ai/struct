@@ -80,10 +80,12 @@ or for the last 7 days when the selected range is a fixed window or under 1 minu
 window covered; reselecting a stale relative window refreshes its signal counts alongside traffic.
 Because `GET /api/telemetry/services` reads from `now - since_seconds` onward—allowing trace and
 log timestamps up to 1 day ahead for clock skew and applying no upper timestamp bound to metric
-counts—the Services page discloses that timestamp allowance beside the signal counts. When a
-signal-count response is truncated, services retained only from traffic or monitors report
-unavailable signal counts rather than claiming no records. Services without traces show dashes for
-requests, error rate and p95. Open firings are read 200 at a time until a page says
+counts—and includes incomplete trace spans (`CaptureCompletion = 'incomplete'` and
+single-contribution typed spans) while trace traffic (`Requests`, `Errors`, `p95`) excludes
+incomplete spans, the Services page discloses the timestamp allowance beside the signal counts,
+and services with only incomplete spans or no traces show dashes for requests, error rate and p95.
+When a signal-count response is truncated, services retained only from traffic or monitors report
+unavailable signal counts rather than claiming no records. Open firings are read 200 at a time until a page says
 `hasMore: false` or 10 pages were read; a firing read twice is kept once, and a state whose firing
 was not read says `time unknown`. A page that fails fails the list, and Try again reads every page
 again from the first.

@@ -89,19 +89,13 @@ function useTelemetryServices(sinceSeconds: number, enabled = true) {
   return { read, ...parsed };
 }
 
-/**
- * Up to the first 1,000 service names alphabetically that sent traces, logs or metrics over the
- * last 7 days. `truncated` when more exist beyond the server's cap.
- */
+/** Up to the first 1,000 service names alphabetically across traces, logs and metrics (last 7d). */
 export function useInventory(enabled = true) {
   const { read, names, truncated } = useTelemetryServices(INVENTORY_LOOKBACK_SECONDS, enabled);
   return { read, names, truncated };
 }
 
-/**
- * Per-service signal record counts for the selected relative range (1 minute to 30 days), or
- * for the 7-day inventory window when the range is fixed or shorter than 1 minute.
- */
+/** Per-service signal record counts for the selected relative range (1m–30d) or 7d fallback. */
 export function useServiceSignals(time: TimeRangeControl): ServiceSignalsRead {
   const client = useQueryClient();
   const window = useMemo(() => signalsWindowFor(time.state), [time.state]);
@@ -119,7 +113,13 @@ export function useServiceSignals(time: TimeRangeControl): ServiceSignalsRead {
     }
   }, [client, time.now, window.sinceSeconds]);
   const { read, byService, truncated } = useTelemetryServices(window.sinceSeconds, true);
-  return { read, byService, window, truncated };
+  return {
+    read,
+    byService,
+    window,
+    truncated,
+    sharesInventory: window.sinceSeconds === INVENTORY_LOOKBACK_SECONDS,
+  };
 }
 
 type OpenFiring = OpenFiringSource & { id: string };

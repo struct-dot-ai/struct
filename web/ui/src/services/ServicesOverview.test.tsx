@@ -213,12 +213,10 @@ describe('ServicesOverview', () => {
     }
 
     const healthy = screen.getByRole('region', { name: 'Healthy' });
-    expect(
-      within(healthy)
-        .getAllByRole('columnheader')
-        .map((c) => c.textContent?.replace(/i$/, ''))
-    ).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
-
+    const heads = within(healthy)
+      .getAllByRole('columnheader')
+      .map((c) => c.textContent?.replace(/i$/, ''));
+    expect(heads).toEqual(['Service', 'Signals (last 1h)', 'Requests', 'Errors', 'p95']);
     const rows = within(healthy).getAllByRole('row').slice(1);
     expect(rows.map((r) => within(r).getByRole('link').textContent)).toEqual([
       'orders-api',
@@ -226,14 +224,12 @@ describe('ServicesOverview', () => {
       'quiet-api',
       'struct-ingest',
     ]);
-
     const ordersSignals = within(rows[0]).getAllByRole('cell')[1];
     expect(ordersSignals).toHaveAttribute(
       'title',
       'Traces: 12,450 · Logs: 3,100 · Metrics: 9,640 (last 1 hour)'
     );
     expect(ordersSignals).toHaveTextContent('Traces12.5KLogs3.1KMetrics9.6K');
-
     const ingestCells = within(rows[3]).getAllByRole('cell');
     expect(ingestCells[1]).toHaveAttribute('title', 'Metrics: 4,820 (last 1 hour)');
     expect(ingestCells.slice(1).map((c) => c.textContent)).toEqual(['Metrics4.8K', '–', '–', '–']);
@@ -242,7 +238,6 @@ describe('ServicesOverview', () => {
       expect(cell.querySelector('a')).toHaveAttribute('href', '/services/struct-ingest');
     }
     expect(within(rows[3]).getAllByRole('link')).toHaveLength(1);
-
     const quietSignals = within(rows[2]).getAllByRole('cell')[1];
     expect(quietSignals).toHaveAttribute('title', 'No telemetry records in the last 1 hour');
     expect(quietSignals).toHaveTextContent('–');

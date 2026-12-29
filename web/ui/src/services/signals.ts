@@ -86,10 +86,7 @@ export function readServiceArrivals(data: unknown): {
   return { names, byService, truncated: data.truncated === true };
 }
 
-/** Present signals for a service in display order: Traces, Logs, Metrics. */
-export function signalEntries(
-  signals: ServiceSignals | undefined
-): Array<{ key: SignalKey; label: string; count: number }> {
+export function signalEntries(signals: ServiceSignals | undefined) {
   if (!signals) return [];
   return SIGNAL_ORDER.flatMap(({ key, label }) => {
     const count = signals[key];
@@ -97,12 +94,11 @@ export function signalEntries(
   });
 }
 
-/** Full-precision tooltip text for a service's signal counts and the window they cover. */
 export function signalsSummary(
   signals: ServiceSignals | undefined,
   window: SignalsWindow,
   truncated = false
-): string {
+) {
   const entries = signalEntries(signals);
   if (!entries.length) {
     return truncated

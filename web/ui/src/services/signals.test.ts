@@ -8,7 +8,7 @@ import {
   signalsWindowFor,
 } from './signals';
 
-describe('signalsWindowFor', () => {
+describe('signals', () => {
   it('matches relative ranges between 1m and 30d and falls back to 7d otherwise', () => {
     for (const [range, sinceSeconds, longLabel] of [
       ['1m', 60, 'last 1 minute'],
@@ -17,12 +17,8 @@ describe('signalsWindowFor', () => {
       ['30d', 30 * 86_400, 'last 30 days'],
       ['2w', 14 * 86_400, 'last 2 weeks'],
     ] as const) {
-      expect(signalsWindowFor({ range })).toEqual({
-        sinceSeconds,
-        shortLabel: `last ${range}`,
-        longLabel,
-        matchesRange: true,
-      });
+      const expected = { sinceSeconds, shortLabel: `last ${range}`, longLabel, matchesRange: true };
+      expect(signalsWindowFor({ range })).toEqual(expected);
     }
     const fallback = {
       sinceSeconds: INVENTORY_LOOKBACK_SECONDS,
@@ -38,9 +34,7 @@ describe('signalsWindowFor', () => {
       expect(signalsWindowFor(state)).toEqual(fallback);
     }
   });
-});
 
-describe('readServiceArrivals', () => {
   it('reads traces, logs and metrics counts and ignores invalid entries', () => {
     const seen = (count: number) => ({ lastSeenAt: '2026-12-29T09:00:00Z', count });
     const parsed = readServiceArrivals({
@@ -56,34 +50,20 @@ describe('readServiceArrivals', () => {
     });
     expect(parsed.names).toEqual(['example-api', 'struct-ingest', 'audit-logger']);
     expect(parsed.truncated).toBe(true);
-    expect(parsed.byService.get('example-api')).toEqual({
-      traces: 12450,
-      logs: 3100,
-      metrics: 9640,
+    expect(Object.fromEntries(parsed.byService)).toEqual({
+      'example-api': { traces: 12450, logs: 3100, metrics: 9640 },
+      'struct-ingest': { metrics: 4820 },
+      'audit-logger': { logs: 0 },
     });
-    expect(parsed.byService.get('struct-ingest')).toEqual({ metrics: 4820 });
-    expect(parsed.byService.get('audit-logger')).toEqual({ logs: 0 });
+    const empty = { names: [], byService: new Map(), truncated: false };
     for (const bad of [null, { services: 'bad' }]) {
-      expect(readServiceArrivals(bad)).toEqual({
-        names: [],
-        byService: new Map(),
-        truncated: false,
-      });
+      expect(readServiceArrivals(bad)).toEqual(empty);
     }
   });
-});
 
-describe('signal formatting', () => {
   it('formats compact counts and full-precision tooltips', () => {
-    expect([0, 42, 999, 1000, 4820, 12450, 1_500_000].map(formatCount)).toEqual([
-      '0',
-      '42',
-      '999',
-      '1K',
-      '4.8K',
-      '12.5K',
-      '1.5M',
-    ]);
+    const expected = '0 42 999 1K 4.8K 12.5K 1.5M'.split(' ');
+    expect([0, 42, 999, 1000, 4820, 12450, 1_500_000].map(formatCount)).toEqual(expected);
     expect([null, undefined, Number.NaN].map(formatCount)).toEqual(['–', '–', '–']);
 
     const win = signalsWindowFor({ range: '1h' });
