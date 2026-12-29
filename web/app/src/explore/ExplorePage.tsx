@@ -2,6 +2,7 @@ import { useMemo, type ReactNode } from 'react';
 import { useTheme } from 'next-themes';
 import { Navigate, useLocation } from 'react-router-dom';
 import {
+  ExploreIdentityContext,
   ExplorePage as Page,
   ExploreProvider,
   exploreHref,
@@ -41,7 +42,7 @@ function ExplorePlot(props: ExplorePlotProps) {
  * dashboard opened it. A new link opens a new Explore.
  */
 export function ExplorePage() {
-  const { csrf, signal } = useSession();
+  const { csrf, me, signal } = useSession();
   const { search } = useLocation();
   const source = useMemo<ExploreSource>(
     () => ({
@@ -57,19 +58,23 @@ export function ExplorePage() {
   const initial = useMemo(() => readExploreLink(params), [params]);
   const target = useMemo(() => readDashboardTarget(params), [params]);
   const dashboards = useMemo(() => exploreDashboards(target), [target]);
+  // Recent runs are kept per person; a server has one workspace.
+  const identity = useMemo(() => ({ workspace: 'local', user: me.user.id }), [me.user.id]);
   return (
-    <ServerDashboards>
-      <ExploreProvider source={source}>
-        <Page
-          key={search}
-          initial={initial}
-          actions={(ran, tab) => (
-            <ExploreDashboardActions ran={ran} target={target} chart={tab === 'metrics'} />
-          )}
-          dashboards={dashboards}
-        />
-      </ExploreProvider>
-    </ServerDashboards>
+    <ExploreIdentityContext value={identity}>
+      <ServerDashboards>
+        <ExploreProvider source={source}>
+          <Page
+            key={search}
+            initial={initial}
+            actions={(ran, tab) => (
+              <ExploreDashboardActions ran={ran} target={target} chart={tab === 'metrics'} />
+            )}
+            dashboards={dashboards}
+          />
+        </ExploreProvider>
+      </ServerDashboards>
+    </ExploreIdentityContext>
   );
 }
 

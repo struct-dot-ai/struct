@@ -547,4 +547,43 @@ describe('App', () => {
       document: starterSpans({ last: '1h' }),
     });
   });
+
+  it('keeps recent queries across a reload, for the person who ran them only', async () => {
+    const spans = { ...starterSpans({ last: '5m' }), kind: 'query' as const };
+    const filter = "status = 'error'";
+    const linked = { ...spans, queries: [{ ...spans.queries[0], filter }] };
+    window.history.replaceState(null, '', exploreHref(linked));
+    const sent = stubServer(
+      accountServer(
+        (request, email) => (readsSpans(request) ? spansFor('GET /cart') : reads(request, email)),
+        { people: PEOPLE }
+      ).handler
+    );
+    const filtered = () => sent.filter(({ body }) => JSON.stringify(body)?.includes(filter));
+    const openRecent = async () => {
+      expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /^(Recent|Saved)$/ }));
+      return within(await screen.findByRole('dialog', { name: /^(Recent|Saved) queries$/ }));
+    };
+    const page = render(<App />);
+    await signInAs(RILEY);
+    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    page.unmount();
+
+    window.history.replaceState(null, '', '/explore/spans');
+    const reloaded = render(<App />);
+    const recent = await openRecent();
+    const before = filtered().length;
+    fireEvent.click(recent.getByRole('button', { name: /status = 'error'/ }));
+    await waitFor(() => expect(filtered().length).toBeGreaterThan(before));
+
+    await signOutFromMenu();
+    reloaded.unmount();
+    window.history.replaceState(null, '', '/explore/spans');
+    render(<App />);
+    await signInAs(SAM);
+    const theirs = await openRecent();
+    expect(theirs.getByRole('button', { name: /^All services/ })).toBeInTheDocument();
+    expect(theirs.queryByText(/status = 'error'/)).not.toBeInTheDocument();
+  });
 });
