@@ -217,6 +217,28 @@ const unnamed = { ...riley, userId: 'user-unnamed', email: 'unnamed@example.test
 function by(userId: string, channel: string, revision: number) {
   return { ...entry, id: `by-${revision}`, revision, actor: { kind: 'person', channel, userId } };
 }
+const throughClient = {
+  kind: 'mcp_client',
+  channel: 'mcp',
+  userId: riley.userId,
+  clientId: 'client-not-for-display',
+  clientName: '  Editor  ',
+};
+
+function shownActors() {
+  return screen.getAllByRole('listitem').map((item) => item.querySelectorAll('p')[1].textContent);
+}
+
+/** An Observation whose first publication `actor` made, and an API key's later one. */
+function addedBy(actor: object, members: () => Response | Promise<Response>) {
+  return stubServer((request) => {
+    if (request.url === '/api/members') return members();
+    if (request.url.startsWith(`${root}/history?`)) {
+      return json(200, { entries: [entry, { ...entry, id: 'first', revision: 1, actor }] });
+    }
+    return read(request);
+  });
+}
 
 it('names the people in History, never by email, from one read of the members', async () => {
   const sent = stubServer((request) => {
@@ -224,6 +246,7 @@ it('names the people in History, never by email, from one read of the members', 
     if (request.url === `${root}/history`) {
       return json(200, {
         entries: [
+          { ...entry, id: 'client', revision: 13, actor: throughClient },
           by(riley.userId, 'web', 12),
           by(riley.userId, 'cli', 11),
           by(unnamed.userId, 'web', 10),
@@ -237,9 +260,8 @@ it('names the people in History, never by email, from one read of the members', 
   });
   open('/observations/history');
   expect(await screen.findByText('Riley Example via web')).toBeVisible();
-  expect(
-    screen.getAllByRole('listitem').map((item) => item.querySelectorAll('p')[1].textContent)
-  ).toEqual([
+  expect(shownActors()).toEqual([
+    'Riley Example via MCP (Editor)',
     'Riley Example via web',
     'Riley Example via CLI',
     'Workspace member via web',
@@ -248,27 +270,87 @@ it('names the people in History, never by email, from one read of the members', 
     'API key',
   ]);
   expect(sent.filter(({ url }) => url === '/api/members')).toHaveLength(1);
-  expect(document.body.textContent).not.toContain('@example.test');
-  expect(document.body.textContent).not.toContain('user-');
+  expect(document.body.textContent).not.toMatch(/@example\.test|user-|not-for-display/);
 });
 
-it('says who added an observation by name, and what they are when the members are refused', async () => {
-  let members = json(200, { members: [riley] });
+it.each([
+  ['web', { kind: 'person', channel: 'web', userId: riley.userId }, 'Riley Example via web'],
+  ['CLI', { kind: 'person', channel: 'cli', userId: riley.userId }, 'Riley Example via CLI'],
+  ['MCP client', throughClient, 'Riley Example via MCP (Editor)'],
+])('names who added an Observation through the %s', async (_, actor, text) => {
+  const sent = addedBy(actor, () => json(200, { members: [riley] }));
+  open(detail);
+  expect(await screen.findByText(text)).toBeVisible();
+  expect(screen.getByText('Added by').nextSibling).toHaveTextContent(text);
+  expect(screen.queryByRole('img', { name: 'Added by Struct Agent' })).toBeNull();
+  expect(sent.filter(({ url }) => url === '/api/members')).toHaveLength(1);
+  expect(document.body.textContent).not.toMatch(/@example\.test|user-|not-for-display/);
+});
+
+it('says what made a change no person made, and marks what Struct agent added, without reading the members', async () => {
+  const agent = { kind: 'struct_agent', channel: 'agent', agentId: 'not-for-display' };
+  const sent = stubServer((request) => {
+    if (request.url !== `${root}/history`) return read(request);
+    const actors = [
+      agent,
+      { kind: 'workspace_key', channel: 'api', credentialId: 'not-for-display' },
+      { kind: 'struct_staff', channel: 'admin' },
+      { kind: 'legacy_credential', channel: 'unknown', credentialId: 'not-for-display' },
+      { kind: 'a_later_kind', channel: 'web' },
+    ];
+    return json(200, {
+      entries: actors.map((actor, n) => ({ ...entry, id: `a-${n}`, revision: 9 - n, actor })),
+    });
+  });
+  const history = open('/observations/history');
+  expect(await screen.findByText(/Struct agent via agent/)).toBeVisible();
+  expect(shownActors()).toEqual([
+    'Struct agent via agent',
+    'Workspace key via API',
+    'Struct staff via admin',
+    'Credential',
+    'Unknown actor',
+  ]);
+  expect(document.body.textContent).not.toContain('not-for-display');
+  history.unmount();
+
+  const reads = addedBy(agent, () => json(200, { members: [riley] }));
+  open(detail);
+  expect(await screen.findByText('Struct agent via agent')).toBeVisible();
+  expect(screen.getByText('Added by').nextSibling).toHaveTextContent('Struct agent via agent');
+  expect(screen.getByRole('img', { name: 'Added by Struct Agent' })).toBeVisible();
+  expect([...sent, ...reads].filter(({ url }) => url === '/api/members')).toEqual([]);
+});
+
+it.each([
+  ['refused', () => json(403, { detail: { code: 'admin_required', message: 'Private reason.' } })],
+  ['unavailable', () => json(503, { detail: 'Private reason.' })],
+  ['not a list', () => json(200, {})],
+  ['unreachable', () => Promise.reject(new TypeError('Private reason.'))],
+])('keeps both pages usable once the read of the members is %s', async (_, answer) => {
+  const settled = (client: QueryClient) =>
+    waitFor(() => expect(client.getQueryState(['members'])?.status).toBe('error'));
   stubServer((request) => {
-    if (request.url === '/api/members') return members;
-    if (request.url.startsWith(`${root}/history?`)) {
-      return json(200, { entries: [entry, by(riley.userId, 'web', 6)] });
+    if (request.url === '/api/members') return answer();
+    if (request.url === `${root}/history`) {
+      return json(200, { entries: [by(riley.userId, 'web', 6), entry] });
     }
     return read(request);
   });
-  const view = open(detail);
-  expect(await screen.findByText('Riley Example via web')).toBeVisible();
-  expect(screen.getByText('Added by').nextSibling).toHaveTextContent('Riley Example via web');
-  view.unmount();
+  const history = open('/observations/history');
+  await settled(history.client);
+  expect(shownActors()).toEqual(['Workspace member via web', 'API key']);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(document.body.textContent).not.toMatch(/@example\.test|user-|Private reason/);
+  history.unmount();
 
-  members = json(403, { detail: { code: 'admin_required', message: 'Admins only.' } });
-  open(detail);
-  expect(await screen.findByText('Workspace member via web')).toBeVisible();
+  addedBy({ kind: 'person', channel: 'web', userId: riley.userId }, answer);
+  const page = open(detail);
+  await settled(page.client);
+  expect(screen.getByText('Added by').nextSibling).toHaveTextContent('Workspace member via web');
+  expect(screen.getByRole('heading', { name: id })).toBeVisible();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(document.body.textContent).not.toMatch(/@example\.test|user-|Private reason/);
 });
 
 it.each([

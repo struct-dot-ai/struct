@@ -97,8 +97,19 @@ web`), with names from `GET /api/members`, which any signed-in person may read, 
 person is there to name. Someone who gave no name, or whose name can't be read, shows as
 `Workspace member`, never by email.
 
+A change no person made says what made it: `API key`, `Workspace key`, `Struct agent`,
+`Struct staff`, or `Credential` for a key recorded in an older format. The channel follows where it
+is known (`via web`, `via CLI`, `via API`, `via MCP`, `via agent` or `via admin`), except after
+`API key`. After the channel, a change made through an OAuth client ends with the name that client
+gave itself, as in `Ada Example via MCP (Editor)`; the name is only shown and decides nothing. An
+Observation that Struct agent added has a mark beside its title, `Added by Struct Agent`. A change
+with no recorded actor, or of a kind these pages do not know, shows `Unknown actor` in History and
+`–` under **Added by**. This server records people and API keys; it shows the other kinds as they
+were stored.
+
 See [ObservationsPage.test.tsx](../../web/app/src/observations/ObservationsPage.test.tsx) for the
-Observation pages.
+Observation pages, and [FeatureRoutes.test.tsx](../../web/app/src/FeatureRoutes.test.tsx) for the
+read of the members they share with the Members page.
 
 Verified by: [Monitors.test.tsx](../../web/app/src/monitors/Monitors.test.tsx)
 
