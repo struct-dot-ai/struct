@@ -451,6 +451,9 @@ striped. These alerts get it:
   with a `groupBy`, it gets this card only when the groups' card isn't open in the channel. While
   that one is, it keeps the plain message described below, with its all-clear in that message's
   thread, so the groups' card counts only groups over the limit.
+  When no rows at all would meet a grouped monitor's threshold, such as `count()` below 1, its
+  no-data alert says `*Every group stopped reporting 14 min ago*` instead, and comes once all are
+  quiet for the condition's `for`.
 
 Struct reads the rows and the last line when it posts the card, for at most 3 seconds. If it can't,
 it posts the card without them. Of these cards, only one for the age of the newest row can get a

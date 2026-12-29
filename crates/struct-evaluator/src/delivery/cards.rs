@@ -16,13 +16,14 @@
 //!   unusual for its time, C, an anomaly monitor's, and "went quiet", E: a monitor that alerts when
 //!   nothing arrives or the newest is too old, and any monitor's no-data alert). A monitor
 //!   whose cards roll up into one per channel (`rollup.rolls_up`: a threshold or template monitor
-//!   that groups) posts one card for its groups ([`ROLLUP_FAMILIES`]: A while one group fires, B's
-//!   several-groups card from the second, and E's), whose episode the card machine runs: this host
-//!   answers its reads of the monitor's firings from the installation's tables, and of its groups'
-//!   series from [`ChartSeries::read_groups`] (`GET /monitors/{id}/timeseries` with `end`).
-//!   Unlike the hosted service's, the monitor's no-data alert never shares that card, which would
-//!   count it with the groups over the limit ([`shares_card`]): it keeps the plain message while
-//!   the groups' card is open, and otherwise gets a card of its own. The card's join events are
+//!   that groups) posts one card
+//!   for its groups ([`ROLLUP_FAMILIES`]: A while one group fires, B's several-groups card from the
+//!   second), whose episode the card machine runs: this host answers its reads of the monitor's
+//!   firings from the installation's tables, and of its groups' series from
+//!   [`ChartSeries::read_groups`] (`GET /monitors/{id}/timeseries` with `end`). Unlike the hosted
+//!   service's, the monitor's no-data alert never shares that card, which would count it with the
+//!   groups over the limit ([`shares_card`]): it keeps the plain message while the groups' card is
+//!   open, and otherwise gets a card of its own, E's. A card's join events are
 //!   logged, and it spaces and records its own reminders, so the ledger's check for a reminder
 //!   already replied with is left to it. A monitor made from a template is in the
 //!   threshold family when the sender knows its template's display name
@@ -84,8 +85,7 @@ use tokio::time::Instant;
 
 use super::{q, NativeSender, Planned};
 
-/// The families whose card this release posts: the threshold family's, the anomaly's and "went
-/// quiet".
+/// The families whose card this release posts: the threshold's, the anomaly's and "went quiet".
 pub const CARD_FAMILIES: [&str; 3] = ["A", "C", "E"];
 /// The families whose card this release posts on a monitor whose cards roll up: the threshold
 /// family's while one group fires, from the second the several-groups card (B), and "went quiet"
@@ -1243,13 +1243,10 @@ impl Host<'_> {
             return CardEvent::Evidence(None);
         };
         let until = Instant::now() + EVIDENCE_WAIT;
+        let wait = EVIDENCE_WAIT.as_secs_f64();
         let series = self.sender.series.as_deref();
         let reads = documents.iter().filter_map(|(name, document)| {
-            let read = series?.read_document(
-                value(document),
-                setting.now,
-                EVIDENCE_WAIT.as_secs_f64(),
-            );
+            let read = series?.read_document(value(document), setting.now, wait);
             Some(async move {
                 let error = match tokio::time::timeout_at(until, read).await {
                     Ok(Ok(answer)) => match Json::parse(&answer.to_string()) {

@@ -40,7 +40,7 @@ mod receiver;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -834,9 +834,9 @@ async fn a_firing_paged_as_the_plain_message_before_this_release_keeps_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: see the file's header"]
 async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
-    // A condition the card can't word, and a forecast, whose card the hosted service posts (its
-    // rule accepts it: the card host's unit tests show it) and this release doesn't. A monitor whose
-    // cards roll up gets its card: see
+    // A condition the card can't word, and a forecast, whose card the
+    // hosted service posts (its rule accepts it: the card host's unit tests show it) and this
+    // release doesn't. A monitor whose cards roll up gets its card: see
     // `a_roll_up_monitors_groups_share_one_card_until_the_last_closes`; so does an anomaly: see
     // `an_anomaly_card_says_how_far_from_normal_and_closes_in_place`.
     let forecast = json!({"condition": {
@@ -980,183 +980,200 @@ fn heartbeat() -> Value {
     }, "preset": null})
 }
 
-/// The telemetry a card's query documents read, as a fake: billing-worker's last line, 14 minutes
-/// ago, in the hour's columns and on its own; or, when it `fails`, nothing. It keeps each document
-/// it is asked.
-#[derive(Default)]
-struct Billing {
-    fails: bool,
-    asked: Mutex<Vec<Value>>,
+/// One attempt at `row` by a sender of its own, reading `series`.
+async fn attempt(
+    pool: &PgPool,
+    slack: &Slack,
+    series: &Arc<Telemetry>,
+    row: ClaimedDelivery,
+) -> Result<SendOutcome, SendError> {
+    let sender = slack.sender(pool, Duration::from_secs(10), None);
+    let (sender, until) = (sender.with_series(series.clone()), row.lease_until);
+    sender.send(String::new(), row, until).await
 }
 
-type Answer = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>;
-
-impl struct_evaluator::delivery::cards::ChartSeries for Billing {
-    fn read(&self, _monitor_id: &str, _window_seconds: i64, _bucket_seconds: i64) -> Answer {
-        Box::pin(async { Err("not asked here".to_string()) })
-    }
-
-    fn read_groups(&self, _monitor_id: &str, _end: Option<DateTime<Utc>>) -> Answer {
-        Box::pin(async { Err("not asked here".to_string()) })
-    }
-
-    fn read_band(
-        &self,
-        _monitor_id: &str,
-        _group: &[(String, Value)],
-        _started_at: DateTime<Utc>,
-        _end: DateTime<Utc>,
-        _budget_seconds: f64,
-    ) -> Answer {
-        Box::pin(async { Err("not asked here".to_string()) })
-    }
-
-    fn read_document(&self, document: Value, at: DateTime<Utc>, _budget_seconds: f64) -> Answer {
-        let last = (at - chrono::TimeDelta::minutes(14)).to_rfc3339();
-        let answer = match document["result"].as_str() {
-            _ if self.fails => Err("the telemetry store couldn't answer it".to_string()),
-            Some("time_series") => {
-                Ok(json!({"points": [{"bucket": last, "group": "", "value": 4}]}))
-            }
-            _ => Ok(json!({"rows": [{"fields": {
-                "timestamp": last, "body": "invoice batch 8812 committed",
-                "service.name": "billing-worker", "severity_text": "INFO"
-            }}]})),
-        };
-        self.asked.lock().unwrap().push(document);
-        Box::pin(async move { answer })
-    }
-}
-
-/// One delivery of `action` for firing `firing` by a sender reading `billing`.
+/// One delivery of `action` for firing `firing` by a sender reading `series`: its requests to Slack.
 async fn deliver_reading(
     pool: &PgPool,
     slack: &Slack,
-    billing: &Arc<Billing>,
+    series: &Arc<Telemetry>,
     firing: &str,
     action: &str,
-) {
-    let sender = slack
-        .sender(pool, Duration::from_secs(10), None)
-        .with_series(billing.clone());
+) -> Vec<(String, Value)> {
+    let before = slack.requests().len();
     let row = leased_for(pool, firing, action).await;
-    let sent = sender
-        .send(String::new(), row.clone(), row.lease_until)
-        .await;
+    let sent = attempt(pool, slack, series, row).await;
     assert!(matches!(sent, Ok(SendOutcome::Delivered)), "{sent:?}");
+    slack.requests()[before..].to_vec()
+}
+
+/// Firing `id` recovers.
+async fn recovered(pool: &PgPool, id: &str) {
+    unnamed("UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Firing `f_2` is the no-data alert of the monitor per route, which waits 5 minutes; `every_group`,
+/// the one of a count that no rows at all meet.
+async fn no_data_firing(pool: &PgPool, every_group: bool) {
+    route_firing(pool, "f_2", "/pay", 0, 0.0).await;
+    unnamed(
+        "WITH waits AS (UPDATE struct.monitors SET for_seconds = 300) \
+         UPDATE struct.monitor_firings SET evaluation_details = $1 WHERE id = 'f_2'",
+    )
+    .bind(json!({"no_data_alert": true, "floor_silence": every_group}))
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: see the file's header"]
 async fn a_went_quiet_card_says_since_when_and_what_came_last_and_closes_in_place() {
-    // What the reads give is on the card; when they fail, the page is still one card, once.
-    for fails in [false, true] {
+    // What the reads give in time is on the card; without it, the page is still one card, once.
+    let cases: [(bool, &'static [&'static str]); 4] = [
+        (false, &[]),
+        (true, &[]),
+        (false, &["raw"]),
+        (false, &["time_series", "raw"]),
+    ];
+    for (fails, slow) in cases {
+        let answers = |result| !fails && !slow.contains(&result);
         let pool = database().await;
         let details_now = json!({"facts": {"current": 0.0, "version": 1}});
         seed(&pool, heartbeat(), json!([]), details_now).await;
         let slack = Slack::start("cards_quiet").await;
-        let billing = Arc::new(Billing {
-            fails,
-            ..Billing::default()
-        });
+        let asked = Arc::default();
+        let series = Arc::new(Telemetry { fails, slow, asked });
 
-        deliver_reading(&pool, &slack, &billing, "f_1", "DISPATCH_FIRING").await;
-        let requests = slack.requests();
-        assert_eq!(requests.len(), 1, "{requests:#?}");
-        assert_eq!(requests[0].0, "chat.postMessage");
-        let post = &requests[0].1;
+        // The reads have 3 seconds between them, and the rest of the page 2 on a busy machine.
+        let started = Instant::now();
+        let page = deliver_reading(&pool, &slack, &series, "f_1", "DISPATCH_FIRING").await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{slow:?}: {took:?}");
+        assert_eq!(page.len(), 1, "{page:#?}");
+        let (method, post) = &page[0];
+        assert_eq!(method, "chat.postMessage");
         assert!(is_card(post), "{post}");
         let text = post["text"].as_str().unwrap();
-        assert!(
-            text.contains("billing-worker hasn't logged anything for"),
-            "{text}"
-        );
-        assert_eq!(text.contains("for 14 min"), !fails, "{text}");
+        let subject = "billing-worker hasn't logged anything for";
+        assert!(text.contains(subject), "{text}");
+        assert_eq!(text.contains("for 14 min"), answers("raw"), "{text}");
         let last_line = post.to_string().contains("invoice batch 8812 committed");
-        assert_eq!(last_line, !fails, "{post}");
-        // The columns and the last line, of the lines the monitor counts.
-        let asked = billing.asked.lock().unwrap().clone();
-        let results: Vec<&Value> = asked.iter().map(|document| &document["result"]).collect();
+        assert_eq!(last_line, answers("raw"), "{post}");
+        // The columns and the last line, of the lines the monitor counts, asked for together.
+        let asked = series.asked.lock().unwrap().clone();
+        let results = [&asked[0].0["result"], &asked[1].0["result"]];
         assert_eq!(results, ["time_series", "raw"]);
-        for document in &asked {
+        assert!(asked[1].1 - asked[0].1 < Duration::from_secs(1));
+        for (document, _) in &asked {
             let filter = &document["queries"][0]["filter"];
             assert_eq!(filter, "service.name = 'billing-worker'", "{document}");
         }
         let stored = details(&pool).await;
         let ts = card(&stored)["ts"].as_str().expect("the card").to_string();
         assert_eq!(card(&stored)["family"]["letter"], "E");
-        assert_eq!(card(&stored)["evidence"]["counts"].is_array(), !fails);
+        let counts = &card(&stored)["evidence"]["counts"];
+        assert_eq!(counts.is_array(), answers("time_series"), "{stored}");
         assert_eq!(card(&stored)["lease"], Value::Null);
 
         // Lines came back: another sender, as after a restart, closes the same card in place, and
         // without a chart font reads nothing again.
-        unnamed(
-            "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_1'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        deliver_reading(&pool, &slack, &billing, "f_1", "DISPATCH_RESOLVED").await;
-        let closed = slack.requests()[1..].to_vec();
+        recovered(&pool, "f_1").await;
+        let closed = deliver_reading(&pool, &slack, &series, "f_1", "DISPATCH_RESOLVED").await;
         assert_eq!(closed.len(), 1, "{closed:#?}");
-        assert_eq!(closed[0].0, "chat.update");
-        assert_eq!(closed[0].1["ts"], ts.as_str());
-        assert_eq!(billing.asked.lock().unwrap().len(), 2);
+        assert!(on_the_card(&closed, &ts), "{closed:#?}");
+        assert_eq!(series.asked.lock().unwrap().len(), 2);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: see the file's header"]
 async fn a_grouped_monitors_no_data_alert_is_carded_from_its_own_firing() {
-    let pool = database().await;
-    seed(
-        &pool,
-        per_route(),
-        json!(["http.route"]),
-        json!({"facts": facts(5.8)}),
-    )
-    .await;
-    // A route that has fired for longer, so its firing holds the lease that elects who opens; its
-    // page went out as the plain message.
-    route_firing(&pool, "f_1", "/cart", 30, 5.8).await;
-    unnamed(
-        "INSERT INTO struct.monitor_firings (id, monitor_id, state, started_at, fingerprint, \
-         evaluation_details, group_dimensions) VALUES ('f_2', 'm_1', 'firing', now(), 'f_2', \
-         '{\"no_data_alert\": true}', '{\"http.route\": \"/pay\"}')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let slack = Slack::start("cards_no_data").await;
-    let billing = Arc::new(Billing::default());
-    deliver_reading(&pool, &slack, &billing, "f_2", "DISPATCH_FIRING").await;
-    let requests = slack.requests();
-    assert_eq!(requests.len(), 1, "{requests:#?}");
-    assert!(is_card(&requests[0].1), "{requests:#?}");
-    let stored = details_of(&pool, "f_2").await;
-    assert_eq!(
-        card(&stored)["family"],
-        json!({"letter": "E", "detail": "no data"})
-    );
-    // Its evidence is its own route's, not that of the route whose lease was held.
-    let asked = billing.asked.lock().unwrap().clone();
-    assert!(!asked.is_empty());
-    for document in &asked {
-        let filter = document["queries"][0]["filter"].as_str().unwrap();
-        assert!(filter.contains("http.route = '/pay'"), "{filter}");
-    }
-    assert!(card(&details_of(&pool, "f_1").await)["ts"].is_null());
-    // A group whose page comes while the no-data card is open posts the groups' card, not joins it.
-    route_firing(&pool, "f_3", "/items", 1, 7.1).await;
-    deliver_reading(&pool, &slack, &billing, "f_3", "DISPATCH_FIRING").await;
-    let requests = slack.requests();
-    assert_eq!(requests.len(), 2, "{requests:#?}");
-    assert_eq!(requests[1].0, "chat.postMessage");
-    assert!(is_card(&requests[1].1), "{requests:#?}");
-    for own in ["f_2", "f_3"] {
-        let stored = details_of(&pool, own).await;
-        assert_eq!(card(&stored)["anchor"], own);
-        assert_eq!(card(&stored)["members"], json!([own]));
+    // Whichever recovers first, each card is reminded, edited and closed on its own.
+    let no_data = ["No data for 1", "once it's quiet for 10 min"];
+    let every = ["Every group stopped reporting", "all are quiet for 5 min"];
+    for (order, says) in [(["f_2", "f_3"], no_data), (["f_3", "f_2"], every)] {
+        let pool = database().await;
+        let details_now = json!({"facts": facts(5.8)});
+        seed(&pool, per_route(), json!(["http.route"]), details_now).await;
+        // A route that has fired for longer, so its firing holds the lease that elects who opens; its
+        // page went out as the plain message.
+        route_firing(&pool, "f_1", "/cart", 30, 5.8).await;
+        no_data_firing(&pool, says == every).await;
+        let slack = Slack::start("cards_no_data").await;
+        let series = Arc::default();
+        let page = deliver_reading(&pool, &slack, &series, "f_2", "DISPATCH_FIRING").await;
+        assert_eq!(page.len(), 1, "{page:#?}");
+        assert!(is_card(&page[0].1), "{page:#?}");
+        let stored = details_of(&pool, "f_2").await;
+        assert_eq!(card(&stored)["family"]["letter"], "E");
+        let words = page[0].1.to_string();
+        assert!(says.iter().all(|said| words.contains(said)), "{words}");
+        // Its evidence is its own route's, not that of the route whose lease was held; or of every
+        // row with a route.
+        let own = if says == every { "!= ''" } else { "= '/pay'" };
+        let asked = series.asked.lock().unwrap().clone();
+        assert!(!asked.is_empty());
+        for (document, _) in &asked {
+            let filter = document["queries"][0]["filter"].as_str().unwrap();
+            assert!(filter.contains(&format!("http.route {own}")), "{filter}");
+        }
+        assert!(card(&details_of(&pool, "f_1").await)["ts"].is_null());
+        // A group whose page comes while the no-data card is open posts the groups' card, not joins it.
+        route_firing(&pool, "f_3", "/items", 1, 7.1).await;
+        let page = deliver_reading(&pool, &slack, &series, "f_3", "DISPATCH_FIRING").await;
+        assert_eq!(page.len(), 1, "{page:#?}");
+        assert_eq!(page[0].0, "chat.postMessage");
+        assert!(is_card(&page[0].1), "{page:#?}");
+        let mut cards = Vec::new();
+        for own in order {
+            // Each has been open for half an hour, with new words to show, and is due a reminder.
+            reminder_due_for(&pool, &[CHANNEL]).await;
+            let stored = unnamed(
+                "UPDATE struct.monitor_firings SET evaluation_details = jsonb_set(jsonb_set(\
+                 evaluation_details || jsonb_build_object('facts', $3::jsonb), \
+                 ARRAY['slack_cards', $2, 'posted_at'], to_jsonb(now() - interval '30 minutes')), \
+                 ARRAY['slack_cards', $2, 'evidence', 'since'], to_jsonb(now() - interval '44 minutes')) \
+                 WHERE id = $1 RETURNING evaluation_details",
+            );
+            let stored = stored.bind(own).bind(CHANNEL).bind(facts(6.4));
+            let stored: Value = stored.fetch_one(&pool).await.unwrap().get(0);
+            assert_eq!(card(&stored)["anchor"], own);
+            assert_eq!(card(&stored)["members"], json!([own]));
+            let ts = card(&stored)["ts"].as_str().unwrap().to_string();
+            // Slack fails the edit after the reply: the next attempt, another sender's, only edits.
+            let took = json!({"status": 200, "body": {"ok": true, "channel": CHANNEL, "ts": "1797000000.000200"}});
+            slack.answer_next(&[took, json!({"status": 503})]);
+            let before = slack.requests().len();
+            let row = leased_for(&pool, own, "DISPATCH_REPEAT").await;
+            let tried = attempt(&pool, &slack, &series, row.clone()).await;
+            assert_ends(&tried, &Ends::Retry("Slack answered HTTP 503"), own);
+            let row = leased_again(&pool, &row).await;
+            let retried = attempt(&pool, &slack, &series, row).await;
+            assert!(matches!(retried, Ok(SendOutcome::Delivered)), "{retried:?}");
+            let sent = slack.requests()[before..].to_vec();
+            let methods: Vec<&str> = sent.iter().map(|(method, _)| method.as_str()).collect();
+            assert_eq!(methods, ["chat.postMessage", "chat.update", "chat.update"]);
+            assert!(on_the_card(&sent, &ts), "{own}: {sent:#?}");
+            assert_eq!(card(&details_of(&pool, own).await)["reminders"], 1);
+            cards.push(ts);
+        }
+        assert_ne!(cards[0], cards[1]);
+        for (at, own) in order.into_iter().enumerate() {
+            recovered(&pool, own).await;
+            let sent = deliver_reading(&pool, &slack, &series, own, "DISPATCH_RESOLVED").await;
+            assert!(on_the_card(&sent, &cards[at]), "{own}: {sent:#?}");
+            for (other, id) in order.into_iter().enumerate() {
+                let stored = details_of(&pool, id).await;
+                let closed = card(&stored)["closed_at"].is_string();
+                assert_eq!(closed, other <= at, "{stored}");
+                assert_eq!(card(&stored)["lease"], Value::Null);
+            }
+        }
     }
 }
 
@@ -1164,78 +1181,62 @@ async fn a_grouped_monitors_no_data_alert_is_carded_from_its_own_firing() {
 #[ignore = "needs PostgreSQL: see the file's header"]
 async fn a_no_data_alert_keeps_the_plain_message_while_the_groups_card_is_open() {
     let pool = database().await;
-    seed(
-        &pool,
-        per_route(),
-        json!(["http.route"]),
-        json!({"facts": facts(5.8)}),
-    )
-    .await;
+    let details_now = json!({"facts": facts(5.8)});
+    seed(&pool, per_route(), json!(["http.route"]), details_now).await;
     route_firing(&pool, "f_1", "/cart", 3, 5.8).await;
     let slack = Slack::start("cards_no_data_plain").await;
-    let page = deliver_route(&pool, &slack, "f_1", "DISPATCH_FIRING").await;
-    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    let series = Arc::default();
+    deliver_reading(&pool, &slack, &series, "f_1", "DISPATCH_FIRING").await;
     let ts = card(&details_of(&pool, "f_1").await)["ts"].clone();
     let ts = ts.as_str().expect("the groups' card").to_string();
 
     // Struct restarts, then the monitor's data stops: every delivery here is a new sender's, which
     // knows of the card only what the firings hold. The alert is a message of its own and the
     // groups' card isn't touched.
-    unnamed(
-        "INSERT INTO struct.monitor_firings (id, monitor_id, state, started_at, fingerprint, \
-         evaluation_details) VALUES ('f_2', 'm_1', 'firing', now(), 'f_2', '{\"no_data_alert\": true}')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let alert = deliver_route(&pool, &slack, "f_2", "DISPATCH_FIRING").await;
-    assert!(matches!(alert, Ok(SendOutcome::Delivered)), "{alert:?}");
-    let requests = slack.requests();
-    assert_eq!(requests.len(), 2, "{requests:#?}");
-    let (method, plain) = &requests[1];
+    no_data_firing(&pool, false).await;
+    let alert = deliver_reading(&pool, &slack, &series, "f_2", "DISPATCH_FIRING").await;
+    assert_eq!(alert.len(), 1, "{alert:#?}");
+    let (method, plain) = &alert[0];
     assert_eq!(method, "chat.postMessage");
     assert!(!is_card(plain), "{plain}");
     assert!(plain["thread_ts"].is_null(), "{plain}");
-    assert!(
-        plain["text"].as_str().unwrap().contains("no data"),
-        "{plain}"
-    );
-    assert_eq!(
-        card(&details_of(&pool, "f_1").await)["members"],
-        json!(["f_1"])
-    );
+    let text = plain["text"].as_str().unwrap();
+    assert!(text.contains("no data"), "{text}");
+    let anchor = details_of(&pool, "f_1").await;
+    assert_eq!(card(&anchor)["members"], json!(["f_1"]));
     let alert = details_of(&pool, "f_2").await;
     assert!(alert.get("slack_cards").is_none(), "{alert}");
     let thread = &alert["slack_threads"][format!("slack:{CHANNEL}")]["ts"];
 
     // Data comes back and the group recovers: the card closes on its one group, and only then the
     // no-data alert's all-clear, which still replies to its own message.
-    unnamed("UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now()")
-        .execute(&pool)
-        .await
-        .unwrap();
-    for firing in ["f_1", "f_2"] {
-        let clear = deliver_route(&pool, &slack, firing, "DISPATCH_RESOLVED").await;
-        assert!(matches!(clear, Ok(SendOutcome::Delivered)), "{clear:?}");
-    }
-    let last = slack.requests()[2..].to_vec();
-    let (reply, closed) = last.split_last().expect("the all-clears");
-    assert!(on_the_card(closed, &ts), "{closed:#?}");
+    recovered(&pool, "f_1").await;
+    recovered(&pool, "f_2").await;
+    let closed = deliver_reading(&pool, &slack, &series, "f_1", "DISPATCH_RESOLVED").await;
+    assert!(on_the_card(&closed, &ts), "{closed:#?}");
     assert!(!json!(closed).to_string().contains("2 of"), "{closed:#?}");
-    assert!(!is_card(&reply.1), "{reply:#?}");
-    assert_eq!(&reply.1["thread_ts"], thread, "{reply:#?}");
+    let reply = deliver_reading(&pool, &slack, &series, "f_2", "DISPATCH_RESOLVED").await;
+    assert_eq!(reply.len(), 1, "{reply:#?}");
+    assert!(!is_card(&reply[0].1), "{reply:#?}");
+    assert_eq!(&reply[0].1["thread_ts"], thread, "{reply:#?}");
+    // It never read as several groups.
     let anchor = details_of(&pool, "f_1").await;
-    assert!(
-        card(&anchor)["family"].is_null(),
-        "it read as several groups: {anchor}"
-    );
+    assert!(card(&anchor)["family"].is_null(), "{anchor}");
     assert!(card(&anchor)["closed_at"].is_string(), "{anchor}");
 }
 
-/// The API's monitor chart as a fake: three routes' series per group, in percent.
-struct ThreeRoutes;
+/// The API's telemetry as a fake: three routes' series per group, in percent; and for a card's query
+/// documents, billing-worker's last line, 14 minutes ago, in the hour's columns and on its own, or
+/// nothing when it `fails`. A document whose result is `slow` is never answered. It keeps each
+/// document it is asked, and when its read started.
+#[derive(Default)]
+struct Telemetry {
+    fails: bool,
+    slow: &'static [&'static str],
+    asked: Arc<Mutex<Vec<(Value, Instant)>>>,
+}
 
-impl struct_evaluator::delivery::cards::ChartSeries for ThreeRoutes {
+impl struct_evaluator::delivery::cards::ChartSeries for Telemetry {
     fn read(
         &self,
         _monitor_id: &str,
@@ -1278,11 +1279,30 @@ impl struct_evaluator::delivery::cards::ChartSeries for ThreeRoutes {
 
     fn read_document(
         &self,
-        _document: Value,
-        _at: DateTime<Utc>,
+        document: Value,
+        at: DateTime<Utc>,
         _budget_seconds: f64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
-        Box::pin(async { Err("not asked here".to_string()) })
+        let last = (at - chrono::TimeDelta::minutes(14)).to_rfc3339();
+        let answer = match document["result"].as_str() {
+            _ if self.fails => Err("the telemetry store couldn't answer it".to_string()),
+            Some("time_series") => {
+                Ok(json!({"points": [{"bucket": last, "group": "", "value": 4}]}))
+            }
+            _ => Ok(json!({"rows": [{"fields": {
+                "timestamp": last, "body": "invoice batch 8812 committed",
+                "service.name": "billing-worker", "severity_text": "INFO"
+            }}]})),
+        };
+        let slow = self.slow.iter().any(|result| document["result"] == *result);
+        let asked = self.asked.clone();
+        Box::pin(async move {
+            asked.lock().unwrap().push((document, Instant::now()));
+            if slow {
+                std::future::pending::<()>().await;
+            }
+            answer
+        })
     }
 }
 
@@ -1332,7 +1352,7 @@ async fn deliver_route(
 ) -> Result<SendOutcome, SendError> {
     let sender = slack
         .sender(pool, Duration::from_secs(10), None)
-        .with_series(Arc::new(ThreeRoutes));
+        .with_series(Arc::<Telemetry>::default());
     let row = leased_for(pool, firing, action).await;
     sender
         .send(String::new(), row.clone(), row.lease_until)
