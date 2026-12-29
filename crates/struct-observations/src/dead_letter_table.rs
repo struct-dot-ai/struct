@@ -325,6 +325,21 @@ mod tests {
         }
     }
 
+    /// This thread's log lines while the guard lives. tracing keeps for the whole process whether
+    /// a line is wanted, and may ask only the first thread to reach it. So every test here whose
+    /// inserts fail listens; otherwise another test's lines could go missing.
+    fn listen() -> (Lines, tracing::subscriber::DefaultGuard) {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        (lines, logging)
+    }
+
     fn closed_endpoint() -> Settings {
         // Nothing listens at the endpoint, so every insert fails at once.
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -353,6 +368,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_the_table_stops_its_failing_inserts_and_their_letters_resolve_unwritten() {
+        let _logging = listen();
         let table = ClickHouseDeadLetters::new(closed_endpoint()).unwrap();
         let first = DeadLetterSink::<()>::submit(&table, &(), &unreadable(1)).unwrap();
         let second = DeadLetterSink::<()>::submit(&table, &(), &unreadable(2)).unwrap();
@@ -406,14 +422,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn an_insert_that_keeps_failing_is_sent_again_and_alerts_once_its_letter_has_waited() {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let _logging = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .finish(),
-        );
+        let (lines, _logging) = listen();
         let mut table = ClickHouseDeadLetters::new(closed_endpoint()).unwrap();
         table.alert_after = Duration::from_secs(2);
         let mut inserted = DeadLetterSink::<()>::submit(&table, &(), &unreadable(9)).unwrap();

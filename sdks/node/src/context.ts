@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Span } from "@opentelemetry/api";
 
 import { getGlobalState, peekGlobalState } from "./global-state.js";
+import type { ModelCall } from "./other-records.js";
 
 export interface StructContext {
   sessionId?: string;
@@ -15,6 +16,7 @@ export interface StructContext {
    * emitting their own chat span to avoid a duplicate.
    */
   suppressGenAi?: boolean;
+  modelCall?: ModelCall;
   /**
    * Set by Struct's LangChain `stream()` wrappers: the live runs that stream started (containers,
    * chat models, tools, retrievers). When the caller stops the stream early, LangChain sends no

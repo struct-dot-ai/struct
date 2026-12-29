@@ -53,6 +53,7 @@ export interface StructGlobalState {
   flushables?: Map<unknown, unknown>;
   requestFlush?: boolean;
   requestFlushScheduled?: WeakSet<object>;
+  modelCalls?: object;
   contentCaptureNoticeLogged?: boolean;
   contextStorage?: unknown;
   register?: { active: boolean; esmHook: boolean };

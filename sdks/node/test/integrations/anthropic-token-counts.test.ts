@@ -175,6 +175,14 @@ describe.each(Object.entries(streams))("Anthropic token counts — %s", (_form, 
     expect(getAttr(span, "gen_ai.response.finish_reasons")).toEqual(["end_turn"]);
   });
 
+  it("a stream that the server ends early keeps the counts so far", async () => {
+    const { spanExporter } = await setupBoth();
+    for await (const _ of await open(clientFor(opening)));
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans).toHaveLength(1);
+    expect(counts(spans[0])).toEqual({ input: 11, output: 1 });
+  });
+
   it("cancelling is an error and keeps the counts so far", async () => {
     const { spanExporter } = await setupBoth();
     const stream = await open(clientFor(opening, { hold: true }));

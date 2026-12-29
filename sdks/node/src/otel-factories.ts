@@ -62,6 +62,7 @@ import {
 } from "./exporters.js";
 import { registerFlushable, requestEndFlushCap, scheduleRequestFlush, waitAtMost } from "./flush.js";
 import otel from "./otel-bindings.cjs";
+import { countCallsOnce } from "./other-records.js";
 
 /** Options for `structSpanProcessor()`, `structLogRecordProcessor()` and `structMetricReader()`. */
 export interface StructExporterOptions {
@@ -1111,6 +1112,7 @@ export function structSpanProcessor(options?: StructExporterOptions): SpanProces
       processor.life.closeExports = closeableExports(exporter);
       processor.life.batch = new BatchSpanProcessor(exporter, batchOptions());
       attachIdentitySlot(processor, identity);
+      countCallsOnce(processor, target, logger);
       // struct.flush() flushes it; the per-request flush leaves it to the app's setup (@vercel/otel).
       processor.life.unregisterFlush = registerFlushable(processor, "span");
     },

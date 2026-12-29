@@ -404,6 +404,30 @@ describe.skipIf(!supported)('plain Node startup', () => {
     expect(sink.requests).toHaveLength(before);
   });
 
+  it("counts a model call once when another library's record goes through the preload", async () => {
+    const before = sink.to('/v1/traces').length;
+    const app = `
+      const { trace } = require("@opentelemetry/api");
+      const { struct } = require("@struct-ai/sdk");
+      struct.init({ ingestKey: process.env.STRUCT_INGEST_KEY, endpoint: process.env.STRUCT_INGEST_URL, serviceName: "checkout" });
+      struct.ready.then(async () => {
+        const { default: Anthropic } = require("@anthropic-ai/sdk");
+        const attributes = { "gen_ai.operation.name": "chat", "gen_ai.request.model": "model-x", kept: true };
+        const fetch = async () => {
+          trace.getTracer("another-library").startSpan("its record", { attributes }).end();
+          return Response.json({ role: "assistant", content: [], usage: { input_tokens: 11, output_tokens: 7 } });
+        };
+        await new Anthropic({ apiKey: "test-key", fetch }).messages.create({ model: "model-x", max_tokens: 1, messages: [] });
+        await struct.shutdown();
+      });
+    `;
+    await run(['--require', register, '-e', app]);
+    const spans = spansSince(before);
+    const calls = spans.filter(({ attributes }) => attributes['gen_ai.operation.name'] === 'chat');
+    expect(calls.map(({ name }) => name)).toEqual(['chat model-x']);
+    expect(spans.find(({ name }) => name === 'its record')?.attributes).toEqual({ kept: true });
+  });
+
   it.each([
     { label: 'Struct', preloads: [register] },
     { label: 'stock OpenTelemetry', preloads: [stock] },

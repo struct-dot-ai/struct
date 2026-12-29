@@ -40,6 +40,7 @@ import {
   type ExportQueue,
 } from './exporters.js';
 import { getGlobalState, peekNodeStart } from './global-state.js';
+import { countCallsOnce } from './other-records.js';
 import { registerImportHook, supportsSyncHooks } from './register-hooks.js';
 import { insideDdTraceNoop } from './untraced.js';
 
@@ -184,7 +185,7 @@ function start(): void {
   const resource = defaultResource().merge(detectResources({ detectors: [envDetector] }));
   const tracerProvider = new NodeTracerProvider({
     resource,
-    spanProcessors: [new StartupSpanProcessor(spanExporter, BATCH_SETTINGS)],
+    spanProcessors: [countCallsOnce(new StartupSpanProcessor(spanExporter, BATCH_SETTINGS), target, logger)],
   });
   const meterProvider = new MeterProvider({
     resource,

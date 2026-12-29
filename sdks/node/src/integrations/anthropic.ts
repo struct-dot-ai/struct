@@ -44,6 +44,7 @@ import {
 import { propagateUserPromptToParent as sharedPropagateUserPromptToParent } from "../genai-content.js";
 import { instrumentCall } from "../instrument.js";
 import { observeAnswer } from "../observe-answer.js";
+import { isOpenElsewhere, recordingCall, type ModelCall } from "../other-records.js";
 import { loadCopies, loadOptionalCopies } from "./load.js";
 import { createOwnershipSlot } from "./shared-ownership.js";
 import { followStream, readIn, settle, standIn } from "./stream-reader.js";
@@ -409,6 +410,7 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
       tracer,
       spanName: `chat ${model}`,
       spanKind: SpanKind.CLIENT,
+      model,
       parentContext: childParentContext,
       sitePrefix: "anthropic.create",
       internalLogger: sdk.getInternalLogger(),
@@ -455,6 +457,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     // the Python `_wrap_stream` fall-through pattern.
     let span: Span | undefined;
     let ctx: ReturnType<typeof trace.setSpan> | undefined;
+    let modelCall: ModelCall | undefined;
     safe(
       () => {
         const parentCtx = childParentContext();
@@ -464,6 +467,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
           parentCtx
         );
         ctx = trace.setSpan(parentCtx, span);
+        modelCall = recordingCall(span, model);
       },
       "anthropic.stream.start_span",
       internalLogger
@@ -566,7 +570,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     // same patched prototype, before it returns, and `wrapCreate` would record that a second time.
     // The suppression ends there. The stream goes on reading in this scope and runs the app's
     // listeners in it, and the calls they make are the app's own.
-    const scope: StructContext = { ...getStore(), suppressGenAi: true };
+    const scope: StructContext = { ...getStore(), suppressGenAi: true, modelCall };
     let stream: unknown;
     try {
       safe(
@@ -647,9 +651,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         // If the stream is created and never iterated / finalized, at least
         // don't hang on test exit — "end" fires after iteration completes.
         ee.on("end", () => {
-          // Only fires if no finalMessage / error / abort fired first (rare
-          // path for a healthy, fully-drained stream).
-          finalize(undefined, undefined);
+          // Only comes first when the server ended the stream before its last event.
+          finalize(soFar, undefined);
         });
       } else if (ee && typeof ee.then === "function") {
         // `create({stream:true})` shape: an APIPromise-like thenable that
@@ -805,7 +808,14 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                     try {
                       if (!res.done) accumulate(acc, res.value);
                       if (abortReason !== undefined) finalize(undefined, abortReason);
-                      else if (res.done) finalize(accToResponseMessage(acc), undefined);
+                      else if (res.done) {
+                        const message = accToResponseMessage(acc);
+                        const end = () => finalize(message, undefined);
+                        // The package's own record of a helper's stream is around this reader. It ends right
+                        // after this read, and says whether the answer is complete.
+                        if (isOpenElsewhere(modelCall)) queueMicrotask(() => queueMicrotask(end));
+                        else end();
+                      }
                     } catch {
                       finalize(undefined, undefined);
                     }

@@ -285,6 +285,7 @@ export interface DecodedSpan {
   links: DecodedSpanLink[];
   /** `Status.code`: 0 unset, 1 ok, 2 error. */
   statusCode: number;
+  statusMessage?: string;
 }
 
 /** `ExportTraceServiceRequest`. */
@@ -302,6 +303,7 @@ export function decodeTraces(body: Buffer): Array<ScopeBatch<DecodedSpan>> {
       traceState: str(link, 3) ?? "",
     })),
     statusCode: int(message(span, 15), 3) ?? 0,
+    statusMessage: str(message(span, 15), 2),
   }));
 }
 
