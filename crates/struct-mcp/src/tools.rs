@@ -686,7 +686,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 400 invalid_synthetic_monitor for a definition a run could not send, and 409 \
                 synthetic_monitor_name_taken. After any other error, such as one from its alert, \
                 Struct tries to delete what it stored but may not manage to, and the synthetic \
-                monitor can stay with no alert (alertMonitorId null): look for its name with \
+                monitor can stay with no alert linked (alertMonitorId null): look for its name with \
                 list_synthetic_monitors. If it is there, don't create it again: call \
                 update_synthetic_monitor with alert: true and its notification_group_ids, or delete \
                 it. A header value given here reaches your model provider with the rest of this \

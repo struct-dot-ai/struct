@@ -391,7 +391,7 @@ async fn a_failed_create_leaves_what_its_description_says_and_can_be_finished() 
     let admin = server.admin.clone();
     let create = "create_synthetic_monitor";
     let said = description(&server, create).await;
-    assert!(said.contains("can stay with no alert"), "{said}");
+    assert!(said.contains("can stay with no alert linked"), "{said}");
 
     // Which write fails after the synthetic monitor is stored, and whether it stays.
     for (fails, alerts_down, groups, status, stays) in [
