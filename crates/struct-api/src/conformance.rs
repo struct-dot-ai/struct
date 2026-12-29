@@ -744,6 +744,16 @@ fn has_form(form: &str, value: &Value) -> bool {
     }
 }
 
+/// The parts of a matcher's pointer. JSON pointer escapes: `~1` is `/` and `~0` is `~`, decoded in
+/// that order. `*` is every item.
+fn pointer_parts(pointer: &str) -> Vec<String> {
+    pointer
+        .split('/')
+        .skip(1)
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
+        .collect()
+}
+
 /// Replace the values at `pointer` (with `*` for every item of a list) with `<form>`, after
 /// checking each has the form. Returns what did not.
 fn apply_matcher(value: &mut Value, pointer: &str, form: &str) -> Vec<String> {
@@ -775,16 +785,34 @@ fn apply_matcher(value: &mut Value, pointer: &str, form: &str) -> Vec<String> {
             (key, _) => problems.push(format!("{at}/{key}: is missing")),
         }
     }
-    // JSON pointer escapes: `~1` is `/` and `~0` is `~`, decoded in that order. `*` is every item.
-    let parts: Vec<String> = pointer
-        .split('/')
-        .skip(1)
-        .map(|part| part.replace("~1", "/").replace("~0", "~"))
-        .collect();
+    let parts = pointer_parts(pointer);
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     let mut problems = Vec::new();
     walk(value, &parts, String::new(), form, &mut problems);
     problems
+}
+
+/// Put back what `recorded` holds at a matcher's place, where masking changed it in `masked`.
+fn keep_placeholder(masked: &mut Value, recorded: &Value, parts: &[String]) {
+    let Some((first, rest)) = parts.split_first() else {
+        *masked = recorded.clone();
+        return;
+    };
+    match (masked, recorded) {
+        (Value::Array(items), Value::Array(from)) => {
+            for (index, (item, from)) in items.iter_mut().zip(from).enumerate() {
+                if first == "*" || first.parse() == Ok(index) {
+                    keep_placeholder(item, from, rest);
+                }
+            }
+        }
+        (Value::Object(object), Value::Object(from)) => {
+            if let (Some(item), Some(from)) = (object.get_mut(first), from.get(first)) {
+                keep_placeholder(item, from, rest);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Where two JSON values first differ.
@@ -838,8 +866,10 @@ pub const KNOWN_DIFFERENCES: &[KnownDifference] = &[];
 /// What a recorded case expects once the differences this server makes on purpose are applied,
 /// and the known differences its recording no longer holds. A recorded 422 is compared after
 /// [`crate::validation::mask_secrets_in_body`]: this server never repeats a secret, where the
-/// recording may. A case named in `known` is compared with this server's text in place of the
-/// recorded one, and exactly as recorded everywhere else. A written case is compared as written.
+/// recording may. A place with a matcher keeps its placeholder, since the matcher has already
+/// checked and hidden the answer's value there. A case named in `known` is compared with this
+/// server's text in place of the recorded one, and exactly as recorded everywhere else. A written
+/// case is compared as written.
 fn intended(case: &Case, expected: &Value, known: &[KnownDifference]) -> (Value, Vec<String>) {
     let mut expected = expected.clone();
     let mut problems = Vec::new();
@@ -847,7 +877,11 @@ fn intended(case: &Case, expected: &Value, known: &[KnownDifference]) -> (Value,
         return (expected, problems);
     }
     if case.response.status == 422 {
+        let recorded = expected.clone();
         crate::validation::mask_secrets_in_body(&mut expected);
+        for pointer in case.matchers.keys() {
+            keep_placeholder(&mut expected, &recorded, &pointer_parts(pointer));
+        }
     }
     let known = known
         .iter()
