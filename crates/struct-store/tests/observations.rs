@@ -659,6 +659,8 @@ async fn an_archive_and_a_reopen_are_each_audited_once_and_only_if_they_commit()
     let log = std::env::temp_dir().join(&db.name);
     let file = Arc::new(std::fs::File::create(&log).unwrap());
     let subscriber = tracing_subscriber::fmt().json().with_writer(file);
+    // A second subscriber: with only one, tracing asks just the thread that first reaches a line.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let _logging = tracing::subscriber::set_default(subscriber.finish());
     let audited = || -> Value {
         let log = std::fs::read_to_string(&log).unwrap();
