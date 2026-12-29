@@ -301,8 +301,13 @@ fn trace_sources<'a>(
         "SELECT {SUMMARY_COLUMNS} FROM traces WHERE {}",
         span_where(params, &span, "Timestamp", None).join(" AND ")
     );
-    let typed = match runner.observations.as_deref() {
-        Some(catalog) if !catalog.of(Signal::Traces).is_empty() => Some(TypedRead::new(
+    Ok((ids, raw, all_typed_spans(runner, span)?))
+}
+
+/// `results._all_typed_spans`: every encoding's typed spans in `span`; None without span encodings.
+fn all_typed_spans(runner: &Runner, span: Span) -> Result<Option<TypedRead<'_>>, Fail> {
+    match runner.observations.as_deref() {
+        Some(catalog) if !catalog.of(Signal::Traces).is_empty() => Ok(Some(TypedRead::new(
             Signal::Traces,
             catalog,
             Some(span),
@@ -312,10 +317,9 @@ fn trace_sources<'a>(
             &[],
             Vec::new(),
             None,
-        )?),
-        _ => None,
-    };
-    Ok((ids, raw, typed))
+        )?)),
+        _ => Ok(None),
+    }
 }
 
 /// `results._matched_trace_spans`: every span in `span` of each trace with a span that matches `q`
@@ -338,6 +342,45 @@ pub(crate) fn matched_trace_spans(
         )?);
     }
     Ok(spans.join(" UNION ALL "))
+}
+
+/// `results._every_trace_span`: every span in `span`, from both sources; for a query with a filter,
+/// each with `hit`: 1 where `q` matches the span, else 0.
+pub(crate) fn every_trace_span(
+    runner: &Runner,
+    q: &Query,
+    span: Span,
+    params: &Params,
+) -> Result<String, Fail> {
+    let typed = all_typed_spans(runner, span)?;
+    runner.with_request(q, span, |request| {
+        let columns = |side: Option<&TypedRead>| -> Result<String, Fail> {
+            if q.filter.is_none() {
+                return Ok(SUMMARY_COLUMNS.to_string());
+            }
+            // a name the filter requires that no encoding has: none of the typed spans match
+            let hit = if side.is_some() && observation_side(request, params, None)?.is_none() {
+                "0".to_string()
+            } else {
+                source_where(request, params, side, false)?.join(" AND ")
+            };
+            Ok(format!("{SUMMARY_COLUMNS}, if({hit}, 1, 0) AS hit"))
+        };
+        let mut spans = format!(
+            "SELECT {} FROM traces WHERE {}",
+            columns(None)?,
+            span_where(params, &span, "Timestamp", None).join(" AND ")
+        );
+        if let Some(typed) = &typed {
+            let sql = format!(
+                "SELECT {} FROM {}",
+                columns(Some(typed))?,
+                TypedRead::RELATION
+            );
+            spans.push_str(&format!(" UNION ALL {}", typed.bind(&sql, params)?));
+        }
+        Ok(spans)
+    })
 }
 
 /// Python's `n / d` of two integers: the `f64` nearest the exact quotient (half to even), for a

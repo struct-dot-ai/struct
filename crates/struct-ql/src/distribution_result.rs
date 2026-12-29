@@ -15,7 +15,7 @@ use crate::compile::backend::CompileRequest;
 use crate::compile::decode::{finite, histogram_value};
 use crate::compile::observation::{check_capture_metadata_of, TypedRead};
 use crate::compile::raw::{histogram_distribution_sql, observation_side};
-use crate::compile::runner::Runner;
+use crate::compile::runner::{query_error, Runner};
 use crate::compile::spans::{bucket_count, bucket_spans, Span};
 use crate::compile::sql::{default_resolver, scalar, Params};
 use crate::contract::{Duration, Query, QueryDoc, Signal, MAX_HEATMAP_CELLS, MAX_HEATMAP_STEPS};
@@ -27,7 +27,7 @@ use crate::interfaces::MetricType;
 use crate::omap::OMap;
 use crate::pyfmt::str_repr;
 use crate::results::{obj, shifted};
-use crate::row_results::{column, int, matched_trace_spans};
+use crate::row_results::{column, every_trace_span, int, matched_trace_spans};
 use crate::value::{Row, RowValue, SettingValue};
 
 /// `results._HISTOGRAM_LAYOUT_READS`: a histogram heatmap's reads at most; its bounds come with each
@@ -61,6 +61,27 @@ const HEATMAP_STEPS: [(&str, i64); 18] = [
 const MAX_DAY_STEPS: i64 = 10_000;
 
 const DAY: i64 = 86_400;
+
+/// `results._TRACE_DURATION_SETTINGS`: a trace distribution groups every span in the range by its
+/// trace, so past 200 MB of the statement's memory the grouping spills to disk. The groups are read
+/// back from every spilled file at once, hundreds of them for millions of traces, so each file's
+/// buffer is 64 KiB, not 1 MiB. ClickHouse's share of the memory limit and its sizes from an earlier
+/// run are off: either can move the point where the grouping spills. Each thread holds groups and
+/// buffers of its own, so the statement runs on eight, however many the server has.
+const TRACE_DURATION_SETTINGS: [(&str, i64); 5] = [
+    ("max_bytes_before_external_group_by", 200_000_000),
+    ("max_bytes_ratio_before_external_group_by", 0),
+    ("collect_hash_table_stats_during_aggregation", 0),
+    ("temporary_files_buffer_size", 65_536),
+    ("max_threads", 8),
+];
+
+/// `results._MAX_MATCHED_TRACES`: the most trace IDs a filtered trace distribution holds in memory;
+/// ClickHouse can't spill them.
+const MAX_MATCHED_TRACES: i64 = 250_000;
+
+/// `results._SET_SIZE_LIMIT_EXCEEDED`: a statement stopped at `max_rows_in_set`.
+const SET_SIZE_LIMIT_EXCEEDED: u64 = 191;
 
 /// A heatmap's or a dashboard series' step: its text (the document's, one of [`HEATMAP_STEPS`], or
 /// whole days such as `12d`, past the longest duration a document may write) and its seconds.
@@ -497,19 +518,32 @@ pub(crate) async fn distribution(
     let labels = span;
     let span = shifted(span, q)?;
     let step_ns = step.as_ref().map(Step::nanos);
-    let source = if doc.count.as_deref() == Some("traces") {
-        // each matching trace's duration, as trace_summary measures it
-        let at = step_ns.map_or_else(String::new, |ns| format!(", intDiv(min(ts), {ns}) AS k"));
+    let k = if step_ns.is_some() { ", k" } else { "" };
+    let log = doc.scale.as_deref() == Some("log");
+    if !log && doc.buckets.is_none() {
+        return Err(
+            Refusal::invalid("a distribution without `buckets` (Python's assert fails)").into(),
+        );
+    }
+    let n = doc.buckets.unwrap_or(0);
+    let counted = |source: &str| {
+        if log {
+            return log_buckets_sql(source);
+        }
         format!(
-            "SELECT (max(finish) - min(ts)) / 1000000 AS v{at} FROM ({}) GROUP BY trace",
-            matched_trace_spans(runner, q, span, &params)?
+            "WITH (SELECT tuple(min(v), max(v)) FROM ({source})) AS lohi SELECT if(lohi.2 = lohi.1, 0, least(toUInt64(floor((v - lohi.1) / ((lohi.2 - lohi.1) / {n}))), {})) AS i{k}, count() AS c, any(lohi.1) AS lo, any(lohi.2) AS hi FROM ({source}) GROUP BY i{k}",
+            i128::from(n) - 1
         )
+    };
+    let rows = if doc.count.as_deref() == Some("traces") {
+        let at = step_ns.map_or_else(String::new, |ns| format!(", intDiv(min(ts), {ns}) AS k"));
+        trace_durations(runner, q, span, &at, &counted).await?
     } else {
         let at = step_ns.map_or_else(String::new, |ns| {
             format!(", intDiv(toUnixTimestamp64Nano(Timestamp), {ns}) AS k")
         });
         // One statement over both sources: the bounds are shared, so each value is bucketed once.
-        runner.with_request(q, span, |request| {
+        let source = runner.with_request(q, span, |request| {
             let typed = observation_side(request, &params, None)?;
             let today = values(request, &params, None, field, &at)?;
             match typed {
@@ -519,22 +553,14 @@ pub(crate) async fn distribution(
                     values(request, &params, Some(&typed), field, &at)?
                 )),
             }
-        })?
+        })?;
+        runner
+            .execute(counted(&source), params.into_values(), &[])
+            .await?
     };
-    if doc.scale.as_deref() == Some("log") {
-        return log_duration_buckets(runner, params, &source).await;
+    if log {
+        return log_duration_buckets(&rows);
     }
-    let Some(n) = doc.buckets else {
-        return Err(
-            Refusal::invalid("a distribution without `buckets` (Python's assert fails)").into(),
-        );
-    };
-    let k = if step_ns.is_some() { ", k" } else { "" };
-    let sql = format!(
-        "WITH (SELECT tuple(min(v), max(v)) FROM ({source})) AS lohi SELECT if(lohi.2 = lohi.1, 0, least(toUInt64(floor((v - lohi.1) / ((lohi.2 - lohi.1) / {n}))), {})) AS i{k}, count() AS c, any(lohi.1) AS lo, any(lohi.2) AS hi FROM ({source}) GROUP BY i{k}",
-        i128::from(n) - 1
-    );
-    let rows = runner.execute(sql, params.into_values(), &[]).await?;
     let Some(first) = rows.first() else {
         let empty = vec![("buckets", RowValue::Array(Vec::new()))];
         return Ok(match &step {
@@ -596,23 +622,62 @@ pub(crate) async fn distribution(
     Ok(with_steps(items, doc, step, steps))
 }
 
-/// `results._log_duration_buckets`: counts by the Float64 exponent, which gives exact edges even
-/// just below a power of two; an index outside the Float64 exponent range labels exact zero.
-async fn log_duration_buckets(
+/// `results._trace_durations`: `counted`'s rows over each matching trace's duration `v` in
+/// milliseconds, as `trace_summary` measures it (and `at`, its step).
+///
+/// The IDs of the traces a filter matches are held in memory, which reads little for a filter that
+/// matches few. One that matches more than [`MAX_MATCHED_TRACES`] stops there, and its traces are
+/// found in the grouping instead: every trace in the range is grouped, which can spill, and those
+/// without a matching span are left out. With no filter every trace matches.
+async fn trace_durations(
     runner: &mut Runner,
-    params: Params,
-    source: &str,
-) -> Result<RowValue, Fail> {
-    const ZERO_INDEX: i128 = -1024;
-    let rows = runner
-        .execute(
-            format!("SELECT if(v = 0, {ZERO_INDEX}, toInt32(bitShiftRight(reinterpretAsUInt64(v), 52)) - 1023) AS i, count() AS c FROM ({source}) GROUP BY i"),
-            params.into_values(),
-            &[],
-        )
-        .await?;
+    q: &Query,
+    span: Span,
+    at: &str,
+    counted: &(dyn Fn(&str) -> String + Sync),
+) -> Result<Vec<Row>, Fail> {
+    let durations = |spans: &str, having: &str| {
+        counted(&format!(
+            "SELECT (max(finish) - min(ts)) / 1000000 AS v{at} FROM ({spans}) GROUP BY trace{having}"
+        ))
+    };
+    let settings =
+        TRACE_DURATION_SETTINGS.map(|(name, value)| (name.to_string(), SettingValue::Int(value)));
+    let mut having = "";
+    if q.filter.is_some() {
+        let params = Params::new();
+        let sql = durations(&matched_trace_spans(runner, q, span, &params)?, "");
+        let mut held = settings.to_vec();
+        held.push((
+            "max_rows_in_set".to_string(),
+            SettingValue::Int(MAX_MATCHED_TRACES),
+        ));
+        let read = runner.execute_or_cause(sql, params.into_values(), &held);
+        match read.await? {
+            Ok(rows) => return Ok(rows),
+            Err(cause) if cause.server_error_code()? == Some(SET_SIZE_LIMIT_EXCEEDED) => {}
+            Err(cause) => return Err(Fail::QueryFailed(query_error(&cause))),
+        }
+        having = " HAVING max(hit) = 1";
+    }
+    let params = Params::new();
+    let sql = durations(&every_trace_span(runner, q, span, &params)?, having);
+    runner.execute(sql, params.into_values(), &settings).await
+}
+
+/// `results._ZERO_INDEX`: the log bucket of exact zero, outside the Float64 exponent range.
+const ZERO_INDEX: i128 = -1024;
+
+/// `results._log_buckets_sql`: counts by the Float64 exponent, which gives exact edges even just
+/// below a power of two.
+fn log_buckets_sql(source: &str) -> String {
+    format!("SELECT if(v = 0, {ZERO_INDEX}, toInt32(bitShiftRight(reinterpretAsUInt64(v), 52)) - 1023) AS i, count() AS c FROM ({source}) GROUP BY i")
+}
+
+/// `results._log_duration_buckets`: the buckets of [`log_buckets_sql`]'s rows.
+fn log_duration_buckets(rows: &[Row]) -> Result<RowValue, Fail> {
     let mut counts: OMap<i128, i128> = OMap::new();
-    for row in &rows {
+    for row in rows {
         let i = whole(column(row, "i")?, "i")?;
         counts.insert(i, int(row, "c")?);
     }
