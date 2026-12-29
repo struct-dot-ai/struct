@@ -26,6 +26,7 @@ They need PostgreSQL 13 or newer and no extensions; the tests run on PostgreSQL 
 | `0046_accounts.sql` | `accounts`, `account_sessions`, `account_links` and `account_audit`: the people who sign in, their sessions, their invitation and password reset links, and the audit log of sign-ins and account changes |
 | `0047_device_login.sql` | `account_device_codes`, the CLI's device codes, and the kind of each session in `account_sessions` (`browser` or `cli`). Existing sessions are browser sessions. |
 | `0048_explore_saved_queries.sql` | `explore_saved_queries`, Explore's saved queries: each one's owner, tab, name, visibility and query document without its range |
+| `0049_deployments.sql` | `deployments`, the recorded deployments: each one's repository, environment, commit, the commit it replaced, status and time |
 
 `_sqlx_migrations` records which migrations the schema has, in the layout `sqlx migrate` uses.
 
@@ -57,6 +58,11 @@ it. An add counts and inserts under a transaction-scoped advisory lock on the ta
 once never pass the limit. A claim sets `last_scrape_at` only when the last scrape started at least
 the gap before, so one process scrapes an endpoint in a minute; a scrape's result is recorded only
 when no later one is.
+
+`PgDeploymentStore` (`src/deployments.rs`, feature `api`) is `struct-api`'s `DeploymentStore` over
+`deployments`. A repeated `external_id` of one source answers the row first recorded, also when the
+calls arrive at once. A deployment recorded without the commit it replaced gets the last successful
+one's. `struct-server` doesn't use it yet.
 
 `PgEvaluationStore` (`src/evaluations.rs`) is `struct-api`'s `EvaluationStore`: the latest-evaluation
 read over `monitors` and `monitor_evaluation_outcomes`. A read is one read-only, repeatable-read
@@ -151,7 +157,8 @@ databases; each test makes a database of its own and drops it when it passes. Th
 direct connections and the pools a test asks for (through PgBouncer when it is set, with the
 connections the test needs) come from `tests/common/postgres.rs`, which `tests/postgres.rs`,
 `tests/observations.rs`, `tests/observation_previews.rs`, `tests/observation_catalog.rs`,
-`tests/observation_reads_stores.rs` and `tests/observation_surroundings.rs` share.
+`tests/observation_reads_stores.rs`, `tests/observation_surroundings.rs` and
+`tests/deployments_postgres.rs` share.
 
 | Variable | Value |
 |---|---|
@@ -170,7 +177,7 @@ scripts/test-postgres.sh down
 through PgBouncer with every other crate's tests that need PostgreSQL or ClickHouse, and
 removes its containers when it ends.
 `tests/evaluations_postgres.rs`, `tests/monitoring_postgres.rs`, `tests/slos_postgres.rs`,
-`tests/dashboards_postgres.rs`, `tests/metric_scrape_postgres.rs` and `tests/saved_queries_postgres.rs` test the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
+`tests/dashboards_postgres.rs`, `tests/metric_scrape_postgres.rs`, `tests/saved_queries_postgres.rs` and `tests/deployments_postgres.rs` test the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
 above runs `tests/postgres.rs` alone.
 
 `tests/evaluations_postgres.rs` runs `PgEvaluationStore` the same way: every recorded case of the
@@ -181,6 +188,10 @@ two seconds ends the read as timed out.
 `tests/saved_queries_postgres.rs` runs `PgSavedQueryStore` the same way: one scenario of saves, lists,
 changes and deletes answers call for call as `struct-api`'s in-memory store does, eight saves at
 once into the last place keep exactly one, and the document is kept as written.
+
+`tests/deployments_postgres.rs` runs `PgDeploymentStore` the same way: one scenario of records, lists
+and range lookups answers as written down, call for call, on PostgreSQL and on `struct-api`'s
+in-memory store, and eight calls at once with one key keep one row that all of them answer.
 
 `tests/dashboards_postgres.rs` runs `PgDashboardStore` the same way, through the router: each of
 the 15 dashboard routes reads and writes its rows, a retried create keeps one dashboard, six
