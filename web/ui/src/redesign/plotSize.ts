@@ -43,7 +43,8 @@ const AXES_HEIGHT_ESTIMATE = 120;
  *   at 900 px;
  * - `minWidth`: a chart whose plot came out too narrow is drawn at the narrowest width that gives
  *   it a 120 px plot, and scrolls sideways (`widthTries` counts the attempts);
- * - `ownWidth`: if that still leaves the plot too narrow, the chart is drawn at its own width.
+ * - `ownWidth`: if that still leaves the plot too narrow, or the plot came out wider than the
+ *   chart asks for, the chart is drawn at its own width.
  */
 export type NarrowFix = {
   columnWidth?: boolean;
@@ -190,7 +191,8 @@ export function drawWidthFor(
     return null;
   }
   if (fix?.minWidth !== undefined) {
-    return columnForSizing(spec, fix.minWidth);
+    // A numeric `width` is the plot's, so it is no limit on the chart's (see `nextNarrowFix`).
+    return typeof spec.width === 'number' ? fix.minWidth : columnForSizing(spec, fix.minWidth);
   }
   return fix?.columnWidth ? column : columnForSizing(spec, column);
 }
@@ -265,8 +267,10 @@ export function reservedHeight(sizedSpec: Record<string, unknown>): number {
 
 /**
  * The fix after a narrowed chart's draw, or `null` when its plot had room: too narrow, the next
- * width to try for a 120 px plot (or its own width after `MAX_MIN_WIDTH_TRIES`); too short (a
- * default-size chart), the theme's full height. Both can apply at once.
+ * width to try for a 120 px plot (or its own width after `MAX_MIN_WIDTH_TRIES`, or at once when it
+ * asks for a plot no wider than that); too short (a default-size chart), the theme's full height.
+ * Both can apply at once. A plot wider than the chart asks for means only its legend ran past the
+ * column, so the chart goes back to its own width and scrolls.
  *
  * The axes, legend and padding take the same room at any width, so one try is exact, unless the
  * plot was squashed to 0: that only shows that they took at least the whole width. Hence a few.
@@ -274,10 +278,15 @@ export function reservedHeight(sizedSpec: Record<string, unknown>): number {
 export function nextNarrowFix(
   fix: NarrowFix | null,
   drawn: { width: number; plotWidth: number; plotHeight: number },
-  layout: ChartLayout
+  spec: Spec
 ): NarrowFix | null {
-  const tooNarrow = drawn.plotWidth < MIN_PLOT_SIZE;
-  const tooShort = layout === 'default' && drawn.plotHeight < MIN_PLOT_SIZE && !fix?.fullHeight;
+  const ownPlot = typeof spec.width === 'number' ? spec.width : Infinity;
+  if (drawn.plotWidth > ownPlot) {
+    return { ...fix, ownWidth: true };
+  }
+  const tooNarrow = drawn.plotWidth < Math.min(MIN_PLOT_SIZE, ownPlot);
+  const tooShort =
+    chartLayout(spec) === 'default' && drawn.plotHeight < MIN_PLOT_SIZE && !fix?.fullHeight;
   if (!tooNarrow && !tooShort) {
     return null;
   }
@@ -288,7 +297,7 @@ export function nextNarrowFix(
   if (tooNarrow) {
     const tries = fix?.widthTries ?? 0;
     const width = Math.ceil(drawn.width - Math.max(0, drawn.plotWidth) + MIN_PLOT_SIZE);
-    if (tries < MAX_MIN_WIDTH_TRIES && width > drawn.width) {
+    if (ownPlot > MIN_PLOT_SIZE && tries < MAX_MIN_WIDTH_TRIES && width > drawn.width) {
       next.minWidth = width;
       next.widthTries = tries + 1;
     } else {

@@ -104,7 +104,7 @@ export function clickedSample(
   if (!container || !isRecord(event) || typeof event.clientX !== 'number') {
     return null;
   }
-  let x = event.clientX - container.getBoundingClientRect().left - view.origin()[0];
+  let x = event.clientX - container.getBoundingClientRect().left - plotBounds(view).left;
   let { group } = mark;
   while (isRecord(group)) {
     x -= typeof group.x === 'number' ? group.x : 0;
@@ -129,9 +129,8 @@ export function clickedSample(
  */
 export function chartOwnWidth(view: PlotView): number {
   const padding = view.padding();
-  return (
-    view.origin()[0] + view.width() + (typeof padding === 'number' ? padding : (padding.right ?? 0))
-  );
+  const { left, width } = plotBounds(view);
+  return left + width + (typeof padding === 'number' ? padding : (padding.right ?? 0));
 }
 
 /** A key for a spec's content: the same for equal specs, whatever their key order. */
@@ -224,7 +223,7 @@ export function usePlotSize(
         next = nextNarrowFix(
           fix,
           { width, plotWidth: view.width(), plotHeight: view.height() },
-          layout
+          content
         );
       } else if (layout === 'explicit' && fix === null && column !== null && width > column) {
         // Its plot fit the column, but not with its axes around it.
@@ -234,7 +233,7 @@ export function usePlotSize(
       setNarrow({ specKey, column, fix: next });
       return true;
     },
-    [column, drawWidth, fix, layout, specKey]
+    [column, content, drawWidth, fix, layout, specKey]
   );
   return {
     sized,

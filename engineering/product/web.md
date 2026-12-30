@@ -140,6 +140,24 @@ See [App.test.tsx](../../web/app/src/App.test.tsx) and
 
 Verified by: [ExplorePage.test.tsx](../../web/ui/src/explore/ExplorePage.test.tsx)
 
+## WEB-19 — A chart fits its column, and a click picks the nearest sample
+
+A chart is as wide as the column it sits in, up to its own width, and follows a resize. Its own
+width is 900 px unless it sets one. A `width` or `height` it sets as a number is its plot's, with
+the axes around it; when they do not fit together, the whole chart is narrowed to the column and
+keeps its plot's height. A chart that sets neither is 0.42 of its width tall, and never under 240
+px. If narrowing leaves such a chart's plot under 120 px tall, it is drawn 378 px tall. If narrowing
+leaves a plot under 120 px across, up to three wider widths are tried for a 120 px plot, then the
+chart's own width, and it scrolls sideways. A plot is never drawn wider than its chart asks for, so
+a chart whose legend alone is too wide scrolls too. A chart that comes out 0 px on a side is drawn
+320 px tall. A chart that sets `autosize`, a `container` or step width, or several panels is drawn
+as it is written.
+
+A click on a line or area picks its sample nearest the pointer from left to right, and a dashboard
+panel opens Explore around that sample's time.
+
+Verified by: [PlotSize.test.tsx](../../web/app/src/services/PlotSize.test.tsx)
+
 ## WEB-10 — Members: admins invite, change roles and remove; members only see the list
 
 `/members` lists everyone from `GET /api/members`. An admin also sees pending invitations and can
