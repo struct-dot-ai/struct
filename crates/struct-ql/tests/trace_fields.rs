@@ -55,8 +55,8 @@ fn setting<'r>(read: &'r ReadRequest, name: &str) -> Vec<&'r SettingValue> {
 fn a_values_traces_are_counted_in_shares_and_added_up() {
     let (read, result) = run(r#", "count": "traces""#);
     for part in [
-        "SELECT k, v, sum(n) AS c FROM (SELECT k, v, uniqExact(t) AS n FROM (",
-        " WHERE v != '' GROUP BY k, v, toUInt8(128 * log2(1 + cityHash64(t) / 18446744073709551616))) GROUP BY k, v ORDER BY k ASC, c DESC",
+        "SELECT key AS k, v, sum(n) AS c FROM (SELECT toNullable(k) AS key, v, uniqExact(t) AS n FROM (",
+        " WHERE v != '' GROUP BY key, v, toUInt8(128 * log2(1 + cityHash64(t) / 18446744073709551616))) GROUP BY key, v ORDER BY k ASC, c DESC",
     ] {
         assert!(read.sql.contains(part), "{part}: {}", read.sql);
     }
@@ -65,14 +65,12 @@ fn a_values_traces_are_counted_in_shares_and_added_up() {
         ("max_bytes_ratio_before_external_group_by", 0),
         ("temporary_files_buffer_size", 65_536),
         ("max_threads", 2),
-        ("max_rows_to_group_by", i64::MAX),
     ] {
         assert_eq!(setting(&read, name), [&SettingValue::Int(value)], "{name}");
     }
-    assert_eq!(
-        setting(&read, "group_by_overflow_mode"),
-        [&SettingValue::Str("any".to_string())]
-    );
+    // No limit on groups is sent. With a reader's own, one that drops groups would count too few.
+    assert!(setting(&read, "max_rows_to_group_by").is_empty());
+    assert!(setting(&read, "group_by_overflow_mode").is_empty());
     assert!(result.contains("Float(0.75)"), "{result}");
 }
 

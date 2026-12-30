@@ -201,10 +201,7 @@ fn listing_settings() -> [(&'static str, SettingValue); 5] {
 ///   spilled ones back, and more would take a small server's CPUs from its other reads.
 /// - It spills at 250 MB, later than `_FIELDS_SPILL`'s size, so there are fewer files to read back at
 ///   once, and in blocks of 64 KiB, not 1 MiB. ClickHouse's share of the memory limit is off.
-/// - ClickHouse 26.8 has a new way of grouping (`enable_adaptive_aggregator`) that can pass the spill
-///   size by 200 MB. Older versions refuse that setting's name, but on every version a limit that
-///   drops the groups past it keeps the new way off: this sends one that no read reaches.
-fn trace_count_settings() -> [(&'static str, SettingValue); 6] {
+fn trace_count_settings() -> [(&'static str, SettingValue); 4] {
     [
         (
             "max_bytes_before_external_group_by",
@@ -216,8 +213,6 @@ fn trace_count_settings() -> [(&'static str, SettingValue); 6] {
         ),
         ("temporary_files_buffer_size", SettingValue::Int(65_536)),
         ("max_threads", SettingValue::Int(2)),
-        ("max_rows_to_group_by", SettingValue::Int(i64::MAX)),
-        ("group_by_overflow_mode", SettingValue::Str("any".into())),
     ]
 }
 
@@ -232,9 +227,13 @@ const TRACE_SHARE: &str = "toUInt8(128 * log2(1 + cityHash64(t) / 18446744073709
 /// ClickHouse counts distinct IDs by holding every one, and can only spill or merge a group whole.
 /// A value most spans carry has nearly every trace of the range in its group, so its traces are
 /// counted in shares, picked by the ID, and added up. No trace is in two shares, so the sum is exact.
+///
+/// ClickHouse 26.8 has a new way of grouping (`enable_adaptive_aggregator`) that can pass the size
+/// where the grouping spills by 200 MB. Older versions refuse that setting's name, but it doesn't
+/// group by a nullable key, so both groupings have one.
 fn trace_counts_sql(pairs: &str) -> String {
     format!(
-        "SELECT k, v, sum(n) AS c FROM (SELECT k, v, uniqExact(t) AS n FROM ({pairs}) WHERE v != '' GROUP BY k, v, {TRACE_SHARE}) GROUP BY k, v"
+        "SELECT key AS k, v, sum(n) AS c FROM (SELECT toNullable(k) AS key, v, uniqExact(t) AS n FROM ({pairs}) WHERE v != '' GROUP BY key, v, {TRACE_SHARE}) GROUP BY key, v"
     )
 }
 
