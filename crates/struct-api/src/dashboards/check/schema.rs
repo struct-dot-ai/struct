@@ -1,9 +1,8 @@
-//! The published JSON Schema of `struct.dashboard/v1`, made of the definitions the check applies, so
-//! what an author reads and what a save refuses can't differ. `schema_text.json` holds only what the
-//! check has no use for: the descriptions, the defaults and the guide under the `x-` keys. A text is
-//! found by where it goes: `Section.title`, `Section.layout[]` for a list's items, `Panel.height|1`
-//! for the second branch of an `anyOf` and `Dashboard.panels#` for a map's ids. `Panel` stands for
-//! every panel type, unless that type has a text of its own.
+//! The published JSON Schema of `struct.dashboard/v1`, made of the definitions the check applies.
+//! `schema_text.json` holds only what the check has no use for: the descriptions, the defaults and
+//! the guide under the `x-` keys. A text is found by where it goes: `Section.title`,
+//! `Section.layout[]` for a list's items, `Panel.height|1` for the second branch of an `anyOf` and
+//! `Dashboard.panels#` for a map's ids. `Panel` stands for every type without a text of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -101,8 +100,7 @@ fn at_least(min: usize) -> Option<i64> {
     (min > 0).then_some(min as i64)
 }
 
-/// A field's title: its words, each with a capital and no other (`traceId` is `Traceid`), as the
-/// hosted service's schema has it.
+/// A field's title: its words, each with a capital and no other (`traceId` is `Traceid`).
 fn title(field: &str) -> String {
     let words: Vec<String> = field
         .split('_')
@@ -236,8 +234,7 @@ impl Builder {
     }
 }
 
-/// The published schema is made of the check's own definitions; these hold what is written beside
-/// them (`schema_text.json`) to the definitions, to the rest of the check and to the rollup catalog.
+/// These hold `schema_text.json` to the definitions, to the rest of the check and to the rollups.
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
@@ -273,21 +270,24 @@ mod tests {
         }
     }
 
-    /// What the schema says of a field a save ignores, and of what the viewer does on a click.
     #[test]
     fn the_texts_promise_only_what_a_save_and_the_viewer_do() {
-        for (field, _) in STORED_ELSEWHERE {
-            let node = &published()["properties"][field];
+        let schema = published();
+        let elsewhere = STORED_ELSEWHERE.map(|(field, _)| field);
+        for field in elsewhere.into_iter().chain(READONLY_HEADER_KEYS) {
+            let node = &schema["properties"][field];
             let said = node["description"].as_str().unwrap();
-            assert!(
-                said.starts_with("Ignored in the document"),
-                "{field}: {said}"
-            );
+            assert!(said.starts_with("Ignored in the"), "{field}: {said}");
             assert_eq!(node["default"], Value::Null, "{field}");
         }
-        let built_in = published()["x-v1-drilldowns"]["built_in"]
-            .as_array()
-            .unwrap();
+        for (panel, example) in [("BarsPanel", "bars"), ("ChartPanel", "chart")] {
+            let limit = &schema["$defs"][panel]["properties"]["max_series"];
+            let said = limit["description"].as_str().unwrap();
+            assert!(said.contains("only when"), "{panel}: {said}");
+            let query = &schema["x-rollups"]["examples"][example]["queries"][0];
+            assert!(query["aggregation"] == "count()" || query["limit"] == limit["default"]);
+        }
+        let built_in = schema["x-v1-drilldowns"]["built_in"].as_array().unwrap();
         let actions: Vec<_> = built_in.iter().map(|one| &one["action"]).collect();
         assert_eq!(actions, ["open_in_explore", "open_point_in_explore"]);
     }

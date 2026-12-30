@@ -8,9 +8,9 @@
     "Dashboard.visibility": "Ignored in the document, with a warning. The save request's own `visibility` (`'private'` or `'team'`) says who can view a new dashboard. Without it, one a person creates is private and one an API key creates is the team's.",
     "Dashboard.owner": "Ignored in the document, with a warning. A dashboard belongs to the person who creates it, and one an API key creates belongs to nobody. Struct's answers name the owner beside the document.",
     "Dashboard.author": "Ignored in the document, with a warning. Struct records who saved each version from the credential of the save, and its answers name them beside the document.",
-    "Dashboard.version": "Server-assigned version number. Read-only; set by Struct on save.",
-    "Dashboard.saved_at": "ISO-8601 timestamp with explicit timezone offset or 'Z' (seconds optional, e.g. '2026-11-21T12:15-08:00').",
-    "Dashboard.link": "Server-assigned permanent URL for the dashboard. Read-only; set by Struct on save.",
+    "Dashboard.version": "Ignored in the document, with a warning: the saved text keeps what was sent. Struct numbers each saved version, and its answers give the number beside the document.",
+    "Dashboard.saved_at": "Ignored in the document, with a warning: the saved text keeps what was sent. Struct's answers give the time each version was saved beside the document. An ISO-8601 timestamp with explicit timezone offset or 'Z' (seconds optional, e.g. '2026-11-21T12:15-08:00').",
+    "Dashboard.link": "Ignored in the document, with a warning: the saved text keeps what was sent. Struct's answers give the dashboard's permanent URL beside the document.",
     "Dashboard.variables": "Top-level variable pickers bound as JSON values into query filters.",
     "Dashboard.time": "Default time range for the dashboard (relative `{range}` or absolute `{from, to}`).",
     "Dashboard.queries": "Named StructQL query documents shared by panels (no `range`, no raw SQL; at most 30).",
@@ -53,11 +53,11 @@
     "BarsPanel.type": "Panel type: ranked category bar list.",
     "BarsPanel.query": "Name of a `table` or grouped `scalar` query in top-level `queries`.",
     "BarsPanel.unit": "Display unit for numeric axes and values (e.g. 'percent', 'ms', 's', 'bytes', 'count', 'rate', 'usd', or a StructQL UCUM unit such as '%', 'By', '{count}').",
-    "BarsPanel.max_series": "Maximum bars shown before folding the remainder into `other` (1 to 20; default 5).",
+    "BarsPanel.max_series": "Most bars shown (1 to 20; default 5). The groups past it are added up into an `Other` bar only when the measure is a grouped `count()` or `sum(...)` of traces or logs, not a formula or `perEntity`, and the answer is complete: every group returned, each with a number, and every name checked. Otherwise, as for `avg(duration)`, `rate()` or a percentile, they are hidden and the panel says how many.",
     "ChartPanel": "Layered chart: `time_series` for line, area and bar; `raw` for event markers.",
     "ChartPanel.type": "Panel type: layered time-series chart.",
     "ChartPanel.unit": "Display unit for numeric axes and values (e.g. 'percent', 'ms', 's', 'bytes', 'count', 'rate', 'usd', or a StructQL UCUM unit such as '%', 'By', '{count}').",
-    "ChartPanel.max_series": "Maximum distinct series drawn before folding the rest into `other` (1 to 5; default 5).",
+    "ChartPanel.max_series": "Most series each line, area or bar layer draws (1 to 5; default 5), with its pinned `roles` counted; a layer with role `series` draws at most 3 groups that aren't pinned. The series past that are added up into `Other` only when they are a grouped `count()` or `sum(...)` of traces or logs, not a formula or `perEntity`. Otherwise, as for `rate()`, `avg(duration)` or a percentile, or with more pinned series than the limit, the whole chart shows an error in place of its marks: filter the query to fewer groups.",
     "ChartPanel.layers": "Ordered stack of chart marks (`line`, `area`, `bar`, `rule`, `event`).",
     "DashboardQueryDoc": "A StructQL query document inside a dashboard.\n\nQueries never carry ``range``: the dashboard's ``time`` (or a panel's ``time`` override)\nsupplies the time range when the query runs.",
     "DashboardQueryDoc.version": "StructQL document version (defaults to `struct-condition/1`).",
@@ -148,7 +148,7 @@
     "SloPanel.type": "Panel type: an SLO's error budget left over its window, from Struct's SLOs.",
     "SloPanel.slo": "The id of one of this installation's SLOs (exactly one of `slo` or `service`). A save refuses an id this installation has no SLO for; the SLO's own window applies, not the dashboard's time.",
     "SloPanel.service": "A service name: the panel shows every SLO of that service (exactly one of `slo` or `service`).",
-    "StatCompare": "Historical comparison badge on a `stat` panel (e.g. `+2.3 pts vs last week`).",
+    "StatCompare": "Historical comparison badge on a `stat` panel (e.g. `+2.3 pts vs 1w earlier`).",
     "StatCompare.shift": "Duration to shift the comparison window back (e.g. `'1w'`).",
     "StatPanel": "Single big number (or small tile per group up to 6 groups). Accepts: `scalar`.",
     "StatPanel.type": "Panel type: single number / grouped stat tiles (at most 6 groups).",
@@ -322,7 +322,7 @@
             {
               "name": "requests",
               "signal": "traces",
-              "aggregation": "rate()",
+              "aggregation": "count()",
               "groupBy": ["http.route"],
               "filter": "service.name = 'checkout-api' AND kind = 'server'"
             }
@@ -341,7 +341,7 @@
               "order": [
                 {"by": "latency", "direction": "desc"}
               ],
-              "limit": 10
+              "limit": 5
             }
           ]
         },
