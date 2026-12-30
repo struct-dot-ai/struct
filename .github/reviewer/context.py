@@ -6,10 +6,14 @@ import json
 import re
 
 from findings import Revision, SHA
+from verdict import SYNC_APP
 
 REPOSITORY = "struct-dot-ai/struct"
 MAINTAINERS = {"admin", "maintain"}
 TRUSTED = MAINTAINERS | {"write"}
+SYNC_USER = {"login": SYNC_APP, "id": 372446801, "type": "Bot"}
+SYNC_FILE = "contracts/cli/cloud.json"
+WEB_FLOW = 19864447
 MARKER = re.compile(r"<!-- struct-review-v1:([A-Za-z0-9_-]+=*) -->$")
 COMMAND = re.compile(rf"/review(?: ({SHA.pattern}))?")
 
@@ -104,13 +108,36 @@ def authorize(api, event, *, progress=False, reviewed_head=None):
     return pr, revision, role
 
 
+def contract_sync(api, user, base, head):
+    """Recognize a refresh by the contract sync, the only App whose PR can earn an approval.
+
+    Anyone who can push can put the App's name on a commit. GitHub signs the ones an App
+    makes through its API as web-flow, so each commit also needs that signature.
+    """
+    if any(user.get(key) != value for key, value in SYNC_USER.items()):
+        return False
+    change = api.get(f"compare/{base}...{head}")
+    commits = change["commits"]
+    return (
+        [(f["filename"], f["status"]) for f in change["files"]] == [(SYNC_FILE, "modified")]
+        and 0 < len(commits) == change["total_commits"]
+        and all(
+            (c["author"] or {}).get("id") == SYNC_USER["id"]
+            and (c["committer"] or {}).get("id") == WEB_FLOW
+            and c["commit"]["verification"]["verified"] is True
+            for c in commits
+        )
+    )
+
+
 def review_context(api, event, bot, *, reviewed_head=None):
     pr, revision, role = authorize(api, event, reviewed_head=reviewed_head)
     number = revision.number
     evidence_head = reviewed_head or revision.head
     trusted = bool(
         (pr["head"].get("repo") or {}).get("id") == revision.repository_id
-        and role(pr["user"]) in TRUSTED
+        and (role(pr["user"]) in TRUSTED
+             or contract_sync(api, pr["user"], revision.base, evidence_head))
     )
 
     reviews = api.pages(f"pulls/{number}/reviews")

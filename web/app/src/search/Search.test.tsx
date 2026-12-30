@@ -1,8 +1,8 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router-dom';
-import { inventoryDocument } from 'struct-web-ui';
 import { observabilityItems, SidebarProvider } from 'struct-web-ui/shell';
 import { expect, it } from 'vitest';
+import { servicesInventoryQueryKey } from '../services/reads';
 import { json, renderSignedIn, stubServer } from '../test/server';
 import { Search } from './Search';
 
@@ -75,8 +75,11 @@ it('debounces two filtered reads, includes only loaded services and opens their 
       : json(200, { rows: [row], nextCursor: null });
   });
   const { client } = renderSearch();
-  client.setQueryData(['services-read', inventoryDocument()], {
-    result: { rows: [{ group: 'service.name=cart\\=blue', values: { spans: 1 } }] },
+  client.setQueryData(servicesInventoryQueryKey(), {
+    services: [
+      { serviceName: 'cart=blue', metrics: { count: 4820 } },
+      { serviceName: 'cart-incomplete', traces: { count: 18 } },
+    ],
   });
   const input = openSearch();
   type(input, '🛠'.repeat(201));
@@ -84,7 +87,7 @@ it('debounces two filtered reads, includes only loaded services and opens their 
   type(input, 'c');
   type(input, '  CART  ');
   expect(sent).toHaveLength(0);
-  const service = await screen.findByRole('group', { name: 'Loaded services (1)' });
+  const service = await screen.findByRole('group', { name: 'Loaded services (2)' });
   expect(sent.map(({ url }) => url)).toEqual([
     '/api/dashboards?q=CART&limit=3',
     '/api/monitors/?q=CART',
@@ -95,7 +98,8 @@ it('debounces two filtered reads, includes only loaded services and opens their 
   ).toBe(true);
   expect(screen.getByRole('img', { name: 'firing' })).toBeInTheDocument();
   expect(screen.getByRole('img', { name: 'Delivering' })).toBeInTheDocument();
-  fireEvent.click(within(service).getByRole('option'));
+  expect(within(service).getByRole('option', { name: /cart.*incomplete/i })).toBeInTheDocument();
+  fireEvent.click(within(service).getByRole('option', { name: /cart.*=blue/i }));
   expect(screen.getByLabelText('Current path')).toHaveTextContent('/services/cart%3Dblue');
   expect(sent).toHaveLength(3);
 });
@@ -111,8 +115,8 @@ it('adds a service loaded after search settles, without more reads or typing', a
   type(openSearch(), 'cart');
   expect(await screen.findByRole('option', { name: /Cart latency/ })).toBeVisible();
   expect(screen.queryByRole('group', { name: /Loaded services/ })).toBeNull();
-  client.setQueryData(['services-read', inventoryDocument()], {
-    result: { rows: [{ group: 'service.name=cart', values: { spans: 1 } }] },
+  client.setQueryData(servicesInventoryQueryKey(), {
+    services: [{ serviceName: 'cart', logs: { lastSeenAt: '2026-12-29T09:00:00Z', count: 12 } }],
   });
   expect(await screen.findByRole('group', { name: 'Loaded services (1)' })).toBeVisible();
   expect(sent).toHaveLength(3);

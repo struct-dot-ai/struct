@@ -313,7 +313,7 @@ for (const selfHosted of [false, true]) {
 
   test(mode + ' distinguishes metrics, truncated verification and inactive baselines', async () => {
     serve({ evidence: { observations: [{ metricsSeen: ['checkout'] }] } });
-    const targeted = 'struct observations verify <scope-id> --observation <id>';
+    const targeted = `struct --mode ${mode} --server ${server.origin()} observations verify <scope-id> --observation <id>`;
     const { observations: metric, guidance: completeGuidance } = await report();
     assert.ok(!completeGuidance.some((line) => line.includes(targeted)));
     assert.equal(metric.delivery, 'metric_name_seen');
@@ -418,7 +418,7 @@ for (const selfHosted of [false, true]) {
           if (reason === 'busy' || reason === 'pending') {
             assert.equal(stderr.match(/couldn't check these names/g)?.length, 1, stderr);
             assert.ok(stderr.includes(`${field} (${signal}, ${reason})`), stderr);
-            assert.match(stderr, /struct telemetry describe/);
+            assert.ok(stderr.includes(`struct --mode ${mode} --server ${server.origin()} telemetry describe`));
           } else {
             assert.doesNotMatch(stderr, /couldn't check these names/);
           }

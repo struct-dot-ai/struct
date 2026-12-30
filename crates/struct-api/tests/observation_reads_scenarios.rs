@@ -49,6 +49,12 @@ async fn the_last_of_501_observations_is_found_across_pages_and_publications() {
 }
 
 #[tokio::test]
+async fn a_baseline_awaiting_code_is_told_from_its_live_status() {
+    let env = Env::memory(SERVER_LIMIT).await;
+    a_baseline_awaiting_code_says_so_beside_its_status(&env).await;
+}
+
+#[tokio::test]
 async fn seven_declared_metrics_read_the_first_six() {
     let env = Env::memory(SERVER_LIMIT).await;
     seven_declared_metrics_check_the_first_six(&env).await;

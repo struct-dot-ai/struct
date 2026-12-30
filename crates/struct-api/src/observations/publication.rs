@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+use super::archive::record_scope_archive;
 use super::compiler::{self, ConfigurationCheck, PreparedPublicationDefinition};
 use super::configuration::{self, Configuration, Projection};
 use super::drafts;
@@ -207,21 +208,6 @@ struct Committed {
     scope: ScopeRow,
     /// The scope as written, when the publication reopened it.
     reopened: Option<ScopeRow>,
-}
-
-/// The audit record of a scope a publication reopened, once the publication has committed.
-fn record_reopen(scope: &ScopeRow, actor: &ObservationActor) {
-    tracing::info!(
-        target: "struct_api::audit",
-        action = "reopened",
-        scope_id = %scope.id,
-        service_name = %scope.service,
-        environment = %scope.environment,
-        head_revision = scope.head_revision,
-        archive_version = scope.archive_version,
-        actor = %actor.stored(),
-        "observation scope archive"
-    );
 }
 
 pub(crate) fn store_failure(error: StoreError) -> Failure {
@@ -650,7 +636,7 @@ impl Observations {
                         Some(result.publication_revision),
                     );
                     if let Some(reopened) = &reopened {
-                        record_reopen(reopened, &publisher.actor);
+                        record_scope_archive(reopened, &publisher.actor);
                     }
                     tracing::info!(
                         target: "struct_api::observations",

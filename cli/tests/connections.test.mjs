@@ -299,7 +299,7 @@ test('catalog lists providers and shows one provider with its fields and env var
   assert.equal(human.code, 0);
   assert.match(
     human.stdout,
-    /Planned connect command: DATADOG_API_KEY=… DATADOG_APP_KEY=… struct connect datadog/
+    /Planned connect command: DATADOG_API_KEY=… DATADOG_APP_KEY=… struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connect datadog/
   );
   assert.match(human.stdout, /--api-key \/ DATADOG_API_KEY {2}API key \(required; secret\)/);
   // The field's hint follows it in text output, as in JSON.
@@ -314,7 +314,7 @@ test('catalog lists providers and shows one provider with its fields and env var
   assert.deepEqual(unknown.data.error, {
     code: 'unknown_provider',
     message:
-      'No connection catalog entry for this provider. Run `struct connections catalog` to see providers.',
+      `No connection catalog entry for this provider. Run \`struct --mode cloud --server ${struct.origin()} connections catalog\` to see providers.`,
   });
 });
 
@@ -382,7 +382,7 @@ test('show prints settings and health; --grant-command prints only the grant tex
     noTemplate.stderr,
     /Missing access: Metrics read\. prometheus has no generated grant command/
   );
-  assert.match(noTemplate.stderr, /struct connections catalog prometheus/);
+  assert.match(noTemplate.stderr, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections catalog prometheus/);
   assert.doesNotMatch(noTemplate.stderr, /No missing access recorded/);
   const noTemplateJson = await json(['connections', 'show', 'prom-1', '--grant-command']);
   assert.deepEqual(noTemplateJson.data.missingAccess, ['Metrics read']);
@@ -550,7 +550,7 @@ test('missing access without report labels shows the health detail, not "No miss
   assert.doesNotMatch(output.stderr, /No missing access recorded/);
   assert.match(
     output.stderr,
-    /Access is missing\. The database refused the login \(SQLSTATE 42501\)\. See: struct connections catalog postgres\./
+    /Access is missing\. The database refused the login \(SQLSTATE 42501\)\. See: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections catalog postgres\./
   );
 });
 
@@ -596,7 +596,7 @@ test('dry run reads fields from catalog env vars and --field flags, warning abou
   const browser = await json(['connections', 'test', '--provider', 'github']);
   assert.equal(browser.data.error.code, 'test_not_supported');
   // GitHub cannot be tested after connecting either, so the error does not suggest it.
-  assert.doesNotMatch(browser.data.error.message, /struct connections test <id>/);
+  assert.doesNotMatch(browser.data.error.message, /connections test <id>/);
   const both = await json(['connections', 'test', 'obs-1', '--provider', 'datadog']);
   assert.equal(both.code, 2);
 });
@@ -1057,12 +1057,15 @@ test('remove needs --yes without a terminal and reports a typed refusal', async 
     unconfirmed.data.error.message,
     /^Removing a connection stops Struct from using it\./
   );
-  // Google Cloud: the stored key stays usable until it is deleted in Google Cloud.
   const google = await json(['connections', 'remove', 'gcp-1']);
   assert.equal(google.code, 2);
   assert.equal(google.data.error.code, 'confirmation_required');
-  assert.match(google.data.error.message, /takes it off Struct's connection list/);
-  assert.match(google.data.error.message, /until you delete the key in Google Cloud\. Pass --yes/);
+  assert.match(
+    google.data.error.message,
+    /deletes Struct's stored copy of its service account key unless another connection uses it/
+  );
+  assert.match(google.data.error.message, /Older unlinked connections may leave stored credentials behind/);
+  assert.match(google.data.error.message, /delete the key in Google Cloud\. Pass --yes/);
   assert.ok(!struct.state.requests.some((r) => r.method === 'DELETE'));
   const inUse = await json(['connections', 'remove', 'aws-1', '--yes']);
   assert.equal(inUse.code, 1);
@@ -1070,6 +1073,24 @@ test('remove needs --yes without a terminal and reports a typed refusal', async 
   const removed = await json(['connections', 'remove', 'aws-2', '--yes']);
   assert.equal(removed.code, 0);
   assert.equal(removed.data.removed, true);
+});
+
+test('connections remove confirmation describes exclusive credential deletion for azure, gcloud, and kubernetes', async () => {
+  const { removalNote } = await import('../dist/commands/connections.js');
+  for (const [provider, credential, revoke] of [
+    ['azure', 'client secret', 'Microsoft Entra ID'],
+    ['gcloud', 'service account key', 'Google Cloud'],
+    ['kubernetes', 'token or kubeconfig', 'ServiceAccount token Secret'],
+  ]) {
+    const note = removalNote(provider);
+    assert.match(
+      note,
+      new RegExp(`deletes Struct's stored copy of its ${credential} unless another connection uses it`)
+    );
+    assert.match(note, /Older unlinked connections may leave stored credentials behind/);
+    assert.match(note, new RegExp(revoke));
+    assert.doesNotMatch(note, /keeps its stored .* so agents and Auto Monitors can still read/);
+  }
 });
 
 test('grant-command prints only the command on stdout and its note on stderr', async () => {
@@ -1392,7 +1413,7 @@ test('rotate reads a piped token, and refuses nothing given or a provider withou
   const datadog = await json(['connections', 'rotate', 'obs-1']);
   assert.equal(datadog.data.error.code, 'rotate_not_supported');
   assert.match(datadog.data.error.message, /Replace its credential in the Struct web app/);
-  assert.doesNotMatch(datadog.data.error.message, /struct connect /);
+  assert.doesNotMatch(datadog.data.error.message, /struct .*connect /);
   assert.equal(rotations().length, 1);
 });
 
@@ -1402,7 +1423,7 @@ test('rotate names its own usage for a stray argument', async () => {
   assert.equal(code, 2);
   assert.equal(
     data.error.message,
-    'Unexpected argument after the connection id. Give values as --flag value; run `struct connections rotate --help`.'
+    `Unexpected argument after the connection id. Give values as --flag value; run \`struct --mode cloud --server ${struct.origin()} connections rotate --help\`.`
   );
   assert.equal(rotations().length, 0);
 });
@@ -1885,7 +1906,7 @@ test('rotate Snowflake: --print-commands makes a key pair for this connection, -
   assert.match(printed.stdout, /SET RSA_PUBLIC_KEY_2 = 'MIIBIjAN'/);
   assert.match(
     printed.stdout,
-    /# Then rotate:\n# struct connections rotate sf-1 --key-pair sfk_rotation0123456789/
+    /# Then rotate:\n# struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections rotate sf-1 --key-pair sfk_rotation0123456789/
   );
   const setups = struct.state.requests.filter((r) => r.path === '/api/connections/setup');
   assert.deepEqual(
@@ -2108,7 +2129,7 @@ test('rotate refuses a saved OAuth MCP server before asking for anything', async
       });
       assert.equal(refused.code, 1, refused.stderr);
       assert.equal(refused.data.error.code, 'rotate_not_supported');
-      assert.match(refused.data.error.message, /struct connections remove m-1 --yes/);
+      assert.match(refused.data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections remove m-1 --yes/);
       assert.match(refused.data.error.message, /--auth oauth/);
       assert.doesNotMatch(refused.stdout + refused.stderr, /new-SECRET-token/);
     }

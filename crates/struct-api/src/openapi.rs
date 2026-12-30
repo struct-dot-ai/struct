@@ -1,8 +1,9 @@
 //! The OpenAPI document this server writes about itself, served at `GET /api/openapi.json`.
 //!
 //! It lists every route of the contract this server serves, built or not (`x-struct-built`), with
-//! the key it takes (`x-struct-credential`, and `security`) and whether it is in the first release
-//! (`x-struct-status`). A built route's request body and answers come from what its handler
+//! its contract key (`x-struct-credential`, and `security`, an empty list for a route that takes no
+//! key, so no security in the contract's shapes applies to it) and whether it is in the first
+//! release (`x-struct-status`). A built route's request body and answers come from what its handler
 //! declares; a route not built yet keeps the contract's. The shapes are the contract's: the tests
 //! check every built route's declarations against the contract, and every recorded answer against
 //! these shapes.
@@ -45,9 +46,9 @@ fn build() -> Value {
         else {
             continue;
         };
-        let credential = built
-            .map(|b| b.declares.credential)
-            .or(endpoint.credential)
+        let credential = endpoint
+            .credential
+            .or(built.map(|b| b.declares.credential))
             .unwrap_or(Credential::None);
         operation.insert("x-struct-built".into(), Value::Bool(built.is_some()));
         operation.insert(
@@ -76,9 +77,12 @@ fn build() -> Value {
         if let Some(description) = description {
             operation.insert("description".into(), Value::String(description.into()));
         }
-        if credential != Credential::None {
-            operation.insert("security".into(), json!([{ SECURITY_SCHEME: [] }]));
-        }
+        let security = if credential == Credential::None {
+            json!([])
+        } else {
+            json!([{ SECURITY_SCHEME: [] }])
+        };
+        operation.insert("security".into(), security);
         if let Some(built) = built {
             match built.declares.body {
                 Some(shape) => {

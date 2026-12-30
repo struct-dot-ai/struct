@@ -124,7 +124,7 @@ test('settings set refuses missing provider credentials with the server code', a
   assert.equal(data.error.code, 'cursor_api_key_required');
   assert.match(data.error.message, /Add a Cursor API key/);
   assert.match(data.error.message, /CURSOR_API_KEY/);
-  assert.match(data.error.message, /struct agent jobs build keys set cursor/);
+  assert.match(data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent jobs build keys set cursor/);
   // Without --provider cursor or devin the environment keys are never sent.
   await run(['agent', 'jobs', 'build', 'settings', 'set', '--trigger', 'manual'], {
     env: { CURSOR_API_KEY: 'cur_unused_key', DEVIN_API_KEY: 'apk_unused_key' },

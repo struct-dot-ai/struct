@@ -616,7 +616,7 @@ test('metric-polling status marks a budget the workspace set and a scope turned 
   const allOff = await run(['connections', 'metric-polling', 'status'], { json: false });
   assert.match(
     allOff.stdout.split('\n')[0],
-    /every scope Struct found is turned off\. Turn one on with `struct connections metric-polling scope enable <cloud> <scope-id> \[region\]`\./
+    /every scope Struct found is turned off\. Turn one on with `struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections metric-polling scope enable <cloud> <scope-id> \[region\]`\./
   );
   assert.match(
     allOff.stdout,

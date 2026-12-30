@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "struct-sdk"
-version = "0.5.34"
+version = "0.5.35"
 description = "Dynamic observability SDK for Python — sends OpenTelemetry traces, logs, and metrics to Struct with auto-instrumentation and live Observations."
 readme = "PYPI.md"
 requires-python = ">=3.10"
@@ -37,7 +37,7 @@ dependencies = [
     "wrapt>=1.17.3",
     # Native capture runtime. Always installs: platforms without a native build
     # get its pure py3-none-any wheel, which reports the capability unavailable.
-    "struct-sdk-native==0.2.5",
+    "struct-sdk-native==0.2.6",
 ]
 
 [project.urls]

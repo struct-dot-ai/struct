@@ -27,6 +27,7 @@ import { callSetup } from '../api/setup.js';
 import { type Credential, resolveCredential } from '../auth/credentials.js';
 import { result, usageError } from '../cli/runtime.js';
 import { isRepository } from '../cli/validation.js';
+import { selectedCommand } from '../config/target.js';
 
 function lines(rows: string[], empty: string): string {
   return rows.length ? rows.join('\n') : empty;
@@ -55,7 +56,7 @@ export async function githubReposCommand(): Promise<void> {
     ) +
       (selected
         ? ''
-        : '\nNo default repository yet. Set one with `struct github set-repo owner/name`.')
+        : `\nNo default repository yet. Set one with \`${selectedCommand()} github set-repo owner/name\`.`)
   );
 }
 
@@ -150,7 +151,7 @@ export async function slackChannelsListCommand(options: SlackChannelsListOptions
     credential
   );
   const text = !page.connected
-    ? 'Slack is not connected. Run `struct connect slack`.'
+    ? `Slack is not connected. Run \`${selectedCommand()} connect slack\`.`
     : lines(
         page.channels.map(channelRow),
         page.synced

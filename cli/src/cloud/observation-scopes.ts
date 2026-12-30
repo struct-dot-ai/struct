@@ -6,6 +6,7 @@ import {
 import { callSetup } from '../api/setup.js';
 import { resolveCredential } from '../auth/credentials.js';
 import { CliError, confirm, plainText, result } from '../cli/runtime.js';
+import { selectedCommand } from '../config/target.js';
 import { checkId } from '../commands/observations.js';
 
 export function registerObservationScopeArchive(observations: Command, scopes: Command): void {
@@ -47,7 +48,7 @@ export function registerObservationScopeArchive(observations: Command, scopes: C
       );
       result(
         archived,
-        `Archived ${pair} (${id}). Read its history with: struct observations history ${id}\nA new successful publish reopens this scope.`
+        `Archived ${pair} (${id}). Read its history with: ${selectedCommand()} observations history ${id}\nA new successful publish reopens this scope.`
       );
     });
 }

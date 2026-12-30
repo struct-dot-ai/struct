@@ -29,6 +29,7 @@ import { callSetup } from '../api/setup.js';
 import { resolveCredential } from '../auth/credentials.js';
 import { canPrompt, CliError, info, result, usageError } from '../cli/runtime.js';
 import { promptSecret } from '../cli/secrets.js';
+import { selectedCommand } from '../config/target.js';
 
 export const BUILD_PROVIDERS = ['struct', 'cursor', 'devin', 'inspect'] as const;
 export const BUILD_TRIGGERS = ['manual', 'auto'] as const;
@@ -73,12 +74,9 @@ const KEYS: Record<
 
 /** How to supply what a refused provider selection was missing. */
 const PREREQUISITE_HINTS: Record<string, string> = {
-  cursor_api_key_required:
-    'Set CURSOR_API_KEY and run this command again, or run `struct agent jobs build keys set cursor` first.',
-  devin_api_key_required:
-    'Set DEVIN_API_KEY and run this command again, or run `struct agent jobs build keys set devin` first.',
-  inspect_api_key_required:
-    'Set INSPECT_API_KEY or run `struct agent jobs build keys set inspect` first.',
+  cursor_api_key_required: `Set CURSOR_API_KEY and run this command again, or run \`${selectedCommand()} agent jobs build keys set cursor\` first.`,
+  devin_api_key_required: `Set DEVIN_API_KEY and run this command again, or run \`${selectedCommand()} agent jobs build keys set devin\` first.`,
+  inspect_api_key_required: `Set INSPECT_API_KEY or run \`${selectedCommand()} agent jobs build keys set inspect\` first.`,
   inspect_workspace_required: 'Pass --inspect-workspace with the subdomain from your Inspect URL.',
   devin_org_id_required: 'Pass --devin-org-id org-… as well.',
 };

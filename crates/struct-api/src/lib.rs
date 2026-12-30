@@ -2,14 +2,16 @@
 //!
 //! The API serves one installation. See [`contract`] for route paths, credentials and wire
 //! formats. The handlers cover keys, monitors, notification groups, telemetry and Observations.
-//! A contract route without a handler checks the caller's key before returning `not_built_yet`.
+//! A first-release or later route without a handler checks the caller's key before returning
+//! `not_built_yet`. An `elsewhere` route returns 404 `not_available` before reading its body or
+//! signing in.
 //!
 //! Sign-in is by key ([`auth`]): one administrator key made at first start ([`auth::bootstrap`]),
 //! API keys with scopes, and signed ingest keys. Keys live behind [`store::KeyStore`].
 //!
-//! The router is built from a sign-in ([`sign_in`]), which gives each request its caller and the
-//! state ([`App`]) that serves it, and from the [`Limits`] that protect the process. One
-//! installation signs in with its own keys and has one state: [`InstallationKeys`].
+//! The router is built from a sign-in ([`sign_in`]), which gives each request to a served route
+//! its caller and the state ([`App`]) that serves it, and from the [`Limits`] that protect the
+//! process. One installation signs in with its own keys and has one state: [`InstallationKeys`].
 //!
 //! ```no_run
 //! use std::sync::Arc;

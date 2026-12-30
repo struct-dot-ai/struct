@@ -14,7 +14,7 @@ try {
     })
   );
   assert.equal(pack.name, '@struct-ai/cli');
-  assert.equal(pack.version, '7.0.0');
+  assert.equal(pack.version, '7.0.1');
   for (const { path } of pack.files) {
     assert.match(path, /^(?:LICENSE|THIRD_PARTY_NOTICES\.txt|README\.md|package\.json|dist\/.+\.js)$/);
   }
@@ -76,6 +76,7 @@ try {
       'tests/doctor.test.mjs',
       'tests/profiles.test.mjs',
       'tests/generated-clients.test.mjs',
+      'tests/observations.test.mjs',
       'tests/skill-sources.test.mjs',
     ],
     {
