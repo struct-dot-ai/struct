@@ -343,7 +343,8 @@ pub(crate) fn matched_trace_spans(
 
 /// The summary columns, then `more`, of every span of `typed`. It is bound on its own: a filter in
 /// the same text would join the catalogs the filter reads, which leaves out a span whose row there
-/// is missing.
+/// is missing. The columns include the span's name, so where an update can rename a span, one whose
+/// updates aren't all stored is left out even so.
 fn every_typed_span(typed: &TypedRead, more: &str, params: &Params) -> Result<String, Fail> {
     typed.bind(
         &format!(
@@ -357,7 +358,7 @@ fn every_typed_span(typed: &TypedRead, more: &str, params: &Params) -> Result<St
 /// `results._MATCHED`: the traces of [`every_trace_span`] with a span that matches the filter.
 pub(crate) const MATCHED: &str = " HAVING max(hit) = 1 AND min(ts) < 9223372036854775807";
 
-/// `results._every_trace_span`: every span in `span`, from both sources; for a query with a filter,
+/// `results._every_trace_span`: the spans of both sources in `span`; for a query with a filter,
 /// each with `hit`: 1 where `q` matches the span, else 0. A typed filter that reads a catalog or a
 /// span's updates only sees the spans that have theirs, so it is read apart from the spans: a row of
 /// `hit` 1 for each match, with times that change no trace's.

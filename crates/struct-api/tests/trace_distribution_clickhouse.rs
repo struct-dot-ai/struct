@@ -155,11 +155,13 @@ const TYPED_MS: i64 = 1_000;
 type Matches = (bool, fn(u64) -> bool);
 
 /// The heatmap, in 4 buckets, of the traces with a matching span in `read`. A trace's duration covers
-/// each of its spans in `read`, whichever of them match. Times are milliseconds from `zero`, and each
-/// step is labelled `shift` after its own start.
+/// each of its spans in `read`, whichever of them match, except the Observation spans of the traces
+/// that `leaves_out` picks. Times are milliseconds from `zero`, and each step is labelled `shift`
+/// after its own start.
 fn heatmap(
     zero: DateTime<Utc>,
     (otel, typed): Matches,
+    leaves_out: fn(u64) -> bool,
     read: (i64, i64),
     (step, text): (i64, &str),
     shift: i64,
@@ -167,13 +169,12 @@ fn heatmap(
     let traces: Vec<(i64, i64)> = (0..SPREAD)
         .filter_map(|n| {
             let first = n as i64 * 15 + 7 - HOUR;
-            let within: Vec<(i64, i64, bool)> = [
-                (first, first, otel),
-                (first + LATER, first + LATER + TYPED_MS, typed(n)),
-            ]
-            .into_iter()
-            .filter(|(at, ..)| read.0 < *at && *at < read.1)
-            .collect();
+            let later = (first + LATER, first + LATER + TYPED_MS, typed(n));
+            let within: Vec<(i64, i64, bool)> = [(first, first, otel)]
+                .into_iter()
+                .chain((!leaves_out(n)).then_some(later))
+                .filter(|(at, ..)| read.0 < *at && *at < read.1)
+                .collect();
             let start = within.iter().map(|s| s.0).min()?;
             let finish = within.iter().map(|s| s.1).max()?;
             let matched = within.iter().any(|s| s.2);
@@ -209,7 +210,8 @@ fn heatmap(
 /// Every trace has an OpenTelemetry span, and an Observation span `LATER` after it. Of every four
 /// Observation spans, one has no update, one has an update that is stored, one has a resource that
 /// isn't, and one has an update that isn't. A filter can't match what isn't stored, but the span
-/// still counts in its trace's duration.
+/// still counts in its trace's duration. Only where an update can rename a span is one whose update
+/// isn't stored left out, with or without a filter.
 #[tokio::test]
 #[ignore]
 async fn a_filter_chooses_traces_and_never_changes_their_durations() {
@@ -267,13 +269,12 @@ async fn a_filter_chooses_traces_and_never_changes_their_durations() {
     let mut whole_span = definition("span", "typed.key");
     whole_span["span_name"] = json!({"literal": "typed request"});
     whole_span["span_kind"] = json!("internal");
-    let encodings = Arc::new(StoredEncodings::new(
-        1,
-        vec![
-            (created, whole_span.to_string()),
-            (updated, definition("update", "outcome").to_string()),
-        ],
-    ));
+    let encodings_with = |update: &Value| {
+        let stored = [(&created, &whole_span), (&updated, update)];
+        let stored = stored.map(|(id, definition)| (id.clone(), definition.to_string()));
+        Arc::new(StoredEncodings::new(1, stored.to_vec()))
+    };
+    let encodings = encodings_with(&definition("update", "outcome"));
     // A reader whose login has `inherited` settings and that sends `fixed` ones with every read.
     let user = "struct_api_trace_distribution_reader";
     for statement in [
@@ -312,7 +313,8 @@ async fn a_filter_chooses_traces_and_never_changes_their_durations() {
     };
     let at = |ms: i64| zero + TimeDelta::milliseconds(ms);
     let end = at(3 * HOUR - 60_000);
-    let hourly = |matches: Matches| heatmap(zero, matches, (0, 3 * HOUR), (HOUR, "1h"), 0);
+    let nothing: fn(u64) -> bool = |_| false;
+    let hourly = |matches: Matches| heatmap(zero, matches, nothing, (0, 3 * HOUR), (HOUR, "1h"), 0);
 
     let every: Matches = (true, |_| true);
     let later: Matches = (false, |_| true);
@@ -337,17 +339,28 @@ async fn a_filter_chooses_traces_and_never_changes_their_durations() {
 
     // The range an hour earlier, under its own hours, and a step too narrow for the range.
     let found = answer_from(&whole, end, at(HOUR), ask(None, "1h", Some("1h"))).await;
-    let earlier = heatmap(zero, every, (0, 2 * HOUR), (HOUR, "1h"), HOUR);
+    let earlier = heatmap(zero, every, nothing, (0, 2 * HOUR), (HOUR, "1h"), HOUR);
     assert_eq!(found["result"], earlier);
     let filter = Some("resource.env = 'prod'");
     let found = answer_from(&whole, end, zero, ask(filter, "5s", None)).await;
-    let mut widened = heatmap(zero, resource, (0, 3 * HOUR), (10_000, "10s"), 0);
+    let mut widened = heatmap(zero, resource, nothing, (0, 3 * HOUR), (10_000, "10s"), 0);
     widened["requestedStep"] = json!("5s");
     assert_eq!(found["result"], widened);
     let none = ask(Some("service.name = 'none'"), "1h", None);
     let found = answer_from(&whole, end, zero, none).await;
     let empty = json!({"buckets": [], "step": "1h", "steps": []});
     assert_eq!(found["result"], empty);
+
+    // Where the update can rename a span, the span that lacks its update is in no trace's duration.
+    let mut renaming = definition("update", "outcome");
+    renaming["span_name"] = json!({"field": "outcome"});
+    let renamed = reader(false, &[]).with_encodings(encodings_with(&renaming));
+    for (filter, matches) in [(None, every), (filter, resource)] {
+        let found = answer_from(&renamed, end, zero, ask(filter, "1h", None)).await;
+        let lacks: fn(u64) -> bool = |n| n % 4 == 3;
+        let expected = heatmap(zero, matches, lacks, (0, 3 * HOUR), (HOUR, "1h"), 0);
+        assert_eq!(found["result"], expected, "renamed, {filter:?}");
+    }
 
     // A login or a reader that stops a set at its limit without an error still counts every trace.
     let stops = [("set_overflow_mode", "break")];

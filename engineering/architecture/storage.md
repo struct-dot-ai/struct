@@ -220,7 +220,8 @@ Verified by: [window_caps_clickhouse.rs](../../crates/struct-api/tests/window_ca
 A distribution that counts traces (`"count": "traces"`) measures each trace a filter matches from
 every span the trace has in the range. The filter chooses traces, never the spans that count. An
 Observation span whose resource row or whose update isn't stored can't match a filter on them, but
-its trace still lasts until it ends.
+its trace still lasts until it ends. There is one exception, with or without a filter: where an
+update can rename a span, a span whose updates aren't all stored is left out.
 
 ClickHouse can't spill a set of trace IDs to disk. Without a filter the statement holds none. With one
 it holds at most 500,000. Past that ClickHouse stops it with error 191, and a second statement groups
