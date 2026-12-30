@@ -392,6 +392,10 @@ async fn a_failed_create_leaves_what_its_description_says_and_can_be_finished() 
     let create = "create_synthetic_monitor";
     let said = description(&server, create).await;
     assert!(said.contains("can stay with no alert linked"), "{said}");
+    assert!(
+        said.contains("Correct any input the error names first"),
+        "{said}"
+    );
 
     // Which write fails after the synthetic monitor is stored, and whether it stays.
     for (fails, alerts_down, groups, status, stays) in [
@@ -425,7 +429,13 @@ async fn a_failed_create_leaves_what_its_description_says_and_can_be_finished() 
         let (answered, detail) = refused(&server, &admin, create, again).await;
         assert_eq!(answered, 409, "{case}");
         assert_eq!(detail["code"], "synthetic_monitor_name_taken", "{case}");
-        let alert = json!({"monitor_id": kept["id"], "alert": true});
+        let mut alert = json!({"monitor_id": kept["id"], "alert": true});
+        if status == 400 {
+            alert["notification_group_ids"] = definition["notification_group_ids"].clone();
+            let update = refused(&server, &admin, "update_synthetic_monitor", alert.clone());
+            assert_eq!(update.await.0, 400, "{case}");
+            alert["notification_group_ids"] = json!([]);
+        }
         let updated = done(&server, &admin, "update_synthetic_monitor", alert).await;
         let made = alerts(&server);
         assert_eq!(made.len(), 1, "{case}");
@@ -466,6 +476,58 @@ async fn an_update_whose_alert_fails_is_stored_and_the_same_call_finishes_it() {
     assert_eq!(after[0].0, before[0].0);
     assert_eq!(after[0].1, "Synthetic monitor: Checkout API");
     assert_ne!(after[0].2, before[0].2);
+}
+
+#[tokio::test]
+async fn an_update_its_alert_refuses_is_refused_again_until_its_input_is_corrected() {
+    let server = Server::with_synthetics().await;
+    let admin = server.admin.clone();
+    let (create, update) = ("create_synthetic_monitor", "update_synthetic_monitor");
+    let said = description(&server, update).await;
+    assert!(said.contains("the same call gets the same error"), "{said}");
+    let hook = json!({"type": "webhook", "config": {"url": "https://hooks.example.com/on-call"}});
+    let group = json!({"name": "On call", "destinations": [hook]});
+    let group = done(&server, &admin, "create_notification_group", group).await;
+    // Another monitor has the name that the alert of "Taken" would get.
+    let other = json!({"name": "Other", "url": SITE});
+    let other = done(&server, &admin, create, other).await["alertMonitorId"].clone();
+    let other = json!({"monitor_id": other, "name": "Synthetic monitor: Taken"});
+    done(&server, &admin, "update_monitor", other).await;
+
+    let groups = "notification_group_ids";
+    for (status, input, wrong, right) in [
+        (400, groups, json!(["no-such-group"]), json!([group["id"]])),
+        (409, "name", json!("Taken"), json!("Shop")),
+    ] {
+        let made = json!({"name": "Checkout", "url": SITE});
+        let made = done(&server, &admin, create, made).await;
+        let one = json!({"monitor_id": made["id"]});
+        let before = server.monitors.monitors();
+        let mut change = json!({"monitor_id": made["id"], "name": "Shop", "interval_seconds": 300});
+        change[input] = wrong;
+        for _ in 0..2 {
+            let (answered, detail) = refused(&server, &admin, update, change.clone()).await;
+            assert_eq!(answered, status, "{detail}");
+            let read = done(&server, &admin, "get_synthetic_monitor", one.clone()).await;
+            assert_eq!(read["name"], change["name"]);
+            assert_eq!(read["intervalSeconds"], 300);
+            assert_eq!(server.monitors.monitors(), before);
+        }
+        change[input] = right;
+        done(&server, &admin, update, change.clone()).await;
+        let after = server.monitors.monitors();
+        assert_eq!(after.len(), before.len());
+        let changed: Vec<_> = after
+            .iter()
+            .filter(|alert| !before.contains(alert))
+            .collect();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(made["alertMonitorId"], changed[0].id.as_str());
+        assert_eq!(changed[0].name, "Synthetic monitor: Shop");
+        let sent = change.get(groups).cloned().unwrap_or(json!([]));
+        assert_eq!(json!(changed[0].notification_group_ids), sent);
+        done(&server, &admin, "delete_synthetic_monitor", one).await;
+    }
 }
 
 /// An endpoint on loopback: `/ok` answers 200, and any other path never answers. How many

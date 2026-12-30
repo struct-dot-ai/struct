@@ -687,10 +687,11 @@ pub fn catalog() -> Vec<ToolDef> {
                 synthetic_monitor_name_taken. After any other error, such as one from its alert, \
                 Struct tries to delete what it stored but may not manage to, and the synthetic \
                 monitor can stay with no alert linked (alertMonitorId null): look for its name with \
-                list_synthetic_monitors. If it is there, don't create it again: call \
-                update_synthetic_monitor with alert: true and its notification_group_ids, or delete \
-                it. A header value given here reaches your model provider with the rest of this \
-                call.",
+                list_synthetic_monitors. Correct any input the error names first, such as a \
+                notification group that doesn't exist: the same input gets the same error. Then, if \
+                it is there, don't create it again: call update_synthetic_monitor with alert: true, \
+                its notification_group_ids and what you corrected, or delete it. A header value \
+                given here reaches your model provider with the rest of this call.",
             method: Method::POST,
             path: "/api/synthetic-monitors",
             query: &[],
@@ -710,10 +711,13 @@ pub fn catalog() -> Vec<ToolDef> {
                 any of them replaces all three, so send the ones to keep too. The alert's name, \
                 condition and on/off follow the synthetic monitor; alert: true creates the alert if \
                 there is none and alert: false deletes it. If the answer is an error from the alert \
-                (400, 409, 429, 500 or 503), the synthetic monitor's own change is stored: send the \
-                same change again to bring the alert in step. Refused with 409 \
-                synthetic_monitor_changed when someone else kept changing it: read it and send the \
-                change again.",
+                (400, 409, 500 or 503), the synthetic monitor's own change is stored and the alert \
+                is not in step yet. When the error names an input to correct, such as a \
+                notification group that doesn't exist (400) or an alert name another monitor has \
+                (409), the same call gets the same error: correct it, then send the change again. \
+                Send the same change again only after a temporary failure: 500, 503, or a 409 that \
+                says the alert was busy or changed. Refused with 409 synthetic_monitor_changed when \
+                someone else kept changing it: read it and send the change again.",
             method: Method::PATCH,
             path: "/api/synthetic-monitors/{monitor_id}",
             query: &[],
