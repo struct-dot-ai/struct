@@ -19,9 +19,9 @@ use struct_server::config::{self, Config};
 use struct_server::server::Running;
 use struct_server::stores::{Postgres, StartError, Stopping, Stores};
 
-/// What the stand-in collector received: each request's path and body length.
+/// What a stand-in received: each request's path, or its SQL, and its body.
 #[derive(Clone, Default)]
-pub struct Received(pub Arc<Mutex<Vec<(String, usize)>>>);
+pub struct Received(pub Arc<Mutex<Vec<(String, Bytes)>>>);
 
 impl Received {
     pub fn paths(&self) -> Vec<String> {
@@ -55,7 +55,7 @@ pub async fn collector() -> Collector {
             .0
             .lock()
             .unwrap()
-            .push((uri.path().to_string(), body.len()));
+            .push((uri.path().to_string(), body));
         tokio::time::sleep(Duration::from_millis(delay.load(Ordering::SeqCst))).await;
         ""
     }
@@ -290,7 +290,7 @@ pub fn compact_batch(count: usize) -> (Vec<u8>, String) {
 }
 
 /// A stand-in for ClickHouse's HTTP interface: answers every statement 200 with an empty body,
-/// and records each one's SQL (the `query` parameter, or the body) and its body's length.
+/// and records each one's SQL (the `query` parameter, or the body) and its body.
 pub async fn clickhouse() -> (String, Received) {
     let (url, received, _hold) = clickhouse_held(false).await;
     (url, received)
@@ -313,11 +313,13 @@ pub async fn clickhouse_held(held: bool) -> (String, Received, tokio::sync::watc
             .find_map(|pair| pair.strip_prefix("query="))
             .map(decode)
             .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-        received.0.lock().unwrap().push((sql, body.len()));
+        received.0.lock().unwrap().push((sql, body));
         ""
     }
     let app = Router::new()
         .fallback(post(take))
+        // An insert may be larger than the 2 MB axum takes by default.
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state((received.clone(), holding));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -325,8 +327,8 @@ pub async fn clickhouse_held(held: bool) -> (String, Received, tokio::sync::watc
     (format!("http://{address}"), received, hold)
 }
 
-/// An all-native batch of `count` events whose one string field holds `chars` characters, the
-/// batch numbered `sequence` in its stream: large batches, to fill ingest's queue.
+/// An all-native batch of `count` events whose one string field holds `chars` characters of four
+/// bytes each, the batch numbered `sequence` in its stream: large batches, to fill ingest's queue.
 pub fn native_batch_of(count: usize, chars: usize, sequence: u64) -> Vec<u8> {
     use struct_observation_codec::format2::{
         AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
@@ -367,7 +369,7 @@ pub fn native_batch_of(count: usize, chars: usize, sequence: u64) -> Vec<u8> {
             },
         )
         .unwrap();
-    let payload = "p".repeat(chars);
+    let payload = "\u{10000}".repeat(chars);
     for _ in 0..count {
         let fields = [FieldValue::Value(Value::Str(&payload))];
         encoder
