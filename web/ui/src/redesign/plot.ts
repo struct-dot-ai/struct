@@ -124,13 +124,15 @@ export function clickedSample(
 }
 
 /**
- * The width a chart at its own size takes without its top legend: its plot, the axes and padding
- * to its left, and its right padding. It grows to hold a legend wider than that.
+ * The width a chart at its own size takes without its top legend: its plot, the axes to its left
+ * and its right padding. It grows to hold a legend wider than that. The left padding is left out,
+ * as it is from where Vega says a legend ends.
  */
 export function chartOwnWidth(view: PlotView): number {
   const padding = view.padding();
-  const { left, width } = plotBounds(view);
-  return left + width + (typeof padding === 'number' ? padding : (padding.right ?? 0));
+  return (
+    view.origin()[0] + view.width() + (typeof padding === 'number' ? padding : (padding.right ?? 0))
+  );
 }
 
 /** A key for a spec's content: the same for equal specs, whatever their key order. */

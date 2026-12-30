@@ -230,9 +230,9 @@ describe('a chart in its column', () => {
       height: 160,
     };
     const drawPlot = vi.spyOn(drawing, 'drawPlot');
-    const drawn = await drawnIn(360, spec);
-    expect(drawn).toMatchObject({ plotWidth: 260, plotHeight: 160 });
-    expect(drawn.width).toBeLessThan(360);
+    // As wide as without its legends, 318 px.
+    const drawn = await drawnIn(320, spec);
+    expect(drawn).toMatchObject({ width: 318, plotWidth: 260, plotHeight: 160 });
     expect(drawPlot).toHaveBeenCalledTimes(2);
     cleanup();
     expect(await drawnIn(900, spec)).toEqual(drawn);
