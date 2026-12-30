@@ -283,7 +283,7 @@ mod tests {
         for (panel, example) in [("BarsPanel", "bars"), ("ChartPanel", "chart")] {
             let limit = &schema["$defs"][panel]["properties"]["max_series"];
             let said = limit["description"].as_str().unwrap();
-            assert!(said.contains("only when"), "{panel}: {said}");
+            assert!(said.starts_with("Most named") && said.contains("only when"));
             let query = &schema["x-rollups"]["examples"][example]["queries"][0];
             assert!(query["aggregation"] == "count()" || query["limit"] == limit["default"]);
         }
