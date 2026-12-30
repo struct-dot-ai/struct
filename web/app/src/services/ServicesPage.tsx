@@ -19,13 +19,20 @@ import {
 } from 'struct-web-ui/services';
 import { serviceExploreLink } from 'struct-web-ui/explore';
 import { RangeChart } from './RangeChart';
-import { useInventory, useServiceMonitors, useServiceRead, useSentMetrics } from './reads';
+import {
+  useInventory,
+  useServiceMonitors,
+  useServiceRead,
+  useServiceSignals,
+  useSentMetrics,
+} from './reads';
 
 const source: ServiceSource = {
   copyText,
   monitorLink: monitorHref,
   useRead: useServiceRead,
   useInventory,
+  useSignals: useServiceSignals,
   useMonitors: useServiceMonitors,
   useSentMetrics,
   RangeChart,

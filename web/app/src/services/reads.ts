@@ -1,18 +1,22 @@
-import { useMemo } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  inventoryDocument,
-  isTruncated,
   monitorsByService,
-  readTable,
   type OpenFiringSource,
   type QueryDocument,
   type ServiceMonitorSource,
 } from 'struct-web-ui';
 import { readCatalog } from 'struct-web-ui/services/catalog';
 import { refusedAsAbsent } from 'struct-web-ui/services/documents';
-import { ExploreRejected } from 'struct-web-ui/services';
+import {
+  ExploreRejected,
+  INVENTORY_LOOKBACK_SECONDS,
+  readServiceArrivals,
+  signalsWindowFor,
+  type ServiceSignalsRead,
+} from 'struct-web-ui/services';
 import { readOpenFirings } from 'struct-web-ui/monitors';
+import type { TimeRangeControl } from 'struct-web-ui/redesign/useTimeRange';
 import { apiRequest, withParams } from '../api';
 import { useSession } from '../session';
 
@@ -62,21 +66,60 @@ export function useServiceRead(
   });
 }
 
-/**
- * Every service that sent spans over the last 7 days, busiest first. `truncated` when there were
- * more than one read returns.
- */
-export function useInventory(enabled = true) {
-  const document = useMemo(() => inventoryDocument(), []);
-  const read = useServiceRead(document, enabled);
-  const names = useMemo(
-    () =>
-      readTable(read.data?.result).flatMap((row) =>
-        row.group['service.name'] ? [row.group['service.name']] : []
+/** Query key for `GET /api/telemetry/services` reads, shared by inventory, signals and search. */
+export function servicesInventoryQueryKey(sinceSeconds = INVENTORY_LOOKBACK_SECONDS) {
+  return ['services-inventory', sinceSeconds] as const;
+}
+
+function useTelemetryServices(sinceSeconds: number, enabled = true) {
+  const { csrf } = useSession();
+  const read = useQuery({
+    queryKey: servicesInventoryQueryKey(sinceSeconds),
+    enabled,
+    queryFn: ({ signal }) =>
+      apiRequest<unknown>(
+        csrf,
+        withParams('/telemetry/services', { since_seconds: sinceSeconds }),
+        {
+          signal,
+        }
       ),
-    [read.data]
-  );
-  return { read, names, truncated: isTruncated(read.data?.result) };
+  });
+  const parsed = useMemo(() => readServiceArrivals(read.data), [read.data]);
+  return { read, ...parsed };
+}
+
+/** Up to the first 1,000 service names alphabetically across traces, logs and metrics (last 7d). */
+export function useInventory(enabled = true) {
+  const { read, names, truncated } = useTelemetryServices(INVENTORY_LOOKBACK_SECONDS, enabled);
+  return { read, names, truncated };
+}
+
+/** Per-service signal record counts for the selected relative range (1m–30d) or 7d fallback. */
+export function useServiceSignals(time: TimeRangeControl): ServiceSignalsRead {
+  const client = useQueryClient();
+  const window = useMemo(() => signalsWindowFor(time.state), [time.state]);
+  const previous = useRef({ now: time.now, sinceSeconds: window.sinceSeconds });
+  useEffect(() => {
+    const prev = previous.current;
+    previous.current = { now: time.now, sinceSeconds: window.sinceSeconds };
+    const key = servicesInventoryQueryKey(window.sinceSeconds);
+    if (
+      prev.now !== time.now &&
+      prev.sinceSeconds === window.sinceSeconds &&
+      client.getQueryState(key)?.fetchStatus !== 'fetching'
+    ) {
+      void client.refetchQueries({ queryKey: key, stale: true, type: 'active' });
+    }
+  }, [client, time.now, window.sinceSeconds]);
+  const { read, byService, truncated } = useTelemetryServices(window.sinceSeconds, true);
+  return {
+    read,
+    byService,
+    window,
+    truncated,
+    sharesInventory: window.sinceSeconds === INVENTORY_LOOKBACK_SECONDS,
+  };
 }
 
 type OpenFiring = OpenFiringSource & { id: string };
