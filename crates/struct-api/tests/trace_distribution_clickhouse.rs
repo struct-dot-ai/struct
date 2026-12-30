@@ -156,8 +156,8 @@ type Matches = (bool, fn(u64) -> bool);
 
 /// The heatmap, in 4 buckets, of the traces with a matching span in `read`. A trace's duration covers
 /// each of its spans in `read`, whichever of them match, except the Observation spans of the traces
-/// that `leaves_out` picks. Times are milliseconds from `zero`, and each step is labelled `shift`
-/// after its own start.
+/// that `leaves_out` picks. Such a span can still match, and its trace counts if it has another span
+/// there. Times are milliseconds from `zero`, and each step is labelled `shift` after its own start.
 fn heatmap(
     zero: DateTime<Utc>,
     (otel, typed): Matches,
@@ -170,14 +170,12 @@ fn heatmap(
         .filter_map(|n| {
             let first = n as i64 * 15 + 7 - HOUR;
             let later = (first + LATER, first + LATER + TYPED_MS, typed(n));
-            let within: Vec<(i64, i64, bool)> = [(first, first, otel)]
-                .into_iter()
-                .chain((!leaves_out(n)).then_some(later))
-                .filter(|(at, ..)| read.0 < *at && *at < read.1)
-                .collect();
+            let mut within = vec![(first, first, otel), later];
+            within.retain(|(at, ..)| read.0 < *at && *at < read.1);
+            let matched = within.iter().any(|s| s.2);
+            within.retain(|s| *s != later || !leaves_out(n));
             let start = within.iter().map(|s| s.0).min()?;
             let finish = within.iter().map(|s| s.1).max()?;
-            let matched = within.iter().any(|s| s.2);
             matched.then_some((start, finish - start))
         })
         .collect();
@@ -211,7 +209,8 @@ fn heatmap(
 /// Observation spans, one has no update, one has an update that is stored, one has a resource that
 /// isn't, and one has an update that isn't. A filter can't match what isn't stored, but the span
 /// still counts in its trace's duration. Only where an update can rename a span is one whose update
-/// isn't stored left out, with or without a filter.
+/// isn't stored left out, with or without a filter. Its trace still counts where that span alone
+/// matches.
 #[tokio::test]
 #[ignore]
 async fn a_filter_chooses_traces_and_never_changes_their_durations() {
@@ -355,11 +354,22 @@ async fn a_filter_chooses_traces_and_never_changes_their_durations() {
     let mut renaming = definition("update", "outcome");
     renaming["span_name"] = json!({"field": "outcome"});
     let renamed = reader(false, &[]).with_encodings(encodings_with(&renaming));
-    for (filter, matches) in [(None, every), (filter, resource)] {
+    let typed = Some("service.name = 'typed'");
+    // The last filter matches few enough traces to hold in 2 hours, and more in 3.
+    for (filter, matches, hours) in [
+        (None, every, 3),
+        (filter, resource, 3),
+        (typed, later, 2),
+        (typed, later, 3),
+    ] {
+        let end = at(hours * HOUR - 60_000);
         let found = answer_from(&renamed, end, zero, ask(filter, "1h", None)).await;
         let lacks: fn(u64) -> bool = |n| n % 4 == 3;
-        let expected = heatmap(zero, matches, lacks, (0, 3 * HOUR), (HOUR, "1h"), 0);
-        assert_eq!(found["result"], expected, "renamed, {filter:?}");
+        let expected = heatmap(zero, matches, lacks, (0, hours * HOUR), (HOUR, "1h"), 0);
+        assert_eq!(
+            found["result"], expected,
+            "renamed, {filter:?}, {hours} hours"
+        );
     }
 
     // A login or a reader that stops a set at its limit without an error still counts every trace.

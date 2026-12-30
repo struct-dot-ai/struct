@@ -360,8 +360,9 @@ pub(crate) const MATCHED: &str = " HAVING max(hit) = 1 AND min(ts) < 92233720368
 
 /// `results._every_trace_span`: the spans of both sources in `span`; for a query with a filter,
 /// each with `hit`: 1 where `q` matches the span, else 0. A typed filter that reads a catalog or a
-/// span's updates only sees the spans that have theirs, so it is read apart from the spans: a row of
-/// `hit` 1 for each match, with times that change no trace's.
+/// span's updates only sees the spans that have theirs, and where an update can rename a span the
+/// spans leave out one that lacks its updates, which can still match. Then the filter is read apart
+/// from the spans: a row of `hit` 1 for each match, with times that change no trace's.
 pub(crate) fn every_trace_span(
     runner: &Runner,
     q: &Query,
@@ -393,7 +394,10 @@ pub(crate) fn every_trace_span(
             let unsent = Params::new();
             let asked = matches(Some(&matching), &unsent)?;
             matching.bind(&asked, &unsent)?;
-            if matching.merges(&asked) || !matching.catalogs_joined().is_empty() {
+            let leaves_out = matching.merges(&asked)
+                || typed.merges(SUMMARY_COLUMNS)
+                || !matching.catalogs_joined().is_empty();
+            if q.filter.is_some() && leaves_out {
                 let sql = format!(
                     " UNION ALL SELECT TraceId AS trace, toInt64({}) AS ts, toInt64({}) AS finish, \
                      0 AS root, '' AS name, '' AS service, 0 AS failed, 1 AS hit FROM {} WHERE {}",
