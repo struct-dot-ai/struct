@@ -243,12 +243,16 @@ fn listed_map(map: &str, hidden: Option<&str>) -> String {
 }
 
 /// The values `map[key]` reads for each of `mapKeys(map)`, in their order: the map's values,
-/// unless a key repeats, when each repeat reads its key's first value. Looking each key up in the
-/// map copies the map once per key, so a row of 100 keys takes 100 copies of it: only a row with a
-/// repeated key is read that way.
+/// unless a key repeats, when each repeat reads its key's first value. Looking a key up copies the
+/// whole map, once for each key of the row. So a row with a repeated key sorts its pairs instead,
+/// the repeats of a key together in their order; each repeat takes the value before it, and the
+/// values go back to their places. Only such a row is read that way.
 fn key_values(map: &str) -> String {
+    let (keys, values) = (format!("mapKeys({map})"), format!("mapValues({map})"));
     format!(
-        "if(arrayUniq(mapKeys({map})) = length(mapKeys({map})), mapValues({map}), arrayMap(x -> {map}[x], mapKeys({map})))"
+        "if(arrayUniq({keys}) = length({keys}), {values}, arrayMap(pairs -> \
+         arraySort((value, place) -> place, arrayFill(pair -> pair.2 = 1, pairs).4, pairs.3), \
+         [arraySort(arrayZip({keys}, arrayEnumerateUniq({keys}), arrayEnumerate({keys}), {values}))])[1])"
     )
 }
 
