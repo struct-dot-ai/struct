@@ -60,9 +60,21 @@ the gap before, so one process scrapes an endpoint in a minute; a scrape's resul
 when no later one is.
 
 `PgDeploymentStore` (`src/deployments.rs`, feature `api`) is `struct-api`'s `DeploymentStore` over
-`deployments`. A repeated `external_id` of one source answers the row first recorded, also when the
-calls arrive at once. A deployment recorded without the commit it replaced gets the last successful
-one's. `struct-server` doesn't use it yet.
+`deployments`. `struct-server` doesn't use it yet.
+
+- **A repeat:** a repeated `external_id` of one source answers the row first recorded, whatever else
+  the repeat says, also when the calls arrive at once. Only a new key's fields are checked.
+- **The commit replaced:** a deployment recorded without it gets the commit of the last successful one
+  of its repository to its environment before it, whichever `source` recorded that one. The hosted
+  API looks only among those recorded through its own API (`custom`).
+- **Repository names** are kept as sent and compared by `owner_key` and `name_key`, in which the server
+  writes each letter in lowercase as Unicode maps it alone (`struct-api`'s `name_key`). So `Équipe`
+  and `équipe` are one name, `I` is `i` and never the Turkish `ı`, and the database's locale changes
+  nothing. A row written by hand has to hold the same keys.
+- **An id** is kept in lowercase and found in any letter case.
+- **Waiting:** a statement ends after two seconds (`statement_timeout`, in its transaction only). So a
+  call that is cancelled while it waits for a lock gives its connection back within two seconds of
+  starting to wait, and keeps nothing.
 
 `PgEvaluationStore` (`src/evaluations.rs`) is `struct-api`'s `EvaluationStore`: the latest-evaluation
 read over `monitors` and `monitor_evaluation_outcomes`. A read is one read-only, repeatable-read
@@ -190,8 +202,10 @@ changes and deletes answers call for call as `struct-api`'s in-memory store does
 once into the last place keep exactly one, and the document is kept as written.
 
 `tests/deployments_postgres.rs` runs `PgDeploymentStore` the same way: one scenario of records, lists
-and range lookups answers as written down, call for call, on PostgreSQL and on `struct-api`'s
-in-memory store, and eight calls at once with one key keep one row that all of them answer.
+and range lookups answers as written down, call for call, on `struct-api`'s in-memory store and on
+databases with the server's default locale, the C locale and a Turkish one. Calls at once with one
+key keep one row that all of them answer, also a call whose other fields can't be stored, and a pool
+of one connection works again within two seconds of a call cancelled while it waited.
 
 `tests/dashboards_postgres.rs` runs `PgDashboardStore` the same way, through the router: each of
 the 15 dashboard routes reads and writes its rows, a retried create keeps one dashboard, six

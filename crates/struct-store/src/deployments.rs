@@ -3,22 +3,30 @@
 //!
 //! - **PgBouncer.** Every statement is unnamed and runs inside an explicit transaction, one per
 //!   method.
-//! - **A repeat.** The table's own unique constraint decides which of several calls with one key is
-//!   kept, so calls at once keep one row and every one of them answers it.
+//! - **A repeat.** Calls with one key take turns under a transaction-level advisory lock, and each
+//!   looks for the key before it inserts. So calls at once keep one row that every one of them answers,
+//!   and what a repeat says otherwise is never checked. The table's unique constraint stands behind it.
 //! - **The commit replaced.** The insert itself reads it, unless the caller gave one.
-//! - **Names.** PostgreSQL lowercases both sides of a comparison, so a name always finds itself
-//!   whatever the database's locale does with its letters.
+//! - **Names.** The server writes and asks for each name's [`name_key`], so PostgreSQL compares plain
+//!   text and its locale changes nothing.
+//! - **Waiting.** PostgreSQL ends a statement after [`STATEMENT_LIMIT`]. A call dropped while it waits
+//!   for a lock gives its connection back by then, and its transaction is rolled back.
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgRow};
 use sqlx::{Postgres, Row, Transaction};
-use struct_api::store::deployments::{DeploymentQuery, DeploymentRecord, DeploymentStore, SUCCESS};
+use struct_api::store::deployments::{
+    name_key, DeploymentQuery, DeploymentRecord, DeploymentStore, SUCCESS,
+};
 use struct_api::store::StoreError;
 
 use crate::Schema;
 
 const COLUMNS: &str = "id, source, external_id, repository_owner, repository_name, environment, \
                        sha, previous_sha, status, deployed_at, created_at";
+
+/// How long one statement may take, waiting for a lock included.
+const STATEMENT_LIMIT: &str = "2s";
 
 /// `struct-api`'s deployment store, on one pool and one schema.
 #[derive(Clone)]
@@ -37,7 +45,14 @@ impl PgDeploymentStore {
     }
 
     async fn begin(&self) -> Result<Transaction<'static, Postgres>, StoreError> {
-        self.pool.begin().await.map_err(failed)
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .persistent(false)
+            .bind(STATEMENT_LIMIT)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        Ok(tx)
     }
 }
 
@@ -66,17 +81,41 @@ impl DeploymentStore for PgDeploymentStore {
     async fn record(&self, deployment: DeploymentRecord) -> Result<DeploymentRecord, StoreError> {
         let table = self.table();
         let mut tx = self.begin().await?;
-        let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {table} ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, ( \
-                 SELECT sha FROM {table} \
-                 WHERE lower(repository_owner) = lower($4) AND lower(repository_name) = lower($5) \
-                   AND environment = $6 AND source = $2 AND status = $12 AND deployed_at < $10 \
-                 ORDER BY deployed_at DESC, created_at DESC, id DESC LIMIT 1 \
-             )), $9, $10, $11) \
-             ON CONFLICT (source, external_id) DO NOTHING RETURNING {COLUMNS}"
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .persistent(false)
+            .bind(format!(
+                "deployments:{}:{}:{}",
+                self.schema.name(),
+                deployment.source,
+                deployment.external_id
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        let first = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM {table} WHERE source = $1 AND external_id = $2"
         )))
         .persistent(false)
-        .bind(&deployment.id)
+        .bind(&deployment.source)
+        .bind(&deployment.external_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if let Some(first) = first {
+            tx.commit().await.map_err(failed)?;
+            return record(&first);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} ({COLUMNS}, owner_key, name_key) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, ( \
+                 SELECT sha FROM {table} \
+                 WHERE owner_key = $13 AND name_key = $14 AND environment = $6 \
+                   AND status = $12 AND deployed_at < $10 \
+                 ORDER BY deployed_at DESC, created_at DESC, id DESC LIMIT 1 \
+             )), $9, $10, $11, $13, $14) RETURNING {COLUMNS}"
+        )))
+        .persistent(false)
+        .bind(deployment.id.to_ascii_lowercase())
         .bind(&deployment.source)
         .bind(&deployment.external_id)
         .bind(&deployment.repository_owner)
@@ -88,21 +127,11 @@ impl DeploymentStore for PgDeploymentStore {
         .bind(deployment.deployed_at)
         .bind(deployment.created_at)
         .bind(SUCCESS)
-        .fetch_optional(&mut *tx)
+        .bind(name_key(&deployment.repository_owner))
+        .bind(name_key(&deployment.repository_name))
+        .fetch_one(&mut *tx)
         .await
         .map_err(failed)?;
-        let row = match inserted {
-            Some(row) => row,
-            None => sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {COLUMNS} FROM {table} WHERE source = $1 AND external_id = $2"
-            )))
-            .persistent(false)
-            .bind(&deployment.source)
-            .bind(&deployment.external_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(failed)?,
-        };
         let kept = record(&row)?;
         tx.commit().await.map_err(failed)?;
         Ok(kept)
@@ -115,7 +144,7 @@ impl DeploymentStore for PgDeploymentStore {
             self.table()
         )))
         .persistent(false)
-        .bind(id)
+        .bind(id.to_ascii_lowercase())
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
@@ -124,15 +153,12 @@ impl DeploymentStore for PgDeploymentStore {
     }
 
     async fn list(&self, query: &DeploymentQuery) -> Result<Vec<DeploymentRecord>, StoreError> {
-        let (owner, name) = match &query.repository {
-            Some((owner, name)) => (Some(owner), Some(name)),
-            None => (None, None),
-        };
+        let repository = query.repository.as_ref();
         let mut tx = self.begin().await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM {} \
-             WHERE ($1::text IS NULL OR lower(repository_owner) = lower($1)) \
-               AND ($2::text IS NULL OR lower(repository_name) = lower($2)) \
+             WHERE ($1::text IS NULL OR owner_key = $1) \
+               AND ($2::text IS NULL OR name_key = $2) \
                AND ($3::text IS NULL OR environment = $3) \
                AND ($4::text IS NULL OR status = $4) \
                AND ($5::timestamptz IS NULL OR deployed_at >= $5) \
@@ -141,8 +167,8 @@ impl DeploymentStore for PgDeploymentStore {
             self.table()
         )))
         .persistent(false)
-        .bind(owner)
-        .bind(name)
+        .bind(repository.map(|(owner, _)| name_key(owner)))
+        .bind(repository.map(|(_, name)| name_key(name)))
         .bind(&query.environment)
         .bind(&query.status)
         .bind(query.since)

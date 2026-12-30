@@ -7,10 +7,10 @@
 //! - A source's `external_id` names one deployment. Recording it again keeps nothing and answers the
 //!   deployment first recorded, whatever the repeat says.
 //! - A deployment recorded without the commit it replaced gets the commit of the last successful one
-//!   before it, of its repository to its environment.
+//!   before it, of its repository to its environment, whichever source recorded that one.
 //!
-//! A repository's owner and name are kept as given and compared ignoring case; an environment is
-//! compared exactly.
+//! A repository's owner and name are kept as given and compared by their [`name_key`], ignoring case;
+//! an environment is compared exactly. An id is kept in lowercase and found in any letter case.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -24,6 +24,13 @@ use crate::store::StoreError;
 pub const CUSTOM: &str = "custom";
 /// The `status` of a deployment that reached its environment.
 pub const SUCCESS: &str = "success";
+
+/// What a repository owner or name is compared by: each of its letters in lowercase, as Unicode maps
+/// it alone. Every store uses this one, so `Équipe` and `équipe` are one name, `I` is `i` and never the
+/// Turkish `ı`, and no database's locale has a say.
+pub fn name_key(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
 
 /// One deployment, as stored.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +61,7 @@ pub struct DeploymentQuery {
     pub status: Option<String>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
+    /// How many to read at most; a query that sets none reads none.
     pub limit: u32,
     pub offset: u64,
 }
@@ -62,11 +70,12 @@ pub struct DeploymentQuery {
 #[async_trait]
 pub trait DeploymentStore: Send + Sync {
     /// Keep `deployment`, or find the one its source and `external_id` already name. Answers the one
-    /// kept. Without a `previous_sha` it gets the `sha` of its source's last successful deployment of
-    /// its repository to its environment before its `deployed_at`.
+    /// kept. Without a `previous_sha` it gets the `sha` of the last successful deployment of its
+    /// repository to its environment before its `deployed_at`. Only a new one is checked: an unknown
+    /// source or status, a field that is too long or an id already used is an error.
     async fn record(&self, deployment: DeploymentRecord) -> Result<DeploymentRecord, StoreError>;
 
-    /// A deployment by its id.
+    /// A deployment by its id, in any letter case.
     async fn get(&self, id: &str) -> Result<Option<DeploymentRecord>, StoreError>;
 
     /// The deployments `query` finds, newest first; those of one time by id, last first.
@@ -80,7 +89,7 @@ pub trait DeploymentStore: Send + Sync {
         asked: &DeploymentRef,
     ) -> Result<Option<DeploymentRecord>, StoreError> {
         if let Some(id) = &asked.id {
-            return self.get(&id.to_lowercase()).await;
+            return self.get(id).await;
         }
         let repository = asked.repository.as_deref().and_then(|r| r.split_once('/'));
         let (Some((owner, name)), Some(environment)) = (repository, &asked.environment) else {
@@ -120,8 +129,26 @@ impl MemoryDeployments {
 }
 
 fn is_of(row: &DeploymentRecord, owner: &str, name: &str) -> bool {
-    row.repository_owner.to_lowercase() == owner.to_lowercase()
-        && row.repository_name.to_lowercase() == name.to_lowercase()
+    name_key(&row.repository_owner) == name_key(owner)
+        && name_key(&row.repository_name) == name_key(name)
+}
+
+/// Whether the `deployments` table takes a new row: its checks and its columns' lengths.
+fn is_storable(row: &DeploymentRecord) -> bool {
+    let lengths = [
+        (&row.id, 36),
+        (&row.external_id, 255),
+        (&row.repository_owner, 255),
+        (&row.repository_name, 255),
+        (&row.environment, 255),
+        (&row.sha, 64),
+        (row.previous_sha.as_ref().unwrap_or(&row.sha), 64),
+    ];
+    ["github", CUSTOM].contains(&row.source.as_str())
+        && [SUCCESS, "failure", "error"].contains(&row.status.as_str())
+        && lengths
+            .iter()
+            .all(|(text, most)| text.chars().count() <= *most)
 }
 
 #[async_trait]
@@ -136,16 +163,16 @@ impl DeploymentStore for MemoryDeployments {
         }) {
             return Ok(kept.clone());
         }
+        deployment.id.make_ascii_lowercase();
+        if !is_storable(&deployment) || rows.iter().any(|row| row.id == deployment.id) {
+            return Err(StoreError("this deployment can't be stored".into()));
+        }
         if deployment.previous_sha.is_none() {
+            let (owner, name) = (&deployment.repository_owner, &deployment.repository_name);
             deployment.previous_sha = rows
                 .iter()
                 .filter(|row| {
-                    row.source == deployment.source
-                        && is_of(
-                            row,
-                            &deployment.repository_owner,
-                            &deployment.repository_name,
-                        )
+                    is_of(row, owner, name)
                         && row.environment == deployment.environment
                         && row.status == SUCCESS
                         && row.deployed_at < deployment.deployed_at
@@ -158,26 +185,21 @@ impl DeploymentStore for MemoryDeployments {
     }
 
     async fn get(&self, id: &str) -> Result<Option<DeploymentRecord>, StoreError> {
+        let id = id.to_ascii_lowercase();
         Ok(self.rows().iter().find(|row| row.id == id).cloned())
     }
 
     async fn list(&self, query: &DeploymentQuery) -> Result<Vec<DeploymentRecord>, StoreError> {
+        let wanted =
+            |asked: &Option<String>, value: &str| asked.as_ref().is_none_or(|a| a == value);
+        let repository = query.repository.as_ref();
         let mut found: Vec<DeploymentRecord> = self
             .rows()
             .iter()
             .filter(|row| {
-                query
-                    .repository
-                    .as_ref()
-                    .is_none_or(|(owner, name)| is_of(row, owner, name))
-                    && query
-                        .environment
-                        .as_ref()
-                        .is_none_or(|environment| row.environment == *environment)
-                    && query
-                        .status
-                        .as_ref()
-                        .is_none_or(|status| row.status == *status)
+                repository.is_none_or(|(owner, name)| is_of(row, owner, name))
+                    && wanted(&query.environment, &row.environment)
+                    && wanted(&query.status, &row.status)
                     && query.since.is_none_or(|since| row.deployed_at >= since)
                     && query.until.is_none_or(|until| row.deployed_at <= until)
             })
@@ -219,13 +241,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_name_is_compared_letter_by_letter_in_lowercase_in_no_language() {
+        for (name, key) in [
+            ("Équipe-I", "équipe-i"),
+            ("équipe-i", "équipe-i"),
+            ("ı", "ı"),
+            ("İ", "i\u{307}"),
+            ("ΟΔΟΣ", "οδοσ"),
+        ] {
+            assert_eq!(name_key(name), key);
+        }
+    }
+
     #[tokio::test]
     async fn a_range_finds_a_deployment_by_id_or_the_nth_most_recent_successful_one() {
         let store = MemoryDeployments::new();
         for (id, sha, status, minute) in [
             ("a1", "aaaaaaa", SUCCESS, 0),
             ("b2", "bbbbbbb", SUCCESS, 10),
-            ("c3", "ccccccc", "failure", 20),
+            ("C3", "ccccccc", "failure", 20),
         ] {
             store
                 .record(deployment(id, sha, status, minute))
@@ -246,6 +281,7 @@ mod tests {
         };
         for (asked, expected) in [
             (by_id("C3"), Some("c3")),
+            (by_id("c3"), Some("c3")),
             (by_id("d4"), None),
             (latest("acme/checkout", "production", None), Some("b2")),
             (latest("ACME/checkout", "production", Some(2)), Some("a1")),
