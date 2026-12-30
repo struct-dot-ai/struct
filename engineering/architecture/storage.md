@@ -227,7 +227,7 @@ ClickHouse can't spill a set of trace IDs to disk. Without a filter the statemen
 it holds at most 500,000. Past that ClickHouse stops it with error 191, and a second statement groups
 every trace in the range and keeps those with a matching span. It reads Observation spans twice when
 the filter needs a catalog table or a span's updates. Any other error is the answer, with no second
-statement.
+statement, except error 395 below.
 
 Both statements spill their grouping to disk from 200 MB, in blocks of 64 KiB, and run on two
 threads, so that a small server keeps CPU time for its other reads. They group by a nullable key,
