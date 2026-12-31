@@ -389,7 +389,8 @@ Slack app's signing secret (see [Muting an alert card from Slack](#muting-an-ale
   `since 2:43 AM · limit 5 · last 1 min`; once the value is back from its worst, the line starts
   with the value now, such as `now 12 · since 2:43 AM · …`. Then the `note`, on a line of its own.
   A metric's value is shown in the unit the metric was sent with, such as `7.52 GB` for a metric in
-  bytes, unless the monitor names a unit itself. A value sent with the unit `1` is shown as a
+  bytes, unless the monitor names a unit itself. A rate is shown in that unit per second, such as
+  `2 MB/s`, and a count of samples as the plain number. A value sent with the unit `1` is shown as a
   percentage only when the metric's name ends in `utilization` or `ratio`; otherwise it stays the
   plain number, because counts are often sent with `1` too. When Struct can't read that unit within
   2 seconds, the card goes out with the plain number.
