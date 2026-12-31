@@ -363,6 +363,20 @@ pub fn footprint(body: u64) -> Option<u64> {
     align_up(HEADER.checked_add(body)?, ALIGN)
 }
 
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WakePoint {
+    Parking,
+    BeforeClear,
+    Cleared,
+    BeforeArm,
+    Armed,
+    RecheckedDue,
+    Waiting,
+    Kick { already_pending: bool },
+    Notified,
+}
+
 pub struct Ring {
     map: Mapping,
     /// Moved by the one producer, under the interpreter lock.
@@ -404,6 +418,8 @@ pub struct Ring {
     stop: AtomicBool,
     keeper: Mutex<Option<JoinHandle<()>>>,
     keeper_thread: std::sync::OnceLock<Thread>,
+    #[cfg(feature = "test-support")]
+    wake_probe: std::sync::OnceLock<Box<dyn Fn(WakePoint) + Send + Sync>>,
     /// Keeper bookkeeping exported in stats: segments faulted in and released, loop faults.
     faulted: AtomicUsize,
     released: AtomicUsize,
@@ -441,6 +457,8 @@ impl Ring {
             stop: AtomicBool::new(false),
             keeper: Mutex::new(None),
             keeper_thread: std::sync::OnceLock::new(),
+            #[cfg(feature = "test-support")]
+            wake_probe: std::sync::OnceLock::new(),
             faulted: AtomicUsize::new(0),
             released: AtomicUsize::new(0),
             keeper_faults: AtomicUsize::new(0),
@@ -595,6 +613,18 @@ impl Ring {
         self.kick();
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn probe_without_timed_polls(&self, probe: impl Fn(WakePoint) + Send + Sync + 'static) {
+        let _ = self.wake_probe.set(Box::new(probe));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn probe(&self, point: WakePoint) {
+        if let Some(probe) = self.wake_probe.get() {
+            probe(point);
+        }
+    }
+
     /// Wakes a sender waiting in the batcher, for work that is not in the ring: a handed-over
     /// metric set. Never called by a capture.
     pub fn notify_reader(&self) {
@@ -617,6 +647,10 @@ impl Ring {
 
     #[cfg(not(target_family = "wasm"))]
     fn kick(&self) {
+        #[cfg(feature = "test-support")]
+        self.probe(WakePoint::Kick {
+            already_pending: self.kicked.load(Ordering::Relaxed),
+        });
         if !self.kicked.swap(true, Ordering::AcqRel) {
             if let Some(thread) = self.keeper_thread.get() {
                 thread.unpark();
@@ -937,6 +971,8 @@ impl Ring {
         {
             // Acquire every coalesced kick before checking the marks. A later kick wakes the next run.
             self.kicked.swap(false, Ordering::AcqRel);
+            #[cfg(feature = "test-support")]
+            self.probe(WakePoint::Cleared);
             let outcome = crate::guard::contain(|| {
                 let now = Instant::now();
                 let demand = self.demand();
@@ -974,6 +1010,18 @@ impl Ring {
                 self.keeper_faults.fetch_add(1, Ordering::Relaxed);
                 POLL_MAX
             });
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = self.wake_probe.get() {
+                probe(WakePoint::Parking);
+                loop {
+                    std::thread::park();
+                    if self.stop.load(Ordering::Acquire) || self.kicked.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                probe(WakePoint::BeforeClear);
+                continue;
+            }
             std::thread::park_timeout(poll);
         }
     }
