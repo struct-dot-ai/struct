@@ -836,6 +836,9 @@ pub mod logs {
     }
 
     impl Capture {
+        /// This thread's log lines while the guard lives. tracing keeps for the whole process whether
+        /// a line is wanted, and may ask only the first thread to reach it. So a test that logs a line
+        /// another test looks for listens too; otherwise the other test could miss that line.
         pub fn install() -> (Self, tracing::subscriber::DefaultGuard) {
             let capture = Self::default();
             let subscriber = tracing_subscriber::registry().with(capture.clone());

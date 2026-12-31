@@ -73,9 +73,35 @@ Verified by: [test_provider_detection.py](../../sdks/python/tests/test_provider_
 Prefer the enclosing manual agent, then LangChain, then direct provider instrumentation. Attach
 children to the existing owner so a single invocation yields one span at each level.
 
-See the test `test_struct_agent_wrap_yields_single_invoke_agent`.
+A LangChain chat model's span covers the provider requests the model makes. A request the
+application makes itself has its own span: from a callback, between the pieces of a streamed answer
+or after the call. The call stack tells the two apart. It doesn't show who started a task or thread.
+On one that inherited the LangChain call's context, a request with no LangChain code on its stack
+counts as the model's until that call ends. Without that context, it is the application's. LangChain
+runs an async call's callbacks in tasks of their own, unless they set `run_inline`. Requests from
+those tasks, and from what they start, are the application's too.
+
+An async call to a text-only model can also have a provider span, the only one with its tokens.
+Other LangChain calls in the same context can hide it: one that is still open, an async one that has
+ended, or several that were made at once, such as the prompts of one `generate()`.
+
+Two kinds of custom model are exceptions. Some of their requests have spans of their own, and tokens
+can count twice:
+
+- A model that sends from a background task it keeps between calls, once the call that started the
+  task has ended.
+- A model that makes several requests for one streamed answer, when the application reads the pieces
+  in separate contexts, such as on different threads, or finishes the answer after a span of its own
+  that was open at the start has ended.
+
+See the tests `test_struct_agent_wrap_yields_single_invoke_agent`,
+`test_an_apps_own_call_is_recorded_next_to_langchains`,
+`test_a_langchain_models_request_is_recorded_once` and
+`test_a_models_own_worker_has_spans_of_its_own_once_that_call_has_ended`.
 
 Verified by: [test_langchain.py](../../sdks/python/tests/test_langchain.py)
+
+Verified by: [test_langchain_direct_calls.py](../../sdks/python/tests/test_langchain_direct_calls.py)
 
 ## SDK-PY-11 — The mode decides where message content goes
 
@@ -142,9 +168,25 @@ uncached tokens plus 300 read from cache and 40 written total 360. OpenAI alread
 cached count. Keep reasoning as a subcount of output, adding it to xAI Chat Completions totals that
 exclude it.
 
-See the test `test_early_break_then_close_ends_once_with_what_arrived`.
+When an Anthropic model declines a request and a fallback model answers, the main counts cover only
+the model that answered. Where the answer has `usage.iterations`, add up every `message` and
+`fallback_message` entry instead, under the name of the model that answered. A stream that is
+declined partway starts with the other model's name, and its `fallback` block gives this one. If it
+is cut off after that, keep this name and the counts that arrived. A cost worked out from the sum is
+an estimate, because Anthropic doesn't bill every declined attempt and the models' prices can differ.
+
+Anthropic's own stream helpers limit this. The regular `messages.stream()` drops the list, so its
+calls keep the answering model's counts under the name of the model that declined. Both `stream()`
+helpers drop thinking tokens, a subcount of the output, before `anthropic` 0.122.0.
+
+See the tests `test_early_break_then_close_ends_once_with_what_arrived`,
+`test_a_declined_attempt_counts_under_the_model_that_answered`,
+`test_a_stream_cut_off_after_a_fallback_keeps_what_arrived` and
+`test_an_anthropic_call_counts_a_declined_attempt_in_its_one_span`.
 
 Verified by: [test_anthropic_raw_stream.py](../../sdks/python/tests/test_anthropic_raw_stream.py)
+
+Verified by: [test_ag2.py](../../sdks/python/tests/test_ag2.py)
 
 ## SDK-PY-18 — Claude Agent telemetry environment
 

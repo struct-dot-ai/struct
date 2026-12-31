@@ -56,6 +56,7 @@ if (format !== 'struct-api-contract/1' || base_path !== '/api') {
 const hostedGroups = new Set([
   'api-keys',
   'dashboards',
+  'explore',
   'ingest-keys',
   'monitors',
   'notification-groups',

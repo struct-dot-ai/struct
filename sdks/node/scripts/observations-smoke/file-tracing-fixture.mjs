@@ -96,8 +96,8 @@ async function runProbe(entry, tag) {
     const mod = await import(entry + "?t=" + tag);
     const values = [mod.helper("ft-data.txt"), mod.sibling(41)];
     const guards = [
-      (String(mod.helper).match(/\\.enter\\(\\)/g) ?? []).length,
-      (String(mod.sibling).match(/\\.enter\\(\\)/g) ?? []).length,
+      (String(mod.helper).match(/\\.enter\\(\\d/g) ?? []).length,
+      (String(mod.sibling).match(/\\.enter\\(\\d/g) ?? []).length,
     ];
     return { values, guards, calls };
   } finally {

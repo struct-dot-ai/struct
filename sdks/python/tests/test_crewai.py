@@ -22,13 +22,14 @@ Run the suite in its own venv::
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import tempfile
 import threading
 import time
-from typing import Any, AsyncIterator, Optional, Sequence
+from typing import Any, AsyncIterator, Iterator, Optional, Sequence
 
 import pytest
 
@@ -49,7 +50,7 @@ from opentelemetry import trace as otel_trace  # noqa: E402
 from opentelemetry._logs import SeverityNumber  # noqa: E402
 from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor  # noqa: E402
 from ._exporters import GenAILogExporter as InMemoryLogExporter  # noqa: E402
-from opentelemetry.sdk.trace import ReadableSpan  # noqa: E402
+from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor  # noqa: E402
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult  # noqa: E402
 from opentelemetry.trace import SpanKind, StatusCode  # noqa: E402
 
@@ -495,6 +496,132 @@ def test_a_crew_run_is_an_agent_tree(make_sdk: Any, span_exporter: _InMemorySpan
     assert tool_span.attributes["gen_ai.tool.call.id"] == "call_1"
     assert all(s.status.status_code == StatusCode.OK for s in span_exporter.get_finished_spans())
     _assert_clean()
+
+
+@contextlib.contextmanager
+def _changed_emit(make_sdk: Any, monkeypatch: pytest.MonkeyPatch, newer: Any, arguments: Any) -> Iterator[StructSDK]:
+    """A CrewAI release whose ``emit`` is ``newer`` and which calls it with ``arguments``.
+    Its runs must leave nothing behind, which unpatch() would hide."""
+    from crewai.events.event_bus import CrewAIEventsBus
+
+    with monkeypatch.context() as release:
+        release.setattr(CrewAIEventsBus, "emit", newer(CrewAIEventsBus.emit))
+        sdk = make_sdk()
+        wrapped = CrewAIEventsBus.emit
+
+        def emit(self: Any, source: Any, event: Any) -> Any:
+            args, kwargs = arguments(source, event)
+            return wrapped(self, *args, **kwargs)
+
+        release.setattr(CrewAIEventsBus, "emit", emit)
+        try:
+            yield sdk
+            _assert_clean()
+        finally:
+            struct_crewai.unpatch()
+
+
+@pytest.mark.parametrize(
+    ("newer", "arguments", "agent_spans"),
+    [
+        (lambda emit: lambda self, source, event, new: emit(self, source, event), lambda *call: (call, {"new": 1}), 2),
+        (
+            lambda emit: lambda self, *, sender, payload: emit(self, sender, payload),
+            lambda *call: ((), dict(zip(("sender", "payload"), call))),
+            0,
+        ),
+    ],
+    ids=["one_added", "renamed_keywords"],
+)
+def test_changed_emit_arguments_never_stop_a_crew(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    newer: Any,
+    arguments: Any,
+    agent_spans: int,
+) -> None:
+    """Only a renamed keyword costs the crew its spans, and never its answer."""
+    with _changed_emit(make_sdk, monkeypatch, newer, arguments):
+        result = _crew(_OpenAI().llm()).kickoff()
+
+    assert "Rainy in Paris." in str(result)
+    assert len(_spans(span_exporter, "invoke_agent")) == agent_spans
+
+
+class _StartedSpans(SpanProcessor):
+    def __init__(self) -> None:
+        self.names: list[str] = []
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        self.names.append(span.name)
+
+
+async def _cancel_a_crew_during_its_model_call() -> None:
+    api = _OpenAI(hang_after=0)
+
+    async def kickoff() -> None:
+        try:
+            await _crew(api.llm()).akickoff()
+        finally:
+            _assert_clean()
+
+    running = asyncio.create_task(kickoff())
+    try:
+        assert await asyncio.to_thread(api.entered.wait, 5)
+        running.cancel()
+        await running
+    finally:
+        api.release.set()
+
+
+@pytest.mark.parametrize(
+    ("run", "error_type"),
+    [
+        (lambda: _crew(_OpenAI().llm()).kickoff(), None),
+        (lambda: _crew(_OpenAI(status_code=500).llm()).kickoff(), "InternalServerError"),
+        (lambda: asyncio.run(_cancel_a_crew_during_its_model_call()), "CancelledError"),
+    ],
+    ids=["answered", "provider_failed", "cancelled"],
+)
+def test_a_kickoff_ends_the_spans_whose_end_events_struct_cannot_read(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    run: Any,
+    error_type: Optional[str],
+) -> None:
+    """Start events come as they do today, end events with renamed keywords."""
+
+    def arguments(source: Any, event: Any) -> Any:
+        if type(event).__name__ in struct_crewai._END_KINDS:
+            return (), {"sender": source, "payload": event}
+        return (source, event), {}
+
+    caplog.set_level(logging.DEBUG)
+    started = _StartedSpans()
+    with _changed_emit(
+        make_sdk, monkeypatch, lambda emit: lambda self, *args, **kwargs: emit(self, *args, *kwargs.values()), arguments
+    ) as sdk:
+        sdk._tracer_provider.add_span_processor(started)  # type: ignore[union-attr]
+        if error_type is None:
+            assert "Rainy in Paris." in str(run())
+        else:
+            with pytest.raises(BaseException) as raised:
+                run()
+            assert type(raised.value).__name__ == error_type
+        _assert_clean()
+        spans = span_exporter.get_finished_spans()
+        assert sorted(s.name for s in spans) == sorted(started.names)
+        assert {"invoke_agent weather-crew", "invoke_agent Weather analyst", "chat gpt-4.1-mini"} <= set(started.names)
+        assert {s.attributes.get("error.type") for s in spans} == {error_type}
+
+        assert "Rainy in Paris." in str(_crew(_OpenAI().llm()).kickoff())
+
+    assert sorted(s.name for s in span_exporter.get_finished_spans()) == sorted(started.names)
+    assert len(_spans(span_exporter, "invoke_agent weather-crew")) == 2
+    assert _loud_records(caplog) == []
 
 
 def test_a_crew_inside_struct_agent_nests_and_takes_the_session(

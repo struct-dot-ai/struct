@@ -10,6 +10,7 @@
  * never sees the guards' calls or sites (a test checks the transform uses no other name).
  */
 export const GUARD_PROPERTIES: readonly string[] = [
+  'JSON',
   '__proto__',
   'async',
   'column',
@@ -26,6 +27,7 @@ export const GUARD_PROPERTIES: readonly string[] = [
   'module',
   'modules',
   'params',
+  'parse',
   'push',
   'reason',
   'sites',

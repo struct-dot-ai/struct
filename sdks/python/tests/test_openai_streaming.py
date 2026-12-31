@@ -1843,6 +1843,40 @@ async def test_aclosing_an_async_stream_ends_its_span(
     assert loud_logs() == []
 
 
+@pytest.mark.asyncio
+async def test_a_new_close_argument_reaches_openai_and_every_span_ends(
+    sdk: StructSDK, span_exporter: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release whose ``close`` takes an argument Struct has never seen."""
+    reasons: list[Any] = []
+
+    def newer(close: Any) -> Any:
+        def with_a_reason(self: Any, reason: Any = None) -> Any:
+            reasons.append(reason)
+            return close(self)
+
+        return with_a_reason
+
+    for owner in (openai.Stream, openai.AsyncStream, openai.APIResponse, openai.AsyncAPIResponse):
+        monkeypatch.setattr(owner, "close", newer(owner.close))
+    client = _Upstream(_frames(_chat_chunks())).sync_client()
+    async_client = _Upstream(_frames(_chat_chunks())).async_client()
+    request: dict[str, Any] = {"model": "gpt-5.5", "messages": _MESSAGES, "stream": True}
+
+    _create_stream(client).close("stream")
+    await (await _create_stream(async_client)).close(reason="async stream")
+    await (await _create_stream(async_client)).aclose(reason="async stream, aclose")
+    with client.chat.completions.with_streaming_response.create(**request) as response:
+        response.close("response")
+    async with async_client.chat.completions.with_streaming_response.create(**request) as response:
+        await response.close(reason="async response")
+
+    assert [reason for reason in reasons if reason] == [
+        "stream", "async stream", "async stream, aclose", "response", "async response",
+    ]
+    assert [span.status.status_code for span in _chat_spans(span_exporter)] == [StatusCode.OK] * 5
+
+
 def test_a_streaming_response_stream_span_follows_the_stream_parse_returns(
     sdk: StructSDK,
     span_exporter: _InMemorySpanExporter,

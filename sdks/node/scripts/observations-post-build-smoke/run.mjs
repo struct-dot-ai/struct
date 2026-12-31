@@ -84,7 +84,7 @@ import { plan, fail } from "./planner.js";
 const api = process.env.SMOKE_API!;
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 struct.init({ ingestKey: "sk-smoke", endpoint: api, apiUrl: api, serviceName: "${SERVICE}", environment: "${ENVIRONMENT}" });
-const guarded = (fn: Function) => /\\.enter\\(\\)/.test(String(fn));
+const guarded = (fn: Function) => /\\.enter\\(\\d/.test(String(fn));
 async function main() {
   const registry = (globalThis as any)[Symbol.for("struct.observations.runtime/1")];
   const anySlot = () => [...(registry?.owner?.modules ?? [])].some((m: any) => m.slots.some(Boolean));
@@ -232,8 +232,8 @@ for (const [format, f] of Object.entries(FORMATS)) {
 // Compiled JavaScript with no package "type", maps whose sources need sourceRoot or URL escaping,
 // and a build tree that moves after the command runs. Uses the CommonJS service's install.
 const RUNNER = (pre, post) =>
-  `${pre}function plan(limit) {\n  return { total: limit * 2 };\n}\nfunction fail(n) {\n  throw new Error("no plan for " + n);\n}\n${post}let at = "";\ntry {\n  fail(3);\n} catch (e) {\n  at = String(e.stack).split("\\n")[1].trim();\n}\nconsole.log("RESULT " + JSON.stringify({ value: plan(21), guarded: /\\.enter\\(\\)/.test(String(plan)), at }));\n`;
-const MAPPED = `export function plan(limit: number): { total: number } {\n  return { total: limit * 2 };\n}\n\nexport function fail(n: number): never {\n  throw new Error("no plan for " + n);\n}\n\nlet at = "";\ntry {\n  fail(3);\n} catch (e) {\n  at = String((e as Error).stack).split("\\n")[1]!.trim();\n}\nconsole.log("RESULT " + JSON.stringify({ value: plan(21), guarded: /\\.enter\\(\\)/.test(String(plan)), at }));\n`;
+  `${pre}function plan(limit) {\n  return { total: limit * 2 };\n}\nfunction fail(n) {\n  throw new Error("no plan for " + n);\n}\n${post}let at = "";\ntry {\n  fail(3);\n} catch (e) {\n  at = String(e.stack).split("\\n")[1].trim();\n}\nconsole.log("RESULT " + JSON.stringify({ value: plan(21), guarded: /\\.enter\\(\\d/.test(String(plan)), at }));\n`;
+const MAPPED = `export function plan(limit: number): { total: number } {\n  return { total: limit * 2 };\n}\n\nexport function fail(n: number): never {\n  throw new Error("no plan for " + n);\n}\n\nlet at = "";\ntry {\n  fail(3);\n} catch (e) {\n  at = String((e as Error).stack).split("\\n")[1]!.trim();\n}\nconsole.log("RESULT " + JSON.stringify({ value: plan(21), guarded: /\\.enter\\(\\d/.test(String(plan)), at }));\n`;
 const files = join(work, "app-files");
 const put = (name, text) => {
   mkdirSync(dirname(join(files, name)), { recursive: true });

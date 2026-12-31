@@ -34,6 +34,8 @@ use crate::event_compact::{
     encode_batch, BatchRecord, CompactPlan, CompactRecord, CompactResource, Encoded, RecordView,
     REFUSAL_REASONS,
 };
+#[cfg(test)]
+use crate::event_ring::WakePoint;
 use crate::event_ring::{footprint, Refusal, Ring, RingReader, MAX_RECORD};
 use crate::guard;
 
@@ -585,6 +587,11 @@ impl EventQueue {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_ring(&self) -> &Ring {
+        &self.ring
+    }
+
     /// Lets the ring keeper wake Rust delivery's waiting senders. The keeper holds only a weak
     /// reference, so the queue's lifetime stays its owner's.
     pub fn connect_reader(self: &Arc<Self>) {
@@ -595,6 +602,8 @@ impl EventQueue {
                 // the wake-up cannot fall between the two.
                 if let Ok(leases) = queue.leases.lock() {
                     queue.wake.notify_all();
+                    #[cfg(test)]
+                    queue.ring.probe(WakePoint::Notified);
                     drop(leases);
                 }
             }
@@ -1046,7 +1055,11 @@ impl EventQueue {
                     records_read.saturating_add(batch_records),
                 )
             };
+            #[cfg(test)]
+            self.ring.probe(WakePoint::BeforeArm);
             let token = leases.arm(&self.ring, wake_bytes, wake_records);
+            #[cfg(test)]
+            self.ring.probe(WakePoint::Armed);
             // Looked at again after arming: a record published before the keeper could see the
             // arm is caught here instead of being left to the keeper's next run.
             let (_, published, records) = self.ring.published();
@@ -1057,6 +1070,8 @@ impl EventQueue {
                 || leases.flush_through > read
                 || self.metric_work_waiting()
             {
+                #[cfg(test)]
+                self.ring.probe(WakePoint::RecheckedDue);
                 leases.disarm(&self.ring, token);
                 drop(leases);
                 continue;
@@ -1071,6 +1086,8 @@ impl EventQueue {
                 leases.disarm(&self.ring, token);
                 return None;
             }
+            #[cfg(test)]
+            self.ring.probe(WakePoint::Waiting);
             let (mut leases, _) = match self.wake.wait_timeout(leases, wait) {
                 Ok(woke) => woke,
                 Err(poisoned) => poisoned.into_inner(),

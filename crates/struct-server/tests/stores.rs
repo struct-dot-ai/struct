@@ -1444,10 +1444,14 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
 
     const ROWS: usize = 4_096;
     const BURST: u32 = 24;
+    const MINUTE: u64 = 60_000_000_000;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64;
+    // 00:01 UTC today, whatever the hour: the minute before it, over which each batch's times are
+    // spread, never crosses midnight, so the batches of two days always hold two dates.
+    let now = now - now % (24 * 60 * MINUTE) + MINUTE;
     let texts: Vec<String> = [ORDER, REFUND]
         .iter()
         .map(|text| {
@@ -1643,7 +1647,7 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     for fault in faults {
         let group = batches(sent..sent + BURST, ROWS);
         sent += BURST;
-        input = group
+        let sizes: Vec<usize> = group
             .iter()
             .map(|body| {
                 let processed = process(
@@ -1656,7 +1660,8 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
                 assert_eq!(processed.event_insert_count(), 1);
                 processed.event_insert_bytes(0)
             })
-            .sum();
+            .collect();
+        input = sizes.iter().sum();
         assert!(input < 64 << 20, "{input}");
         *proxy.hold_seeds.lock().unwrap() = true;
         let (queue, consumer) = start(&config);
@@ -1665,8 +1670,10 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
             .await
             .unwrap();
-        // Every batch holds its room: only a little more than the 1 GiB less their input is free.
-        waiting(&consumer, (1 << 20) - input / 1024 * 9 / 10).await;
+        // Every batch holds its room, which the writer counts in whole KiB: with one still on its
+        // way more is free, and it could miss the group's second.
+        let room: usize = sizes.iter().map(|bytes| bytes.div_ceil(1024)).sum();
+        waiting(&consumer, (1 << 20) - room).await;
         proxy.seeds_release.notify_one();
         let old = consumer.writer();
         let mut held_since = None;

@@ -2888,6 +2888,7 @@ dependencies = [
  "struct-telemetry",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

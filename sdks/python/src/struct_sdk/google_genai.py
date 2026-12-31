@@ -59,8 +59,10 @@ from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
 from struct_sdk._genai_content import (
+    ADK_SCOPE,
     drive_instrumented_call,
     drive_instrumented_call_async,
+    framework_owns_current_span,
     guarded_client_span,
     propagate_provider_to_parent,
     propagate_user_prompt_to_parent,
@@ -79,8 +81,7 @@ _TRACER_NAME = "struct-sdk-google-genai"
 _OPERATION = "generate_content"
 _UPSTREAM_FILE = "opentelemetry/instrumentation/google_genai"
 # Instrumentation scopes whose current inference span owns the model call.
-_OWNING_SCOPES = ("gcp.vertex.agent", "opentelemetry.instrumentation.google_genai")
-_INFERENCE_OPERATIONS = ("generate_content", "chat", "text_completion")
+_OWNING_SCOPES = (ADK_SCOPE, "opentelemetry.instrumentation.google_genai")
 # Inline data previews: the first 256 bytes, base64-encoded.
 _BLOB_PREVIEW_BYTES = 256
 
@@ -164,7 +165,7 @@ def _generate_common(f: Any, args: tuple, kwargs: dict, tracer: trace.Tracer, sd
     provider = _provider(models)
     propagate_provider_to_parent(provider)
 
-    if is_genai_suppressed() or _outer_inference_span():
+    if is_genai_suppressed() or framework_owns_current_span(scopes=_OWNING_SCOPES):
         result = yield f, args, kwargs
         return result  # noqa: B901
 
@@ -223,20 +224,6 @@ def _provider(models: Any) -> str:
     except Exception:  # noqa: BLE001 — detection must never fault the call
         pass
     return "gcp.gemini"
-
-
-def _outer_inference_span() -> bool:
-    """A recording inference span from Google ADK or the upstream
-    instrumentor is current: it owns this call."""
-    span = trace.get_current_span()
-    try:
-        if not span.is_recording():
-            return False
-        scope = getattr(getattr(span, "instrumentation_scope", None), "name", None)
-        operation = (getattr(span, "attributes", None) or {}).get("gen_ai.operation.name")
-        return scope in _OWNING_SCOPES and operation in _INFERENCE_OPERATIONS
-    except Exception:  # noqa: BLE001
-        return False
 
 
 # ---------------------------------------------------------------------------

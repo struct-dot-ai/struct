@@ -88,6 +88,18 @@ pub trait Surroundings: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> sqlx::Result<bool>;
 
+    /// Whether this is still the administrator key, or the session of a person who is still an
+    /// admin ([`ObservationTx::key_administers`]), locked as [`Self::key_permits`] locks. No one
+    /// is, for surroundings that don't say.
+    async fn key_administers(
+        &self,
+        _tx: &mut PgConnection,
+        _key_id: &str,
+        _now: DateTime<Utc>,
+    ) -> sqlx::Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the surroundings withhold Observations here ([`ObservationTx::withheld`]): an SDK's
     /// descriptor, a preview's start and a publication then refuse (while publications that only
     /// stop or remove capture still succeed). A publication asks with `lock` in the same
@@ -147,6 +159,26 @@ impl Surroundings for InstallationTables {
             "api" => live && scopes.iter().any(|scope| scope == api_key_scope),
             _ => false,
         })
+    }
+
+    async fn key_administers(
+        &self,
+        tx: &mut PgConnection,
+        key_id: &str,
+        now: DateTime<Utc>,
+    ) -> sqlx::Result<bool> {
+        for sql in [
+            "SELECT 1 FROM keys WHERE id = $1 AND kind = 'admin' \
+               AND (expires_at IS NULL OR expires_at > $2) FOR SHARE",
+            "SELECT 1 FROM account_sessions s JOIN accounts a ON a.id = s.account_id \
+             WHERE s.id = $1 AND a.role = 'admin' AND s.expires_at > $2 FOR SHARE",
+        ] {
+            let found = sqlx::query(sql).persistent(false).bind(key_id).bind(now);
+            if found.fetch_optional(&mut *tx).await?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -557,6 +589,18 @@ impl ObservationTx for PgTx {
         row.map(|row| row.try_get("baseline_revision"))
             .transpose()
             .map_err(failed)
+    }
+
+    async fn archive_scope(&mut self, scope_id: &str, at: DateTime<Utc>) -> StoreResult<ScopeRow> {
+        let sql = format!(
+            "UPDATE observation_scopes SET archived_at = $2, archive_version = archive_version + 1, \
+             updated_at = now() WHERE id = $1 RETURNING {SCOPE}"
+        );
+        let row = self
+            .row(query!(&sql).bind(scope_id).bind(at))
+            .await?
+            .ok_or_else(|| StoreError::Failed("no such scope".into()))?;
+        scope_row(&row).map_err(failed)
     }
 
     async fn reopen_scope(&mut self, scope_id: &str) -> StoreResult<()> {
@@ -1417,6 +1461,16 @@ impl ObservationTx for PgTx {
         }
         self.surroundings
             .key_permits(&mut self.tx, key_id, api_key_scope, now)
+            .await
+            .map_err(failed)
+    }
+
+    async fn key_administers(&mut self, key_id: &str, now: DateTime<Utc>) -> StoreResult<bool> {
+        if !self.keys_here {
+            return Ok(true);
+        }
+        self.surroundings
+            .key_administers(&mut self.tx, key_id, now)
             .await
             .map_err(failed)
     }
