@@ -31,11 +31,18 @@ import { ERROR_TYPE, GEN_AI } from "./semconv.js";
 
 const MODEL_CALLS: ReadonlySet<unknown> = new Set(["chat", "text_completion", "generate_content"]);
 
-const USAGE = "gen_ai.usage.";
 /** What Struct counts by, next to the token counts. */
 const LABELS = new Set<string>([GEN_AI.OPERATION_NAME, GEN_AI.PROVIDER_NAME, GEN_AI.REQUEST_MODEL, GEN_AI.RESPONSE_MODEL]);
 /** What Anthropic's package calls the tokens that Struct has under USAGE_CACHE_CREATION_INPUT_TOKENS. */
 const USAGE_CACHE_WRITE = "gen_ai.usage.cache_write.input_tokens";
+const TOKEN_COUNTS = new Set<string>([
+  GEN_AI.USAGE_INPUT_TOKENS,
+  GEN_AI.USAGE_OUTPUT_TOKENS,
+  GEN_AI.USAGE_CACHE_READ_INPUT_TOKENS,
+  GEN_AI.USAGE_CACHE_CREATION_INPUT_TOKENS,
+  USAGE_CACHE_WRITE,
+  GEN_AI.USAGE_REASONING_OUTPUT_TOKENS,
+]);
 
 type Counts = Record<string, number>;
 
@@ -269,7 +276,7 @@ function atLeast(known: Counts, { tokens }: ModelCall): Counts {
 function countsOf({ attributes }: ReadableSpan): Counts {
   const counts: Counts = {};
   for (const [key, count] of Object.entries(attributes))
-    if (key.startsWith(USAGE) && typeof count === "number") counts[key] = count;
+    if (TOKEN_COUNTS.has(key) && typeof count === "number") counts[key] = count;
   const written = counts[USAGE_CACHE_WRITE] ?? counts[GEN_AI.USAGE_CACHE_CREATION_INPUT_TOKENS];
   if (written !== undefined) counts[USAGE_CACHE_WRITE] = counts[GEN_AI.USAGE_CACHE_CREATION_INPUT_TOKENS] = written;
   return counts;
@@ -295,7 +302,7 @@ function changed(span: ReadableSpan, attributes: () => Attributes, failure?: Att
 const withoutLabels = (span: ReadableSpan): ReadableSpan =>
   changed(span, () => attributesWhere(span, (key) => !isLabel(key)));
 
-const isLabel = (key: string): boolean => LABELS.has(key) || key.startsWith(USAGE);
+const isLabel = (key: string): boolean => LABELS.has(key) || TOKEN_COUNTS.has(key);
 const attributesWhere = ({ attributes }: Unended, test: (key: string) => boolean): Attributes =>
   Object.fromEntries(Object.entries(attributes).filter(([key]) => test(key)));
 

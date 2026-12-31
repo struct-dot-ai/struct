@@ -232,6 +232,49 @@ describe("a model call that another library records too", () => {
     expect(calls.map((span) => span.attributes)).toMatchObject([{ ...tokens, "gen_ai.usage.output_tokens": 1 }]);
   });
 
+  it.each(["before Struct's", "after Struct's", "after a cut-off stream"])("keeps prices on the app's record when it ends %s", async (when) => {
+    const custom = {
+      "gen_ai.usage.cost": 0.01,
+      "struct.cost_usd": 0.02,
+      "app.cost": 0.03,
+      "gen_ai.usage.images": 4,
+      "gen_ai.usage.custom_tokens": 5,
+      "gen_ai.usage.currency": "USD",
+    };
+    const partial = when === "after a cut-off stream";
+    const first = when === "before Struct's";
+    const usage = {
+      "gen_ai.usage.input_tokens": 13,
+      "gen_ai.usage.output_tokens": partial ? 1 : 8,
+      "gen_ai.usage.cache_read.input_tokens": 3,
+      "gen_ai.usage.cache_write.input_tokens": 2,
+      "gen_ai.usage.reasoning.output_tokens": 1,
+    };
+    const attributes = { ...counted, ...usage, ...custom };
+    const tracer = trace.getTracer("my-app");
+    if (first) {
+      await claude(async (...request) => {
+        tracer.startSpan("ask", { attributes }).end();
+        return fetch(...request);
+      }).messages.create(params);
+    } else {
+      await tracer.startActiveSpan("ask", { attributes }, async (span) => {
+        if (partial) await readAll(claude(cutOffAfter(1)).messages.create({ ...params, stream: true }));
+        else await claude().messages.create(params);
+        span.end();
+      });
+    }
+    const { calls, copies } = await received();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.statusCode).toBe(partial ? SpanStatusCode.ERROR : SpanStatusCode.OK);
+    const expected = first ? { ...usage, "gen_ai.usage.cache_creation.input_tokens": 2 }
+      : { ...tokens, "gen_ai.usage.output_tokens": partial ? 1 : 7 };
+    expect(calls[0]!.attributes).toMatchObject(expected);
+    for (const key of Object.keys(custom)) expect(calls[0]!.attributes).not.toHaveProperty([key]);
+    expect(copies.find((span) => span.name === "ask")!.attributes).toEqual(custom);
+    expect(otherTool.getFinishedSpans().find((span) => span.name === "ask")!.attributes).toEqual(attributes);
+  });
+
   it.each<[string, () => Promise<unknown>]>([
     ["Struct's Anthropic integration is off", async () => {
       await unpatchAnthropic();
