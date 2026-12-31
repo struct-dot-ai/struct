@@ -60,7 +60,7 @@ test('add texts a code and says how to verify; verify sends the number and code'
   assert.equal(added.code, 0);
   assert.equal(
     added.stdout.trim(),
-    `Code sent to ${DANA}. Run: struct phone-numbers verify ${DANA} --code <code>`
+    `Code sent to ${DANA}. Run: struct --mode cloud --server ${struct.origin()} phone-numbers verify ${DANA} --code <code>`
   );
   const verified = await run(['phone-numbers', 'verify', DANA, '--code', ' 123456 ']);
   assert.equal(verified.code, 0);

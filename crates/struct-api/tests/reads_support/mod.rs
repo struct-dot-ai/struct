@@ -25,6 +25,7 @@ use struct_api::observations::model::ObservationActor;
 use struct_api::observations::publication::Publisher;
 use struct_api::observations::request::create_draft;
 use struct_api::observations::store::{read_time_left, StoreError, StoreResult};
+use struct_api::observations::verify::HEALTH_EVENT_NAMES;
 use struct_api::observations::{ObservationStore, ObservationTx, Observations, ObservationsConfig};
 use struct_api::store::telemetry::{
     bound, Arrival, QueryReadError, Read, ReadError, Telemetry, TelemetryReader,
@@ -251,17 +252,22 @@ pub fn delivery_targets(read: &Read) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The reason each refused target gave, and when.
+type Refusals = BTreeMap<(String, String, String), (String, DateTime<Utc>)>;
+
 /// A reader that answers from no database: every count is 0, every time unknown, every read of
-/// rows empty, and the list's delivery read with one log record for each target it was told
-/// delivers.
+/// rows empty but a scope's health records, one for each target it was told is refused, and the
+/// list's delivery read with one log record for each target it was told delivers.
 pub struct Scripted {
     delivering: Mutex<BTreeMap<(String, String, String), DateTime<Utc>>>,
+    refused: Mutex<Refusals>,
 }
 
 impl Scripted {
     pub fn new() -> Arc<Scripted> {
         Arc::new(Scripted {
             delivering: Mutex::new(BTreeMap::new()),
+            refused: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -287,6 +293,44 @@ impl Scripted {
                         ),
                         ("attributes".into(), RowValue::Map(Vec::new())),
                     ]))
+                })
+                .collect();
+        }
+        if read.sql.contains(" AS __k0") {
+            let bound = |text: &str| read.parameters.iter().any(|(_, value)| value == text);
+            return self
+                .refused
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((service, environment, _), _)| bound(service) && bound(environment))
+                .map(|((_, _, id), (reason, at))| {
+                    let field = |name: &str, value: &str| {
+                        (
+                            format!("struct.observations.{name}"),
+                            RowValue::Str(value.into()),
+                        )
+                    };
+                    let at = at.timestamp_micros();
+                    Row::new(vec![
+                        ("id".into(), RowValue::Str(id.clone())),
+                        (
+                            "f0".into(),
+                            RowValue::DateTime(Timestamp::from_unix_micros(at).unwrap()),
+                        ),
+                        ("f1".into(), RowValue::Str(HEALTH_EVENT_NAMES[0].into())),
+                        (
+                            "f2".into(),
+                            RowValue::Map(vec![
+                                field("stream_id", "s1"),
+                                field("condition_key", &format!("bind:{id}")),
+                                field("observation_id", id),
+                                field("reason", reason),
+                                field("process_sequence", "1"),
+                            ]),
+                        ),
+                        ("__k0".into(), RowValue::Int(i128::from(at) * 1000)),
+                    ])
                 })
                 .collect();
         }
@@ -463,16 +507,28 @@ pub async fn publish(
         .iter()
         .map(|o| json!({"kind": "addObservation", "observationId": o["id"]}))
         .collect();
-    let document = json!({"version": "0.1.0", "runtime": "python", "observations": observations});
+    publish_draft(
+        with,
+        json!({
+            "serviceName": service, "environment": environment,
+            "target": {"kind": "baseline"}, "expectedTargetRevision": expected,
+            "document": document(&observations), "operations": operations,
+        }),
+    )
+    .await
+}
+
+/// `observations` as the SIL text a draft carries.
+fn document(observations: &[Value]) -> String {
+    json!({"version": "0.1.0", "runtime": "python", "observations": observations}).to_string()
+}
+
+/// Draft `request` and publish it, and return the scope's ID.
+async fn publish_draft(with: &Observations, request: Value) -> String {
     let draft = with
         .create_draft(
             &ObservationActor::key("admin"),
-            &create_draft(Some(&json!({
-                "serviceName": service, "environment": environment,
-                "target": {"kind": "baseline"}, "expectedTargetRevision": expected,
-                "document": document.to_string(), "operations": operations,
-            })))
-            .unwrap(),
+            &create_draft(Some(&request)).unwrap(),
         )
         .await
         .unwrap();
@@ -493,6 +549,9 @@ pub trait Seed: Send + Sync {
     /// Each target captured one log record at `at`.
     async fn deliver(&self, targets: &[(String, String, String)], at: DateTime<Utc>);
 
+    /// The SDK said at `at` that it could not install `target`, for `reason`.
+    async fn refuse(&self, target: (String, String, String), reason: &str, at: DateTime<Utc>);
+
     /// How many held reads the database still runs, a moment after their callers dropped them.
     async fn held_running(&self) -> usize {
         0
@@ -506,6 +565,11 @@ impl Seed for Scripted {
         for target in targets {
             delivering.insert(target.clone(), at);
         }
+    }
+
+    async fn refuse(&self, target: (String, String, String), reason: &str, at: DateTime<Utc>) {
+        let mut refused = self.refused.lock().unwrap();
+        refused.insert(target, (reason.to_owned(), at));
     }
 }
 
@@ -843,7 +907,8 @@ fn republisher(env: &Env, service: &'static str, prefix: &'static str) -> Run {
 /// most, said truncated.
 pub async fn the_last_of_501_observations_and_publications_between_pages(env: &Env) {
     let ids = ids("many", 501);
-    let observations = ids.iter().map(|id| counting(id, 1)).collect();
+    let mut observations: Vec<_> = ids.iter().map(|id| counting(id, 1)).collect();
+    observations.last_mut().unwrap()["description"] = json!("[awaiting-code]\r\nNext release");
     let scope = publish(&env.side, "verify-many", "production", observations).await;
     let last = ids.last().unwrap();
     let path = verify_path(&scope, &format!("?observation_id={last}"));
@@ -875,6 +940,10 @@ pub async fn the_last_of_501_observations_and_publications_between_pages(env: &E
     assert_eq!(answer.status, 200, "{}", body(&answer));
     assert_eq!(checked(&answer), vec![last.clone()]);
     assert_eq!(body(&answer)["scope"]["headRevision"], 2);
+    assert_eq!(
+        body(&answer)["observations"][0]["activationExpectation"],
+        "awaiting_code"
+    );
 
     // Between the pages of each of the three attempts.
     env.store.arm(
@@ -914,6 +983,114 @@ pub async fn the_last_of_501_observations_and_publications_between_pages(env: &E
     assert_eq!(items, ids[..25].to_vec());
     assert_eq!(body(&answer)["truncated"], true);
     assert_eq!(body(&answer)["summary"]["total"], 25);
+}
+
+/// The IDs of a check's items that await code. Every other item says `current_code`.
+fn awaiting(page: &Value) -> Vec<String> {
+    let items = page["observations"].as_array().unwrap();
+    items
+        .iter()
+        .filter(|item| match item["activationExpectation"].as_str() {
+            Some("awaiting_code") => true,
+            Some("current_code") => false,
+            other => panic!("{other:?} in {item}"),
+        })
+        .map(|item| item["observationId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Each item says which code its author expects, beside its live status. A baseline whose
+/// description starts with the line `[awaiting-code]` awaits code while its configuration is built,
+/// once the SDK refuses it (whose reason stays), when stopped and under a temporary overlay. A
+/// description that only resembles that line, and an Observation only an overlay offers, do not.
+/// Clearing the line changes the expectation alone.
+pub async fn a_baseline_awaiting_code_says_so_beside_its_status(env: &Env) {
+    let (service, environment) = ("verify-awaiting", "production");
+    let described = |id: &str, metrics: usize, description: &str| {
+        let mut observation = counting(id, metrics);
+        observation["description"] = json!(description);
+        observation
+    };
+    let draft = |target: Value, revision: i64, operations: Value| {
+        json!({
+            "serviceName": service, "environment": environment, "target": target,
+            "expectedTargetRevision": revision, "operations": operations,
+        })
+    };
+    let marked = "[awaiting-code]\nCounts the next release";
+    let scope = publish(
+        &env.side,
+        service,
+        environment,
+        vec![
+            described("crlf", 1, "[awaiting-code]\r\nCounts the next release"),
+            described("near.alone", 1, "[awaiting-code]"),
+            described("near.case", 1, "[Awaiting-Code]\nCounts"),
+            described("near.cr", 1, "[awaiting-code]\rCounts"),
+            described("near.indented", 1, " [awaiting-code]\nCounts"),
+            described("near.second", 1, "Counts\n[awaiting-code]\n"),
+            described("near.spaced", 1, "[awaiting-code] \nCounts"),
+            described("overlaid", 1, marked),
+            described("refused", 1, marked),
+            described("stopped", 1, marked),
+        ],
+    )
+    .await;
+    let path = verify_path(&scope, "");
+    let building = body(&env.get(&path).await);
+    println!("while it is built: {building}");
+    assert_eq!(
+        awaiting(&building),
+        ["crlf", "overlaid", "refused", "stopped"]
+    );
+    assert_eq!(building["summary"]["artifactPending"], 10);
+
+    let mut overlay = draft(
+        json!({"kind": "overlay", "id": "triage"}),
+        0,
+        json!([{"kind": "prependVersions", "observationId": "overlaid"},
+               {"kind": "addObservation", "observationId": "overlay.only"}]),
+    );
+    overlay["completion"] = json!({"expiresAfterSeconds": 3600});
+    overlay["dependencies"] = json!([{"observationId": "overlaid", "baselineRevision": 1}]);
+    overlay["document"] = json!(document(&[
+        described("overlaid", 2, "Counts for triage"),
+        described("overlay.only", 1, marked),
+    ]));
+    publish_draft(&env.side, overlay).await;
+    let baseline = json!({"kind": "baseline"});
+    let stop = json!([{"kind": "stopObservation", "observationId": "stopped"}]);
+    publish_draft(&env.side, draft(baseline.clone(), 1, stop)).await;
+    env.build().await;
+    env.seed
+        .refuse(
+            (service.into(), environment.into(), "refused".into()),
+            "incompatible",
+            Utc::now() - chrono::Duration::minutes(10),
+        )
+        .await;
+    let live = body(&env.get(&path).await);
+    println!("once it is built: {live}");
+    assert_eq!(awaiting(&live), ["crlf", "overlaid", "refused", "stopped"]);
+    assert_eq!(
+        live["summary"],
+        json!({"total": 11, "delivering": 0, "unhealthy": 1, "noDataYet": 9,
+               "artifactPending": 0, "stopped": 1})
+    );
+    let only = verify_path(&scope, "?observation_id=refused");
+    let before = body(&env.get(&only).await)["observations"][0].clone();
+    assert_eq!(before["status"], "unhealthy");
+    assert_eq!(before["healthIssues"][0]["reason"], "incompatible");
+
+    let clear = json!([{"kind": "setDescription", "observationId": "refused",
+                        "description": "Counts the next release"}]);
+    publish_draft(&env.side, draft(baseline, 2, clear)).await;
+    env.build().await;
+    let after = body(&env.get(&only).await)["observations"][0].clone();
+    println!("once its line is cleared: {after}");
+    let mut expected = before;
+    expected["activationExpectation"] = json!("current_code");
+    assert_eq!(after, expected);
 }
 
 /// An Observation declaring seven metrics: the first six are read, the seventh never, and the

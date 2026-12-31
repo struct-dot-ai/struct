@@ -260,7 +260,7 @@ test('repos add relays refusals with their code and a CLI hint', async () => {
   const unreachable = await run(['agent', 'jobs', 'build', 'repos', 'add', '--repo', 'other/repo']);
   assert.equal(unreachable.code, 1);
   assert.equal(unreachable.data.error.code, 'github_repository_not_accessible');
-  assert.match(unreachable.data.error.message, /struct agent jobs build repos available/);
+  assert.match(unreachable.data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent jobs build repos available/);
 
   const duplicate = await run(['agent', 'jobs', 'build', 'repos', 'add', '--repo', 'acme/api']);
   assert.equal(duplicate.code, 1);

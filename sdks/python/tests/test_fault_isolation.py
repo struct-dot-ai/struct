@@ -25,6 +25,7 @@ from opentelemetry.sdk.trace.export import (
 import struct_sdk.anthropic as anthropic_mod
 import struct_sdk.core as core
 import struct_sdk.langchain as langchain_mod
+from struct_sdk._genai_content import drive_instrumented_call
 from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations
 from struct_sdk.langchain import StructCallbackHandler
 from tests.fault_injection import (
@@ -310,6 +311,41 @@ class TestSafeHelper:
         assert records[0].exc_info is not None
         assert records[1].exc_info is None
         assert records[2].exc_info is None
+
+    @pytest.mark.parametrize("stage", ["prime", "error_telemetry", "completion"])
+    def test_a_wrapped_call_logs_one_traceback_per_site(
+        self, stage: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Telemetry can fail before the call, on its error or after its answer."""
+        refused = ValueError("refused")
+
+        def call() -> str:
+            if stage == "error_telemetry":
+                raise refused
+            return "answer"
+
+        def telemetry() -> Any:
+            if stage != "prime":
+                try:
+                    yield call, (), {}
+                except ValueError:
+                    pass
+            raise RuntimeError("kaboom")
+
+        def outcome() -> Any:
+            try:
+                return drive_instrumented_call(telemetry, call, (), {}, site="demo")
+            except ValueError as error:
+                return error
+
+        with caplog.at_level(logging.DEBUG, logger="struct_sdk"):
+            outcomes = [outcome() for _ in range(3)]
+
+        assert outcomes == [refused if stage == "error_telemetry" else "answer"] * 3
+        records = [r for r in caplog.records if f"demo.{stage}" in r.getMessage()]
+        assert [(r.levelno, r.exc_info is not None) for r in records] == [
+            (logging.DEBUG, True), (logging.DEBUG, False), (logging.DEBUG, False),
+        ]
 
     def test_safe_different_sites_each_get_one_traceback(
         self, caplog: pytest.LogCaptureFixture

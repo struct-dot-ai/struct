@@ -58,6 +58,21 @@ See `a_published_observation_reaches_an_sdk_and_the_consumer`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 
+## OBS-12 — Archive only a scope that offers nothing
+
+The administrator key or a person with the admin role can archive a scope with
+`PUT /api/observations/scopes/{scope_id}/archive`, at the head revision and archive version they read.
+A baseline Observation, even a paused one, a live overlay or a configuration still being built refuses
+it with 409. The scope leaves the default list. Its ID, its history and what SDKs download do not
+change. There is no separate undo: the next successful publication reopens the scope, and drafts made
+before it was archived or reopened are refused with `scope_archive_state_stale`.
+
+See `an_archived_scope_leaves_the_list_and_its_sdk_reads_on_until_a_publication_reopens_it`,
+`a_live_overlay_keeps_an_empty_scope_from_being_archived_until_it_ends_or_expires` and
+`an_archive_takes_the_administrator_key_and_the_scope_as_it_was_read`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
 ## OBS-5 — Reserve preview capacity against the combined configuration
 
 A preview shares the SDK's encoding slots with published definitions and other previews. For example,
@@ -236,3 +251,21 @@ Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 See `publication_and_the_typed_writer_allow_the_same_fields`.
 
 Verified by: [observations.rs](../../crates/struct-server/src/observations.rs)
+
+## OBS-11 — Report author intent beside live delivery
+
+A verification gives each Observation an `activationExpectation`, read from the revision it
+checks. It is `awaiting_code` when the Observation is in the baseline and its description starts
+with the exact line `[awaiting-code]`, ended by LF or CRLF. Any other description gives
+`current_code`, and so does an Observation that only an overlay offers.
+
+Intent never changes the evidence. A marked baseline the SDK refuses is `awaiting_code` and
+`unhealthy` with its original reason, and counts as unhealthy in the summary. An overlay or a stop
+keeps the baseline's intent. Struct neither detects deployments nor clears the line; clearing it
+with `setDescription` changes only the expectation.
+
+See `a_baseline_awaiting_code_is_told_from_its_live_status` and
+`the_last_of_501_observations_is_found_across_pages_and_publications`.
+
+Verified by: [observation_reads_scenarios.rs](../../crates/struct-api/tests/observation_reads_scenarios.rs)
+Verified by: [observation_reads_stores.rs](../../crates/struct-store/tests/observation_reads_stores.rs)

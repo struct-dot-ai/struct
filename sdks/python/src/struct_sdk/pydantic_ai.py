@@ -59,6 +59,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import inspect
 import json
 import os
 import sys
@@ -327,16 +328,27 @@ def _contained_run_end_attributes(original: Any) -> Any:
     """The run span's closing attributes serialize the run's ``metadata`` with no
     guarded settings method on the way; a value whose ``repr`` raises would fail a
     run that succeeded. Contained only for runs on Struct's settings: drop the
-    metadata, then everything, before letting telemetry reach the host."""
+    metadata, then everything, before letting telemetry reach the host.
+
+    The method is private and its arguments change between releases (2.77.0 added
+    ``new_messages``), so they are passed on as they come and ``metadata`` is found
+    by name. An app's own settings get the original call and nothing else."""
 
     @functools.wraps(original)
-    def run_span_end_attributes(self: Any, ctx: Any, message_history: Any, metadata: Any) -> Any:
+    def run_span_end_attributes(self: Any, *args: Any, **kwargs: Any) -> Any:
         if not _is_struct_settings(self):
-            return original(self, ctx, message_history, metadata)
+            return original(self, *args, **kwargs)
         attributes: list[Any] = []
-        _contain(lambda: attributes.append(original(self, ctx, message_history, metadata)), "pydantic_ai.run_end")
-        if not attributes and metadata is not None:
-            _contain(lambda: attributes.append(original(self, ctx, message_history, None)), "pydantic_ai.run_end")
+
+        def without_metadata() -> None:
+            call = inspect.signature(original).bind(self, *args, **kwargs)
+            if call.arguments.get("metadata") is not None:
+                call.arguments["metadata"] = None
+                attributes.append(original(*call.args, **call.kwargs))
+
+        _contain(lambda: attributes.append(original(self, *args, **kwargs)), "pydantic_ai.run_end")
+        if not attributes:
+            _contain(without_metadata, "pydantic_ai.run_end")
         return attributes[0] if attributes else {}
 
     return _mark(run_span_end_attributes, original)
@@ -469,10 +481,10 @@ def _contained_tool_span(original: Any) -> Any:
     call succeeded; on Struct's settings that serialization cannot fail it."""
 
     @functools.wraps(original)
-    async def run_tool_span(self: Any, *args: Any, serialize_result: Any = None, **kwargs: Any) -> Any:
-        if serialize_result is not None and _is_struct_settings(self):
-            serialize_result = _contained_result_serializer(serialize_result)
-        return await original(self, *args, serialize_result=serialize_result, **kwargs)
+    async def run_tool_span(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("serialize_result") is not None and _is_struct_settings(self):
+            kwargs["serialize_result"] = _contained_result_serializer(kwargs["serialize_result"])
+        return await original(self, *args, **kwargs)
 
     return _mark(run_tool_span, original)
 
@@ -984,11 +996,12 @@ def _platform_provider_attributes(original: Any) -> Any:
     own to every provider-grouped monitor. ``server.address`` is kept."""
 
     @functools.wraps(original)
-    def provider_attributes(system: Any, base_url: Any = None) -> Any:
-        attributes = original(system, base_url)
+    def provider_attributes(*args: Any, **kwargs: Any) -> Any:
+        attributes = original(*args, **kwargs)
         named: list[Any] = []
 
         def name() -> None:
+            system, host = attributes["gen_ai.provider.name"], attributes.get("server.address")
             if _composite(system):
                 # The host would name the FIRST wrapped model's platform, which is
                 # not where the request necessarily ran: omit rather than guess.
@@ -997,7 +1010,7 @@ def _platform_provider_attributes(original: Any) -> Any:
                     if key not in ("gen_ai.provider.name", "gen_ai.system")
                 })
                 return
-            platform = _platform(system, base_url)
+            platform = _platform(system, f"https://{host or ''}")
             if platform is not None:
                 named.append({**attributes, "gen_ai.provider.name": platform, "gen_ai.system": platform})
 

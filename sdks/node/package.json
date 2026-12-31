@@ -1,6 +1,6 @@
 {
   "name": "@struct-ai/sdk",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/struct-dot-ai/struct.git",
@@ -215,10 +215,14 @@
     "@types/node": "^20.0.0",
     "@vercel/otel": "^2.3.0",
     "ai": "^7.0.150",
+    "anthropic-v1": "npm:@anthropic-ai/sdk@1.25.0",
     "esbuild": "^0.28.1",
+    "langchain-core-v0": "npm:@langchain/core@0.3.0",
     "nock": "^13.5.0",
     "openai": "^6.48.0",
+    "openai-v4": "npm:openai@4.87.0",
     "openai-v6": "npm:openai@^6.0.0",
+    "openai-v7": "npm:openai@7.82.1",
     "rollup": "^4.59.0",
     "tshy": "^4.1.4",
     "tsx": "^4.21.0",
@@ -226,6 +230,11 @@
     "vite": "^7.3.7",
     "vitest": "^4.1.11",
     "zod": "^4.4.3"
+  },
+  "overrides": {
+    "openai-v4": {
+      "zod": "$zod"
+    }
   },
   "tshy": {
     "selfLink": false,

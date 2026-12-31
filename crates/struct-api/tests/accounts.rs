@@ -449,6 +449,11 @@ async fn a_member_reaches_everyday_routes_and_never_an_admin_route() {
             Some(json!({"email": "x@example.com", "role": "admin"})),
         ),
         (Method::GET, "/api/notification-groups/", None),
+        (
+            Method::PUT,
+            "/api/observations/scopes/s1/archive",
+            Some(json!({"expectedHeadRevision": 0, "expectedArchiveVersion": 0})),
+        ),
     ] {
         let answer = server.as_person(&member, method.clone(), path, body).await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method} {path}");
@@ -458,6 +463,15 @@ async fn a_member_reaches_everyday_routes_and_never_an_admin_route() {
         .as_person(&admin, Method::GET, "/api/api-keys/", None)
         .await;
     assert_eq!(admin_reads.status, StatusCode::OK);
+    let admin_archives = server
+        .as_person(
+            &admin,
+            Method::PUT,
+            "/api/observations/scopes/s1/archive",
+            Some(json!({"expectedHeadRevision": 0, "expectedArchiveVersion": 0})),
+        )
+        .await;
+    assert_eq!(admin_archives.body["detail"]["code"], "scope_not_found");
 }
 
 #[tokio::test]

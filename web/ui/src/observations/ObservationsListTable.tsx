@@ -5,6 +5,7 @@ import { formatUtcTime } from '../redesign/timeWords';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../redesign/tooltip';
 import { useMinuteClock } from '../redesign/useMinuteClock';
 import { cn } from '../cn';
+import { compactNumber } from '../format';
 import { listReturnState, observationLink } from './listLink';
 import { stateText } from './observationState';
 import { StateDot } from './StateDot';
@@ -12,7 +13,6 @@ import type { CodePoint } from './codePoint';
 import type { ListItem } from './listFilters';
 import type { ObservationListRow } from './source';
 
-const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
 const full = new Intl.NumberFormat('en-US');
 const plural = (count: number, word: string) =>
   `${full.format(count)} ${word}${count === 1 ? '' : 's'}`;
@@ -48,7 +48,7 @@ function Volume({ volume }: { volume: ObservationListRow['volume24h'] }) {
   return (
     // Above the cell's link, so hovering the count shows both counts.
     <span title={words} className={cn('relative z-10', total ? 'text-ink' : 'text-ink-mid')}>
-      <span aria-hidden="true">{compact.format(total)}</span>
+      <span aria-hidden="true">{compactNumber.format(total)}</span>
       <span className="sr-only">{words} in 24 h</span>
     </span>
   );

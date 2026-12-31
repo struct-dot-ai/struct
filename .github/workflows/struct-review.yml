@@ -145,12 +145,15 @@ jobs:
       - name: Review trusted base and proposed Git objects
         if: steps.source.outputs.current == 'true'
         timeout-minutes: 30
-        uses: openai/codex-action@52fe01ec70a42f454c9d2ebd47598f9fd6893d56 # v1.11
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
         with:
           allow-bots: false
           allow-users: ${{ github.actor }}
           openai-api-key: ${{ secrets.STRUCT_REVIEW_AZURE_KEY }}
           responses-api-endpoint: https://${{ vars.STRUCT_REVIEW_AZURE_RESOURCE }}.openai.azure.com/openai/v1/responses
+          # Keep the CLI pinned while openai/codex-action#169 is open: the
+          # action's 5s output-drain bound (v1.13+) only applies after the
+          # codex process exits.
           codex-version: 0.160.1
           model: gpt-6.1-sol
           effort: high

@@ -45,6 +45,7 @@ import {
 } from '../cli/runtime.js';
 import { channelLabel, channelPath } from '../cli/slack-channels.js';
 import { integerOption, resourceId } from '../cli/validation.js';
+import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 
 export const DEPLOY_SOURCE_LABELS: Record<string, string> = {
@@ -180,7 +181,7 @@ function providerSettings(provider: string, options: SettingsSetOptions): Record
   if (options.logGroups !== undefined) {
     if (provider !== 'aws') {
       throw usageError(
-        '--log-groups is an AWS setting: struct agent jobs monitoring settings set aws --log-groups g1,g2'
+        `--log-groups is an AWS setting: ${selectedCommand()} agent jobs monitoring settings set aws --log-groups g1,g2`
       );
     }
     fields.logGroupNames = options.logGroups
@@ -191,7 +192,7 @@ function providerSettings(provider: string, options: SettingsSetOptions): Record
   if (options.logFilter !== undefined) {
     if (provider !== 'gcp') {
       throw usageError(
-        `--log-filter is a Google Cloud setting: struct agent jobs monitoring settings set gcp --log-filter 'resource.type="cloud_run_revision"'`
+        `--log-filter is a Google Cloud setting: ${selectedCommand()} agent jobs monitoring settings set gcp --log-filter 'resource.type="cloud_run_revision"'`
       );
     }
     // A Cloud Logging filter fragment ANDed into the telemetry overview read; empty clears it.
@@ -204,7 +205,7 @@ function providerSettings(provider: string, options: SettingsSetOptions): Record
     }
     if (provider !== 'azure') {
       throw usageError(
-        `${flag} is an Azure setting: struct agent jobs monitoring settings set azure ${flag} <value>`
+        `${flag} is an Azure setting: ${selectedCommand()} agent jobs monitoring settings set azure ${flag} <value>`
       );
     }
     // The server checks the format; an empty value clears the setting.
@@ -341,18 +342,18 @@ export async function automonitorsCheckCommand(provider: string): Promise<void> 
 export async function automonitorsSettingsSetCommand(options: SettingsSetOptions): Promise<void> {
   if (options.logGroups !== undefined) {
     throw usageError(
-      '--log-groups is an AWS setting: struct agent jobs monitoring settings set aws --log-groups g1,g2'
+      `--log-groups is an AWS setting: ${selectedCommand()} agent jobs monitoring settings set aws --log-groups g1,g2`
     );
   }
   if (options.logFilter !== undefined) {
     throw usageError(
-      `--log-filter is a Google Cloud setting: struct agent jobs monitoring settings set gcp --log-filter '…'`
+      `--log-filter is a Google Cloud setting: ${selectedCommand()} agent jobs monitoring settings set gcp --log-filter '…'`
     );
   }
   for (const [option, flag] of AZURE_FLAGS) {
     if (options[option] !== undefined) {
       throw usageError(
-        `${flag} is an Azure setting: struct agent jobs monitoring settings set azure ${flag} <value>`
+        `${flag} is an Azure setting: ${selectedCommand()} agent jobs monitoring settings set azure ${flag} <value>`
       );
     }
   }
@@ -473,7 +474,7 @@ export async function automonitorsChannelsListCommand(): Promise<void> {
               `${channelLabel(c)}  ${c.channelId}${c.isDefault ? '  default' : ''}  sensitivity ${c.sensitivity}${c.description ? `\n    ${plainText(c.description)}` : ''}`
           )
           .join('\n')
-      : 'No alert channels. Add one with `struct agent jobs triage channels add <channel>`.'
+      : `No alert channels. Add one with \`${selectedCommand()} agent jobs triage channels add <channel>\`.`
   );
 }
 

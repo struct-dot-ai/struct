@@ -1,6 +1,9 @@
 import { cn } from '../cn';
 import { focusRing } from '../classes';
+import { InfoMark } from '../redesign/InfoMark';
+import { formatCount } from './format';
 import { STATE_WORDS, type ServiceState } from './health';
+import { signalEntries, type ServiceSignals, type SignalsWindow } from './signals';
 
 /** One point of a series over the page's range: when, and its value or a gap. */
 export type RangePoint = { at: number; value: number | null };
@@ -109,6 +112,46 @@ export function TextButton({ children, onClick }: { children: string; onClick: (
     >
       {children}
     </button>
+  );
+}
+
+/** A service's active signals with compact record counts; unavailable if omitted by truncation. */
+export function SignalChips({
+  signals,
+  truncated = false,
+}: {
+  signals: ServiceSignals | undefined;
+  truncated?: boolean;
+}) {
+  const entries = signalEntries(signals);
+  if (!entries.length) {
+    return truncated ? <span className="text-ink-mid">Unavailable</span> : '–';
+  }
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      {entries.map(({ key, label, count }) => (
+        <span
+          key={key}
+          className="border-edge bg-fill-code inline-flex items-baseline gap-1 whitespace-nowrap rounded-[4px] border px-1.5 py-0.5 text-[11px] leading-none"
+        >
+          <span className="text-ink-sec">{label}</span>
+          <span className="text-ink-mid tabular-nums">{formatCount(count)}</span>
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/** Explains the signal-count window and the endpoint's forward-timestamp allowance. */
+export function SignalsInfo({ window }: { window: SignalsWindow }) {
+  const skew =
+    'Trace and log counts include records timestamped up to 1 day ahead for clock skew; metric counts have no upper timestamp bound.';
+  return (
+    <InfoMark label="About signal counts">
+      {window.matchesRange
+        ? `Counts come from GET /api/telemetry/services starting ${window.longLabel.replace(/^last /, '')} ago. ${skew}`
+        : `Counts cover the last 7 days because GET /api/telemetry/services does not support fixed ranges or ranges under 1 minute. ${skew}`}
+    </InfoMark>
   );
 }
 

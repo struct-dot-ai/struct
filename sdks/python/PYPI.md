@@ -27,11 +27,14 @@ struct.init(
 
 For Django, set `DJANGO_SETTINGS_MODULE` in the process environment before the
 app starts, or call `django.conf.settings.configure()` before `struct.init()`.
-Django's generated `manage.py` and `wsgi.py` set the variable only after an
-`init()` placed above that line has run. Without settings at `init()`, Struct
+Django's generated `manage.py`, `wsgi.py` and `asgi.py` set the variable only after
+an `init()` placed above that line has run. Without settings at `init()`, Struct
 leaves Django untraced so the app keeps its own settings, and logs one warning on
-the `struct_sdk.auto` logger. Setting the variable later does not turn Django
-tracing on; restart the process with it set.
+the `struct_sdk.auto` logger. You see it only if the app sets up logging before
+Struct starts, so if Django requests are missing in Struct, check the variable
+first. Setting it later does not turn Django tracing on; restart the process with
+it set. `manage.py runserver` with auto-reload is traced without the variable,
+because the process that answers requests gets it from the one that started it.
 
 The SDK supports Python 3.10 and later. [Python setup guide](https://docs.struct.ai/observability/instrumentation/python)
 

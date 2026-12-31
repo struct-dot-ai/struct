@@ -7195,7 +7195,7 @@ async fn leading_columns_with_quoted_types_pass_the_deadline_in_clickhouse() {
 /// `sharing` refuses a client that does not combine, and a second provider on a clone of a client
 /// that already shares, with the documented messages. The refused second provider never replaces
 /// the first: a clone kept from before writes a batch once, asking only the first provider, which
-/// gets its grant back, and the byte bound is free again.
+/// gets its grant back once, soon after the acknowledgement, and the byte bound is free again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provider() {
     let message = |payload: Box<dyn std::any::Any + Send>| {
@@ -7256,9 +7256,9 @@ async fn sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provi
         "the refused one never is"
     );
     assert_eq!(stand.inserts_into("observation_events").len(), 1);
-    assert_eq!(*first.released.lock().unwrap(), vec![[7; 16]]);
-    assert!(first.writing.lock().unwrap().is_empty());
+    until(|| first.writing.lock().unwrap().is_empty()).await;
     drop(within(typed.clickhouse.reserve(BYTES)).await.unwrap());
+    assert_eq!(*first.released.lock().unwrap(), vec![[7; 16]]);
 }
 
 /// A leading column named like a part of the insert statement, `Owner FORMAT Label` or

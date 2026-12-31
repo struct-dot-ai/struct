@@ -2,8 +2,9 @@ import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { focusRing } from '../classes';
 import { cn } from '../cn';
-import { StateMark, TextButton } from './parts';
+import { SignalChips, SignalsInfo, StateMark, TextButton } from './parts';
 import { trafficLine, type ServiceRow } from './rows';
+import { signalsSummary, type SignalsWindow } from './signals';
 
 /**
  * A service that needs attention: its name (a link to `to`, when there is one), its state, its
@@ -15,6 +16,8 @@ export function AttentionTile({
   chart,
   sparkError,
   onRetry,
+  signalsWindow,
+  signalsTruncated = false,
 }: {
   row: ServiceRow;
   to?: string;
@@ -22,6 +25,8 @@ export function AttentionTile({
   sparkError: boolean;
   /** Reads the error rates of every tile again: they share one read. */
   onRetry: () => void;
+  signalsWindow?: SignalsWindow;
+  signalsTruncated?: boolean;
 }) {
   const monitor = row.monitors[0];
   return (
@@ -54,6 +59,18 @@ export function AttentionTile({
         <span className="truncate">{monitor?.name}</span>
         <span className="whitespace-nowrap tabular-nums">{trafficLine(row.traffic)}</span>
       </div>
+      {signalsWindow ? (
+        <div
+          title={signalsSummary(row.signals, signalsWindow, signalsTruncated)}
+          className="border-hair flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t pt-2 text-[11px]"
+        >
+          <SignalChips signals={row.signals} truncated={signalsTruncated} />
+          <span className="text-ink-mid inline-flex items-center gap-1 whitespace-nowrap">
+            {signalsWindow.shortLabel}
+            <SignalsInfo window={signalsWindow} />
+          </span>
+        </div>
+      ) : null}
     </article>
   );
 }

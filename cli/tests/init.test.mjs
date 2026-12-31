@@ -443,7 +443,7 @@ test('pending access avoids commands for an overridden, unselected or past-due l
   assert.deepEqual(JSON.parse(second.stdout).temporaryAccess, {
     login: 'overridden_by_struct_token',
   });
-  assert.doesNotMatch(second.stdout + second.stderr, /temporary-override|struct keys/);
+  assert.doesNotMatch(second.stdout + second.stderr, /temporary-override|keys (?:ingest|deploy) create/);
   assert.equal((await run(['orgs', 'switch', first.workspace.id])).code, 0);
   const report = JSON.parse((await run(['init', '--status', '--json'])).stdout);
   assert.deepEqual(report.temporaryAccess, { login: 'not_selected' });
@@ -482,7 +482,7 @@ test('a replaced or expired temporary token hides key commands even in the same 
       const { stdout, stderr, code } = await run(['init', flag, '--json']);
       assert.equal(code, 0, stderr);
       assert.deepEqual(JSON.parse(stdout).temporaryAccess, expected);
-      assert.doesNotMatch(stdout + stderr, /struct keys/);
+      assert.doesNotMatch(stdout + stderr, /keys (?:ingest|deploy) create/);
       for (const secret of [other, claim.accessToken, claim.claimToken]) {
         assert.ok(!(stdout + stderr).includes(secret));
       }

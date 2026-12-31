@@ -9,6 +9,7 @@
  */
 
 import { Command, type CommanderError, type ErrorOptions, type Option } from 'commander';
+import { selectedCommand } from '../config/target.js';
 
 const NOT_REPEATED = 'not repeated, in case it holds a secret';
 
@@ -53,9 +54,9 @@ export function commanderErrorMessage(error: CommanderError, command: Command | 
   const option = (matches: (candidate: Option) => boolean) => options.find(matches);
   switch (error.code) {
     case 'commander.help':
-      return 'missing command. Run `struct --help` for usage.';
+      return `missing command. Run \`${selectedCommand()} --help\` for usage.`;
     case 'commander.unknownCommand':
-      return `unknown command (${NOT_REPEATED}). Run \`struct --help\` for commands.`;
+      return `unknown command (${NOT_REPEATED}). Run \`${selectedCommand()} --help\` for commands.`;
     case 'commander.unknownOption':
       return `unknown option (${NOT_REPEATED}). Run the command with --help for its options.`;
     case 'commander.excessArguments':
@@ -113,6 +114,6 @@ export function commanderErrorMessage(error: CommanderError, command: Command | 
       return `invalid value (${NOT_REPEATED}). Run the command with --help for its usage.`;
     }
     default:
-      return `the command line could not be read (${NOT_REPEATED}). Run \`struct --help\` for usage.`;
+      return `the command line could not be read (${NOT_REPEATED}). Run \`${selectedCommand()} --help\` for usage.`;
   }
 }

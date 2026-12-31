@@ -131,15 +131,22 @@ def patch(sdk: StructSDK) -> None:
 
     if _active_processor is not None:
         return
-    TracingProcessor.register(StructTracingProcessor)
-    processor = StructTracingProcessor(
+
+    class RegisteredProcessor(StructTracingProcessor, TracingProcessor):
+        """``StructTracingProcessor``, which must import without the Agents SDK, plus
+        the Agents SDK's do-nothing default for every callback Struct has no use
+        for. From 0.27.0 that SDK looks each one up on the processor's class and
+        logs an error when it is missing."""
+
+    # Python won't create a processor that lacks a required callback. If a later
+    # release adds one, use the body it inherits rather than record no runs.
+    RegisteredProcessor.__abstractmethods__ = frozenset()
+    processor = RegisteredProcessor(
         sdk,
         sdk.get_tracer(_TRACER_NAME),
         sdk.get_logger(_TRACER_NAME) if sdk.emit_events else None,
     )
-    # A virtual subclass (registered above): the class itself must import
-    # without the Agents SDK installed.
-    add_trace_processor(processor)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    add_trace_processor(processor)
     _active_processor = processor
 
 
@@ -223,25 +230,25 @@ class StructTracingProcessor:
 
     # ── TracingProcessor interface ──────────────────────────────────────────
 
-    def on_trace_start(self, agents_trace: Any) -> None:
+    def on_trace_start(self, trace: Any) -> None:
         from struct_sdk.core import _safe
 
-        _safe(lambda: self._trace_start(agents_trace), site="openai_agents.on_trace_start")
+        _safe(lambda: self._trace_start(trace), site="openai_agents.on_trace_start")
 
-    def on_trace_end(self, agents_trace: Any) -> None:
+    def on_trace_end(self, trace: Any) -> None:
         from struct_sdk.core import _safe
 
-        _safe(lambda: self._trace_end(agents_trace), site="openai_agents.on_trace_end")
+        _safe(lambda: self._trace_end(trace), site="openai_agents.on_trace_end")
 
-    def on_span_start(self, agents_span: Any) -> None:
+    def on_span_start(self, span: Any) -> None:
         from struct_sdk.core import _safe
 
-        _safe(lambda: self._span_start(agents_span), site="openai_agents.on_span_start")
+        _safe(lambda: self._span_start(span), site="openai_agents.on_span_start")
 
-    def on_span_end(self, agents_span: Any) -> None:
+    def on_span_end(self, span: Any) -> None:
         from struct_sdk.core import _safe
 
-        _safe(lambda: self._span_end(agents_span), site="openai_agents.on_span_end")
+        _safe(lambda: self._span_end(span), site="openai_agents.on_span_end")
 
     def shutdown(self) -> None:
         from struct_sdk.core import _safe

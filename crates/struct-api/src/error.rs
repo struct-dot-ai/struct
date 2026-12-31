@@ -171,6 +171,15 @@ impl ApiError {
         )
     }
 
+    /// 404 for a route the contract lists as `elsewhere`: another service answers it.
+    pub fn not_available() -> Self {
+        Self::typed(
+            StatusCode::NOT_FOUND,
+            "not_available",
+            "Another service answers this route. This server does not serve it.",
+        )
+    }
+
     /// 413 for a body over the configured limit; nothing past the limit was read.
     pub fn request_too_large() -> Self {
         Self::typed(

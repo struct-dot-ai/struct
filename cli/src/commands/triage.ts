@@ -25,6 +25,7 @@ import { callSetup } from '../api/setup.js';
 import { resolveCredential } from '../auth/credentials.js';
 import { info, result, usageError } from '../cli/runtime.js';
 import { channelLabel, channelPath } from '../cli/slack-channels.js';
+import { selectedCommand } from '../config/target.js';
 
 export const TRIAGE_SOURCES = ['slack'] as const;
 export type TriageSource = (typeof TRIAGE_SOURCES)[number];
@@ -53,7 +54,7 @@ function viewText(view: SlackTriageView): string {
     : 'Auto Monitors: not available';
   const channels = view.channels ?? [];
   if (!channels.length) {
-    return `Slack triage: no channels yet (${autoMonitors}).\nAdd one with \`struct agent jobs triage slack add <#channel>\`.`;
+    return `Slack triage: no channels yet (${autoMonitors}).\nAdd one with \`${selectedCommand()} agent jobs triage slack add <#channel>\`.`;
   }
   const width = Math.max(...channels.map((channel) => channelLabel(channel).length));
   return [

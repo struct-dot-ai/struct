@@ -10,6 +10,7 @@
 //!   [`configuration`] (what a draft makes of the published state), [`definitions`] (stored
 //!   definitions read back), [`encoding`] (the encodings of a compiled definition).
 
+pub mod archive;
 pub mod artifacts;
 pub mod catalog;
 pub mod compiler;

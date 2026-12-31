@@ -5,6 +5,7 @@ import type { TableRow } from './documents';
 import type { ServiceMonitor } from './health';
 import { arrangeRows, attentionNames, serviceRows, trafficLine } from './rows';
 import { ServicesOverview } from './ServicesOverview';
+import { signalsWindowFor, type ServiceSignals, type SignalsWindow } from './signals';
 
 const firing: ServiceMonitor = {
   id: 'mon_1',
@@ -21,13 +22,19 @@ function renderOverview({
   inventory = [] as string[],
   traffic = [] as TableRow[],
   monitors = new Map<string, ServiceMonitor[]>(),
+  signals = undefined as ReadonlyMap<string, ServiceSignals> | undefined,
+  signalsWindow = undefined as SignalsWindow | undefined,
+  signalsTruncated = false,
   linkFor = (name: string) => `/services/${encodeURIComponent(name)}` as string | undefined,
   sparkError = false,
   onRetrySparks = vi.fn(),
   trafficTruncated = false,
   inventoryTruncated = false,
 } = {}) {
-  const { attention, healthy } = arrangeRows(serviceRows(inventory, traffic, monitors), '');
+  const { attention, healthy } = arrangeRows(
+    serviceRows(inventory, traffic, monitors, signals),
+    ''
+  );
   return render(
     <MemoryRouter>
       <ServicesOverview
@@ -39,6 +46,8 @@ function renderOverview({
         onRetrySparks={onRetrySparks}
         trafficTruncated={trafficTruncated}
         inventoryTruncated={inventoryTruncated}
+        signalsWindow={signalsWindow}
+        signalsTruncated={signalsTruncated}
       />
     </MemoryRouter>
   );
@@ -180,5 +189,100 @@ describe('ServicesOverview', () => {
     expect(
       screen.getByText('Showing the 1,000 services with the most spans in the last 7 days.')
     ).toBeInTheDocument();
+  });
+
+  it('shows signal chips, record counts and window when signalsWindow is provided', () => {
+    const signals = new Map<string, ServiceSignals>([
+      ['orders-api', { traces: 12450, logs: 3100, metrics: 9640 }],
+      ['struct-ingest', { metrics: 4820 }],
+      ['audit-logger', { logs: 42 }],
+      ['checkout-api', { metrics: 1200 }],
+    ]);
+    renderOverview({
+      inventory: ['orders-api', 'struct-ingest', 'quiet-api'],
+      traffic: table(['orders-api', { requests: 12.5, error_rate: 0.4, p95: 81 }]),
+      monitors: new Map([['checkout-api', [firing]]]),
+      signals,
+      signalsWindow: signalsWindowFor({ range: '1h' }),
+    });
+    const tile = screen.getByRole('article', { name: 'checkout-api' });
+    const tileText = ['Metrics', '1.2K', 'last 1h', '– · – · –'];
+    for (const t of tileText) expect(within(tile).getByText(t)).toBeVisible();
+
+    const healthy = screen.getByRole('region', { name: 'Healthy' });
+    const cols = within(healthy).getAllByRole('columnheader');
+    expect(cols.map((c) => c.textContent?.replace(/i$/, ''))).toEqual([
+      'Service',
+      'Signals (last 1h)',
+      'Requests',
+      'Errors',
+      'p95',
+    ]);
+    const rows = within(healthy).getAllByRole('row').slice(1);
+    const names = ['orders-api', 'audit-logger', 'quiet-api', 'struct-ingest'];
+    expect(rows.map((r) => within(r).getByRole('link').textContent)).toEqual(names);
+    const ordersSignals = within(rows[0]).getAllByRole('cell')[1];
+    expect(ordersSignals).toHaveAttribute(
+      'title',
+      'Traces: 12,450 · Logs: 3,100 · Metrics: 9,640 (last 1 hour)'
+    );
+    expect(ordersSignals).toHaveTextContent('Traces12.5KLogs3.1KMetrics9.6K');
+    const ingestCells = within(rows[3]).getAllByRole('cell');
+    expect(ingestCells[1]).toHaveAttribute('title', 'Metrics: 4,820 (last 1 hour)');
+    expect(ingestCells.slice(1).map((c) => c.textContent)).toEqual(['Metrics4.8K', '–', '–', '–']);
+    for (const cell of ingestCells) {
+      expect(cell).toHaveClass('relative');
+      expect(cell.querySelector('a')).toHaveAttribute('href', '/services/struct-ingest');
+    }
+    expect(within(rows[3]).getAllByRole('link')).toHaveLength(1);
+    const quietSignals = within(rows[2]).getAllByRole('cell')[1];
+    expect(quietSignals).toHaveAttribute('title', 'No telemetry records in the last 1 hour');
+    expect(quietSignals).toHaveTextContent('–');
+  });
+
+  it('notes fallback to 7-day counts on fixed ranges and marks omitted counts unavailable when truncated', async () => {
+    const infoBtn = (el: HTMLElement) =>
+      within(el).getByRole('button', { name: 'About signal counts' });
+    const fallback = signalsWindowFor({ from: '2026-12-28T08:00:00Z', to: '2026-12-28T09:00:00Z' });
+    const shared = {
+      inventory: ['struct-ingest'],
+      traffic: table(['z-late-busy', { requests: 9.1, error_rate: 0.1, p95: 40 }]),
+      monitors: new Map([['z-late-alert', [firing]]]),
+      signals: new Map<string, ServiceSignals>([['struct-ingest', { metrics: 5 }]]),
+      signalsTruncated: true,
+    };
+    const r1 = renderOverview({ ...shared, inventoryTruncated: true, signalsWindow: fallback });
+    fireEvent.focus(infoBtn(screen.getByRole('region', { name: 'Healthy' })));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(/up to 1 day ahead/);
+    const invMsg = 'Showing the first 1,000 services by name in the last 7 days.';
+    expect(screen.getByText(invMsg)).toBeVisible();
+    expect(screen.queryByText(/Signal counts are shown/)).not.toBeInTheDocument();
+
+    const tip = 'Signal counts unavailable (last 7 days; response truncated at 1,000 services)';
+    const lateTile = screen.getByRole('article', { name: 'z-late-alert' });
+    expect(within(lateTile).getByText('Unavailable')).toBeVisible();
+    expect(lateTile.querySelector('[title*="Signal counts unavailable"]')).toHaveAttribute(
+      'title',
+      tip
+    );
+    const lateRow = screen.getAllByRole('row').find((r) => r.textContent?.includes('z-late-busy'))!;
+    const lateCell = within(lateRow).getAllByRole('cell')[1];
+    expect(lateCell).toHaveTextContent('Unavailable');
+    expect(lateCell).toHaveAttribute('title', tip);
+    r1.unmount();
+
+    const r2 = renderOverview({
+      monitors: new Map([['z-late-alert', [firing]]]),
+      signals: new Map(),
+      signalsWindow: fallback,
+    });
+    fireEvent.focus(infoBtn(screen.getByRole('article', { name: 'z-late-alert' })));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(/does not support fixed ranges/);
+    r2.unmount();
+
+    renderOverview({ ...shared, signalsWindow: signalsWindowFor({ range: '30d' }) });
+    const sigMsg =
+      'Signal counts are shown for the first 1,000 services by name in the last 30 days.';
+    expect(screen.getByText(sigMsg)).toBeVisible();
   });
 });

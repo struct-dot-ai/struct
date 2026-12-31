@@ -48,7 +48,7 @@ export {
   type TableRow,
   type TimeWindow,
 } from './services/documents';
-export { formatMs, formatPercent, formatRate } from './services/format';
+export { formatCount, formatMs, formatPercent, formatRate } from './services/format';
 export {
   monitorsByService,
   monitorState,
