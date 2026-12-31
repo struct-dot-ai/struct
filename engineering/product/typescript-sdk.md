@@ -163,6 +163,19 @@ See the tests `uses the last counts Anthropic sends` and
 
 Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
 
+Anthropic's message threads and tool runner consume a provider stream and return a separate stream to
+the application. Observe the provider stream for the answer and token counts, and the application
+stream to distinguish early exit from explicit cancellation. Leaving the loop applies only to that
+request, not to other requests sharing its abort signal. Each request gets a Struct span, including
+retries and resumptions. If Struct can't follow the provider stream, end the span as a success without
+token counts. If the package itself fails to create the stream, record the failure.
+
+See the tests `leaves the counts out if Struct can't follow the stream, which the app still gets`,
+`leaving a thread ends only its own request when another stream shares the signal` and
+`reports a failure making the helper's stream and passes the original error through`.
+
+Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
+
 All of this needs the application to read the stream through the package. If it takes the raw response
 with `.asResponse()`, Struct can't see the stream end. End the span when the headers arrive, as a
 success and without token counts. A later abort or failure doesn't change it.
@@ -476,8 +489,12 @@ Verified by: [async-resource.test.ts](../../sdks/node/test/otel-hosts/async-reso
 
 ## SDK-TS-36 — Both CommonJS require() and ESM import() copies of model libraries are instrumented
 
-Instrument both CommonJS and ESM copies on supported Node versions. A mixed application must produce
-one span per operation even if a module loaded before initialization.
+Instrument both CommonJS and ESM copies on supported Node versions. Struct must produce one span per
+operation even if a module loaded before initialization. When LangChain owns the operation, Struct's
+provider integration still defers to it. This does not exclude spans from other libraries.
+With `start` or `register` plus `struct.init()`, `@anthropic-ai/sdk` 0.134.0 and later can also send
+`anthropic.messages.create`. Where both spans carry the model operation and usage, calls and tokens
+count twice. This includes streamed tool runners and message threads on 1.2.0 and later.
 
 See the test `gets one chat span per OpenAI, Anthropic and LangChain call through require() and import(), and unpatch restores both copies`.
 

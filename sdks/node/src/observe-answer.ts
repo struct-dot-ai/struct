@@ -3,13 +3,18 @@ import { reportSuppressed, safe, type InternalLogger } from "./core.js";
 /** How a provider call ended. Exactly one of these runs, once. */
 export interface AnswerObserver {
   /** The answer, as the package parsed it. */
-  parsed(answer: unknown): void;
+  parsed(answer: unknown, byHelper?: boolean): void;
   /**
    * Struct won't see the answer: the app took the raw response, at `endTime`, or Struct can't follow
    * the promise.
    */
   unseen(endTime?: number): void;
   failed(err: unknown): void;
+  /**
+   * A helper of the package took the response to make its own stream from it. Resolves once `observer`
+   * will see that stream or its construction error. Left out for a call that isn't streamed.
+   */
+  streamedByHelper?(props: unknown, observer: Pick<AnswerObserver, "parsed" | "failed">): Promise<void>;
 }
 
 type Method = (...args: unknown[]) => unknown;
@@ -23,6 +28,8 @@ interface ProviderPromise extends PromiseLike<unknown> {
   responsePromise: PromiseLike<unknown>;
   /** Makes another promise for the same response. OpenAI's `responses.parse()` returns that one. */
   _thenUnwrap?: Method;
+  /** The response, unread. Anthropic's message threads and tool runner take it. */
+  _responseProps?: Method;
 }
 
 /**
@@ -55,12 +62,15 @@ export function observeAnswer(
   };
   // Struct's own part can fail on a custom promise. The call already went out: close the record, and
   // from then on leave the promise alone.
+  const giveUp = (err: unknown): void => {
+    reportSuppressed(err, `${site}.observe_answer`, logger);
+    settle((told) => told.unseen());
+  };
   const attempt = (fn: () => void): void => {
     try {
       fn();
     } catch (err) {
-      reportSuppressed(err, `${site}.observe_answer`, logger);
-      settle((told) => told.unseen());
+      giveUp(err);
     }
   };
   // Rejections stop here. The app's own promise still rejects, so none goes unhandled.
@@ -73,10 +83,11 @@ export function observeAnswer(
 
   let asked = false; // for the parsed answer, by the app or by Struct
   let rawTaken = false;
+  let helperHasIt = false;
   let latest: ProviderPromise; // what the app holds: `responses.parse()` makes a second promise
   const watch = (promise: ProviderPromise): void => {
     latest = promise;
-    const { parse, asResponse, _thenUnwrap: unwrap } = promise;
+    const { parse, asResponse, _thenUnwrap: unwrap, _responseProps: take } = promise;
     replace(promise, "parse", function (this: unknown, ...args) {
       if (asked || !waiting) return Reflect.apply(parse, this, args);
       asked = true; // even if `parse` throws, so that Struct doesn't ask again
@@ -94,6 +105,20 @@ export function observeAnswer(
       rawTaken = true;
       return Reflect.apply(asResponse, this, args);
     });
+    if (typeof take === "function" && waiting?.streamedByHelper) {
+      replace(promise, "_responseProps", function (this: unknown, ...args) {
+        const taken = Reflect.apply(take, this, args) as Promise<unknown>;
+        if (asked || !waiting) return taken;
+        helperHasIt = true;
+        return taken.then(async (props) => {
+          await waiting?.streamedByHelper?.(props, {
+            parsed: (stream) => settle((told) => told.parsed(stream, true)),
+            failed: (err) => settle((told) => told.failed(err)),
+          }).catch(giveUp);
+          return props;
+        });
+      });
+    }
     if (typeof unwrap !== "function") return;
     replace(promise, "_thenUnwrap", function (this: unknown, transform, ...rest) {
       // The model has answered, even if the app's own parser in `transform` then fails.
@@ -109,7 +134,7 @@ export function observeAnswer(
     });
   };
   const arrived = (): void => {
-    if (asked || !waiting) return;
+    if (asked || helperHasIt || !waiting) return;
     if (!rawTaken) {
       latest.parse();
       return;
