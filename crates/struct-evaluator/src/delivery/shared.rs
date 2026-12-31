@@ -17,6 +17,7 @@ use struct_notify::{
     Threshold, Webhook,
 };
 use struct_ql::parser::TextParser;
+use tokio::sync::Semaphore;
 
 pub mod cards;
 pub mod clicks;
@@ -51,6 +52,8 @@ pub struct NativeSender {
     /// The installation's schema, quoted.
     schema: String,
     notifier: Notifier,
+    /// By delivery, the turns its sends still hold ([`NativeSender::turns`]).
+    turns: std::sync::Arc<std::sync::Mutex<BTreeMap<String, std::sync::Weak<Semaphore>>>>,
     /// The web app's address, which links in alerts start with.
     web_url: Option<String>,
     /// The alert card's clock.
@@ -91,6 +94,19 @@ enum Read {
 }
 
 impl NativeSender {
+    /// Delivery `id`'s turns to send: those of its last try while a card of that try still winds
+    /// down, since it keeps its turn, and otherwise new ones.
+    fn turns(&self, id: &str) -> std::sync::Arc<Semaphore> {
+        let mut held = self.turns.lock().unwrap_or_else(|held| held.into_inner());
+        held.retain(|_, turns| turns.strong_count() > 0);
+        if let Some(turns) = held.get(id).and_then(std::sync::Weak::upgrade) {
+            return turns;
+        }
+        let turns = self.notifier.permits();
+        held.insert(id.to_string(), std::sync::Arc::downgrade(&turns));
+        turns
+    }
+
     /// A transaction on a connection taken before `until`, its statements and lock waits ended by
     /// PostgreSQL by then too.
     async fn begin_until(
@@ -464,7 +480,7 @@ impl NativeSender {
         let left =
             (lease_until - Utc::now()).num_milliseconds() as f64 / 1000.0 - RECORDING_SECONDS;
         let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(left.max(0.0));
-        let permits = self.notifier.permits();
+        let permits = self.turns(&row.id);
         let card_jobs = cards::Jobs {
             facts: card_facts.as_ref(),
             sends: routes.sends,

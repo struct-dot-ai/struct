@@ -256,7 +256,7 @@ impl CardClicks {
         };
         let ran = self
             .sender
-            .run_card(start, &facts, &setting, token, true, until);
+            .run_card(start, &facts, &setting, token, true, until, None);
         let Some(ended) = ran.await else {
             return "failed";
         };

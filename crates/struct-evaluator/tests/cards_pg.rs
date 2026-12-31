@@ -17,7 +17,8 @@
 //!   lease to lapse; until then another attempt posts nothing, and after it the card is posted
 //!   again, as the hosted service does.
 //! - a send or a click that runs out of its time gives the card back: a post Slack takes late is the
-//!   card, and the next attempt, group, click and all-clear go ahead;
+//!   card, a chart shared late gets the card's words back, and the next attempt, group, click and
+//!   all-clear go ahead; until then it counts as one of the receivers its delivery sends to at once;
 //! - a destination holding its Slack app's signing secret posts the card with its mute menu; a
 //!   click signed by that app within five minutes mutes the card in its channel (a worse reminder
 //!   then edits it and replies nothing) and Unmute lifts it; a click signed otherwise, by another
@@ -984,7 +985,10 @@ impl struct_evaluator::delivery::cards::ChartSeries for ThreeRoutes {
         _window_seconds: i64,
         _bucket_seconds: i64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
-        Box::pin(async { Err("not asked here".to_string()) })
+        let at = |ago: i64| Utc::now() - chrono::TimeDelta::minutes(5 * ago);
+        let bucket = |ago| json!({"at": at(ago), "value": 5.8});
+        let buckets: Vec<Value> = (0..12).rev().map(bucket).collect();
+        Box::pin(async move { Ok(json!({"buckets": buckets})) })
     }
 
     fn read_groups(
@@ -1957,6 +1961,25 @@ fn hurried(slack: &Slack, pool: &PgPool) -> NativeSender {
     slack.limited(pool, limits)
 }
 
+/// A sender whose cards have charts and whose sends have six seconds; none on a machine without the
+/// chart font.
+fn charted(slack: &Slack, pool: &PgPool) -> Option<NativeSender> {
+    let path = Path::new(struct_alerts_png::DEFAULT_FONT_PATH);
+    if !path.exists() {
+        eprintln!("skipped: no chart font at {}", path.display());
+        return None;
+    }
+    let limits = struct_notify::Limits {
+        per_send: Duration::from_secs(6),
+        concurrency: 10,
+    };
+    let charts = struct_evaluator::delivery::cards::Charts::new(
+        struct_alerts_png::Font::load(path).unwrap(),
+        Arc::new(ThreeRoutes),
+    );
+    Some(slack.limited(pool, limits).with_charts(charts))
+}
+
 /// Slack's answer to a post or an edit, `seconds` after it took it.
 fn late(seconds: u64) -> Value {
     json!({"hold": seconds, "status": 200,
@@ -2093,4 +2116,224 @@ async fn a_group_joins_its_card_after_a_try_that_ran_out_of_time() {
     assert_eq!(posted, 1, "{:#?}", slack.requests());
     let anchor = details_of(&pool, "f_1").await;
     assert_eq!(card(&anchor)["members"], json!(["f_1", "f_2"]));
+}
+
+/// How many calls of `method` the stand-in took for files since `mark` of its journal.
+fn file_calls(slack: &Slack, mark: usize, method: &str) -> usize {
+    journal(&slack.dir)[mark..]
+        .iter()
+        .filter(|entry| entry["files"] == true)
+        .filter(|entry| entry["request"].to_string().contains(method))
+        .count()
+}
+
+/// Why a delivery is tried again.
+fn retried(outcome: &Result<SendOutcome, SendError>) -> &str {
+    match outcome {
+        Ok(SendOutcome::Retry { error, .. }) => error.as_deref().unwrap_or_default(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Two receivers' cards on a delivery that sends to one at a time, each send with one second.
+async fn one_at_a_time(slack: &Slack, pool: &PgPool) -> NativeSender {
+    seed(pool, condition(), json!([]), json!({"facts": facts(5.8)})).await;
+    slack_receivers(pool, &["C0PLACE1", "C0PLACE2"]).await;
+    let limits = struct_notify::Limits {
+        per_send: Duration::from_secs(1),
+        concurrency: 1,
+    };
+    slack.limited(pool, limits)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_card_past_its_sends_time_keeps_its_place_until_it_ends() {
+    let pool = database().await;
+    let slack = Slack::start("cards_places").await;
+    let sender = one_at_a_time(&slack, &pool).await;
+
+    // Slack refuses the first post after two seconds and takes the second after four.
+    slack.answer_next(&[json!({"hold": 2, "status": 503}), late(4), late(0)]);
+    let mark = logs().lock().unwrap().len();
+    let page = deliver(&pool, &sender, "DISPATCH_FIRING").await;
+    let why = retried(&page);
+    assert_eq!(why.matches("ran out of time").count(), 2, "{why}");
+    let posts = || -> Vec<DateTime<Utc>> {
+        let entries = journal(&slack.dir);
+        let at = |entry: &Value| entry["at"].as_str().unwrap().parse().unwrap();
+        entries.iter().map(at).collect()
+    };
+    let first = posts();
+    let apart = (first[1] - first[0]).num_milliseconds();
+    assert!(apart >= 2000, "both posts were with Slack: {apart} ms");
+    // Each send still failed after its own second.
+    let took: Vec<u64> = logged_since(mark)
+        .lines()
+        .filter(|line| line.contains("alert not delivered") && line.contains("C0PLACE"))
+        .map(|line| line.split("took_ms=").nth(1).unwrap())
+        .map(|rest| rest.split(' ').next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(took.len(), 2, "{took:?}");
+    assert!(took.iter().all(|ms| (1000..1900).contains(ms)), "{took:?}");
+
+    // The next try posts the first card again once the second's place is free.
+    let again = deliver(&pool, &sender, "DISPATCH_FIRING").await;
+    assert!(matches!(again, Ok(SendOutcome::Delivered)), "{again:?}");
+    let posts = posts();
+    assert_eq!(posts.len(), 3, "{posts:?}");
+    assert!(
+        posts[2] - posts[1] >= chrono::TimeDelta::seconds(4),
+        "{posts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_send_is_put_off_when_no_place_is_free_before_it_must_start() {
+    let pool = database().await;
+    let slack = Slack::start("cards_no_place").await;
+    let sender = one_at_a_time(&slack, &pool).await;
+
+    // Slack answers the first post after six seconds, and the delivery has to be recorded in three.
+    slack.answer_next(&[late(6)]);
+    let row = leased(&pool, "DISPATCH_FIRING").await;
+    let began = std::time::Instant::now();
+    let lease_until = Utc::now() + chrono::TimeDelta::seconds(8);
+    let page = sender.send(String::new(), row, lease_until).await;
+    assert!(began.elapsed() < Duration::from_secs(3), "{page:?}");
+    let why = retried(&page);
+    assert!(
+        why.contains("ran out of time") && why.contains("deferred"),
+        "{why}"
+    );
+    assert_eq!(slack.requests().len(), 1, "{:#?}", slack.requests());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_chart_shared_as_the_time_runs_out_leaves_the_card_whole() {
+    for (what, words) in [
+        ("the words go back", late(0)),
+        ("the words are refused", json!({"status": 503})),
+        ("the delivery is dropped", late(0)),
+    ] {
+        let pool = database().await;
+        seed(&pool, condition(), json!([]), json!({"facts": facts(5.8)})).await;
+        let slack = Slack::start("cards_late_share").await;
+        let Some(sender) = charted(&slack, &pool) else {
+            return;
+        };
+
+        // The chart is shared as an image alone, and nobody waits any more when Slack answers.
+        slack.answer_next(&[late(0), late(6), words]);
+        let page = deliver(&pool, &sender, "DISPATCH_FIRING");
+        if what == "the delivery is dropped" {
+            let shared = async {
+                while slack.requests().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                page = page => panic!("{what}: {page:?}"),
+                _ = shared => {}
+            }
+        } else {
+            assert_ends(&page.await, &OUT_OF_TIME, what);
+        }
+
+        // The edit after it puts the words back all the same.
+        let stored = given_back(&pool, what).await;
+        let worded = |request: &(String, Value)| {
+            let attachments = request.1["attachments"].as_array();
+            attachments.is_some_and(|attachments| !attachments.is_empty())
+        };
+        let shown: Vec<bool> = slack.requests().iter().map(worded).collect();
+        assert_eq!(shown, [true, false, true], "{what}");
+        let refused = what == "the words are refused";
+        assert_eq!(card(&stored)["file_id"].is_string(), !refused, "{stored}");
+        assert_eq!(card(&stored)["digest"].is_null(), refused, "{stored}");
+        let deleted = file_calls(&slack, 0, "files.delete");
+        assert_eq!(deleted, usize::from(refused), "{what}");
+
+        // The next try leaves a whole card alone, and puts refused words back without a new post.
+        let again = deliver(&pool, &sender, "DISPATCH_FIRING").await;
+        assert!(matches!(again, Ok(SendOutcome::Delivered)), "{again:?}");
+        let requests = slack.requests();
+        assert_eq!(requests.len() > 3, refused, "{what}: {requests:#?}");
+        assert!(worded(requests.last().unwrap()), "{what}: {requests:#?}");
+        let posted = |request: &&(String, Value)| request.0 == "chat.postMessage";
+        assert_eq!(requests.iter().filter(posted).count(), 1, "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn an_all_clear_out_of_time_deletes_the_chart_it_cannot_show() {
+    let pool = database().await;
+    seed(&pool, condition(), json!([]), json!({"facts": facts(5.8)})).await;
+    let slack = Slack::start("cards_unshown_chart").await;
+    let Some(sender) = charted(&slack, &pool) else {
+        return;
+    };
+    let page = deliver(&pool, &sender, "DISPATCH_FIRING").await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    unnamed(
+        "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Slack is still processing the closing chart when the time runs out, and no check follows.
+    std::fs::write(slack.dir.join("files-ready-ms"), "600000").unwrap();
+    let mark = journal(&slack.dir).len();
+    let clear = deliver(&pool, &sender, "DISPATCH_RESOLVED").await;
+    assert_ends(&clear, &OUT_OF_TIME, "the all-clear");
+    given_back(&pool, "the all-clear").await;
+    assert_eq!(file_calls(&slack, mark, "files.completeUploadExternal"), 1);
+    assert_eq!(file_calls(&slack, mark, "files.delete"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_late_card_is_kept_when_its_delivery_is_dropped_or_the_database_is_busy() {
+    for what in [
+        "a dropped delivery",
+        "a locked firing",
+        "no free connection",
+    ] {
+        let pool = database().await;
+        seed(&pool, condition(), json!([]), json!({"facts": facts(5.8)})).await;
+        let slack = Slack::start("cards_late_busy").await;
+        let sender = hurried(&slack, &pool);
+
+        slack.answer_next(&[late(3)]);
+        let page = deliver(&pool, &sender, "DISPATCH_FIRING");
+        if what == "a dropped delivery" {
+            let page = tokio::time::timeout(Duration::from_millis(800), page).await;
+            assert!(page.is_err(), "{page:?}");
+        } else {
+            assert_ends(&page.await, &OUT_OF_TIME, what);
+            // Slack takes the post two seconds from now; its state can be stored only after four.
+            let mut taken = Vec::new();
+            for _ in 0..if what == "a locked firing" { 1 } else { 4 } {
+                taken.push(pool.begin().await.unwrap());
+            }
+            unnamed("SELECT 1 FROM struct.monitor_firings WHERE id = 'f_1' FOR UPDATE")
+                .execute(&mut *taken[0])
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let stored = unnamed("SELECT evaluation_details FROM struct.monitor_firings");
+            let stored: Value = stored.fetch_one(&mut *taken[0]).await.unwrap().get(0);
+            assert!(card(&stored)["ts"].is_null(), "{what}: {stored}");
+        }
+
+        let stored = given_back(&pool, what).await;
+        assert_eq!(card(&stored)["ts"], "1797000000.000100", "{what}: {stored}");
+        let again = deliver(&pool, &sender, "DISPATCH_FIRING").await;
+        assert!(matches!(again, Ok(SendOutcome::Delivered)), "{again:?}");
+        assert_eq!(slack.requests().len(), 1, "{what}: {:#?}", slack.requests());
+    }
 }

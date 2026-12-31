@@ -76,7 +76,7 @@ use struct_alerts_png::Font;
 use struct_notify::{Delivery, Destination, Outcome, Post, Receiver, Secret, Sent, Update};
 use struct_ql::json::Json;
 use struct_ql::parser::TextParser;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use super::{q, NativeSender, Planned};
@@ -1491,7 +1491,7 @@ pub(super) struct Jobs<'a> {
     pub until: DateTime<Utc>,
     /// For the log lines.
     pub delivery: &'a Delivery,
-    pub permits: &'a Semaphore,
+    pub permits: &'a Arc<Semaphore>,
 }
 
 impl NativeSender {
@@ -1527,7 +1527,9 @@ impl NativeSender {
     ///
     /// It is a task of its own, which outlives the send only to wind down: the answer of a Slack
     /// message in flight is taken, and the card's lease given back, so the next attempt, an
-    /// all-clear or a click goes ahead instead of waiting out the lease ([`while_waited`]).
+    /// all-clear or a click goes ahead instead of waiting out the lease ([`while_waited`]). It keeps
+    /// its delivery's `turn` to the end (a click has none), so no more receivers are sent to at once.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_card(
         &self,
         start: CardEvent,
@@ -1536,6 +1538,7 @@ impl NativeSender {
         token: Secret,
         mutes: bool,
         until: DateTime<Utc>,
+        turn: Option<OwnedSemaphorePermit>,
     ) -> Option<Ended> {
         let per_send = self.notifier.limits().per_send;
         let until = until.max(Utc::now() + per_send + WIND_DOWN);
@@ -1543,6 +1546,7 @@ impl NativeSender {
         let (now, site) = (setting.now, setting.site.to_string());
         let (waiting, waited) = watch::channel(());
         let task = tokio::spawn(async move {
+            let _turn = turn;
             let setting = Setting {
                 now,
                 site: &site,
@@ -1582,12 +1586,28 @@ impl NativeSender {
             };
             let mutes = offers_mutes(receiver);
             async move {
-                if Instant::now() + per_send > jobs.deadline {
-                    return Err("deferred: too little time was left to send before the deadline");
-                }
-                self.run_card(start, facts, jobs.setting, token, mutes, jobs.until)
-                    .await
-                    .ok_or("the alert card's operation ran out of time")
+                // A card that winds down keeps its turn past its send's time, so a turn is waited
+                // for only while a send could still start.
+                let latest = jobs.deadline.checked_sub(per_send).unwrap_or(jobs.deadline);
+                let turn = jobs.permits.clone().acquire_owned();
+                let turn = tokio::time::timeout_at(latest, turn).await;
+                let started = std::time::Instant::now();
+                let ran = match turn {
+                    Ok(Ok(turn)) if Instant::now() + per_send <= jobs.deadline => self
+                        .run_card(
+                            start,
+                            facts,
+                            jobs.setting,
+                            token,
+                            mutes,
+                            jobs.until,
+                            Some(turn),
+                        )
+                        .await
+                        .ok_or("the alert card's operation ran out of time"),
+                    _ => Err("deferred: too little time was left to send before the deadline"),
+                };
+                (ran, started)
             }
         };
         let sends = jobs.sends.iter().map(|(receiver, interval)| {
@@ -1606,9 +1626,8 @@ impl NativeSender {
                     log(jobs.delivery, &sent, Operation::Send);
                     return sent;
                 }
-                let _permit = jobs.permits.acquire().await;
-                let started = std::time::Instant::now();
-                let outcome = match run.await {
+                let (ran, started) = run.await;
+                let outcome = match ran {
                     Ok(ended) => ended.outcome(),
                     Err(why) if why.starts_with("deferred") => Outcome::Retriable {
                         kind: "deferred".into(),
@@ -1645,9 +1664,8 @@ impl NativeSender {
                     );
                     return;
                 }
-                let _permit = jobs.permits.acquire().await;
-                let started = std::time::Instant::now();
-                let failed = match run.await {
+                let (ran, started) = run.await;
+                let failed = match ran {
                     Ok(ended) => match (&ended.outcome, &ended.failure) {
                         (_, Some(failure)) => Some(failure.outcome()),
                         (None, None) => Some(ended.outcome()),

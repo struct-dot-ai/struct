@@ -229,8 +229,12 @@ impl Notifier {
             let delivery = Arc::clone(&delivery);
             let permits = Arc::clone(permits);
             running.spawn(async move {
-                let _permit = permits.acquire_owned().await;
-                let sent = if Instant::now() + notifier.limits.per_send > deadline {
+                // The caller's own sends may keep a turn past their time, so one is waited for only
+                // while a send could still start.
+                let per_send = notifier.limits.per_send;
+                let latest = deadline.checked_sub(per_send).unwrap_or(deadline);
+                let turn = tokio::time::timeout_at(latest, permits.acquire_owned()).await;
+                let sent = if turn.is_err() || Instant::now() + per_send > deadline {
                     let sent = Sent {
                         receiver_id: receiver.id.clone(),
                         kind: receiver.destination.kind(),
@@ -410,6 +414,29 @@ mod tests {
             unreachable!()
         };
         assert_eq!(retry_after, Some(Duration::from_secs(30)));
+    }
+
+    #[tokio::test]
+    async fn a_send_waits_for_its_turn_only_while_it_could_still_start() {
+        let delivery = serde_json::json!({
+            "action": "page",
+            "monitor": {"id": "m_1", "name": "Checkout errors", "severity": "critical"},
+            "firing": {"id": "f_1", "fingerprint": "fp_1", "started_at": "2026-12-08T12:00:00Z"},
+        });
+        let delivery: Delivery = serde_json::from_value(delivery).unwrap();
+        let slack = serde_json::json!({"channel": "C0ALERTS", "token": "a-token"});
+        let receivers = [Receiver {
+            id: "slack:C0ALERTS".into(),
+            destination: Destination::Slack(serde_json::from_value(slack).unwrap()),
+        }];
+        let notifier = Notifier::new(WebhookSettings::default(), SlackSettings::default()).unwrap();
+        // The caller's own sends keep every turn.
+        let turns = Arc::new(Semaphore::new(0));
+        let deadline = Instant::now() + notifier.limits().per_send + Duration::from_millis(100);
+        let report = notifier.deliver_with_permits(&delivery, &receivers, deadline, &turns);
+        let report = tokio::time::timeout(Duration::from_secs(5), report).await;
+        let outcome = report.expect("an answer before the deadline").outcome;
+        assert!(outcome.to_string().contains("deferred"), "{outcome}");
     }
 
     #[test]

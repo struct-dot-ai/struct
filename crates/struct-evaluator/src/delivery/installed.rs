@@ -14,6 +14,7 @@ impl NativeSender {
             pool,
             schema: schema.quoted(),
             notifier,
+            turns: std::sync::Arc::default(),
             web_url,
             clock: std::sync::Arc::new(Utc::now),
             parser: std::sync::Arc::new(TextParser::new()),
