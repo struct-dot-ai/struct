@@ -453,12 +453,12 @@ fn go_support(root: &Object, target: Option<&Object>, path: &Path, problems: &mu
                 .get("event")
                 .and_then(object)
                 .is_some_and(|event| go_event(event, completion))
-                || matches!(items(emit.get("metrics")), [counter] if go_preview_counter(counter)))
+                || matches!(items(emit.get("metrics")), [metric] if go_metric(metric, &phase)))
     });
     if !valid_output {
         problems.report(Code::UnsupportedOnRuntime, &Path::Key(path, "emit"), || {
             if completion.is_some() {
-                "A Go completion emits one captured event attribute with its matching completion label, or a server-generated preview counter."
+                "A Go completion emits one captured event attribute with its completion label, one numeric metric with literal string labels, or a server-generated preview counter."
             } else {
                 "Go supports one event with at most two captured attributes, or its server-generated preview counter."
             }.into()
@@ -544,7 +544,39 @@ fn go_condition(when: &Value, phase: &Phase) -> bool {
     compatible(left, right) || compatible(right, left)
 }
 
-fn go_preview_counter(value: &Value) -> bool {
+fn go_metric(value: &Value, phase: &Phase) -> bool {
+    if go_preview_counter(value, "/emit/event") {
+        return true;
+    }
+    if phase.event == "enter" {
+        return false;
+    }
+    if go_preview_counter(value, "/emit/metrics/0") {
+        return true;
+    }
+    let Some(metric) = object(value) else {
+        return false;
+    };
+    let kind = metric
+        .get("value")
+        .and_then(field_reference)
+        .and_then(|alias| phase.declared_type(alias));
+    matches!(kind, Some("int" | "float"))
+        && matches!(
+            metric.get("type").and_then(text),
+            Some("counter" | "up_down_counter" | "gauge" | "histogram")
+        )
+        && metric
+            .get("name")
+            .and_then(text)
+            .is_some_and(|name| !name.eq_ignore_ascii_case("observation_preview"))
+        && metric.get("when").is_none()
+        && entries(metric.get("attributes")).all(|(key, value)| {
+            !key.to_ascii_lowercase().starts_with("observation_preview.") && text(value).is_some()
+        })
+}
+
+fn go_preview_counter(value: &Value, output: &str) -> bool {
     let Some(counter) = object(value) else {
         return false;
     };
@@ -560,7 +592,7 @@ fn go_preview_counter(value: &Value) -> bool {
         && attrs.len() == 3
         && attr("observation_preview.id").is_some_and(|id| !id.is_empty())
         && attr("observation_preview.observation_id").is_some_and(|id| !id.is_empty())
-        && attr("observation_preview.output") == Some("/emit/event")
+        && attr("observation_preview.output") == Some(output)
 }
 
 fn ruby_support(root: &Object, path: &Path, problems: &mut Problems) {

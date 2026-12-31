@@ -1832,6 +1832,20 @@ mod tests {
     }
 
     #[test]
+    fn go_result_metrics_are_not_their_reserved_counting_copies() {
+        for instrument in ["counter", "up_down_counter", "gauge", "histogram"] {
+            let definition = format!(
+                r#"{{"target":{{"module":"example.org/sensors","symbol":"Sample"}},
+                "at":{{"event":"return"}},"capture":{{"v":{{"type":"int","read":"result"}}}},
+                "when":{{"gt":[{{"field":"v"}},0]}},
+                "emit":{{"metrics":[{{"type":"{instrument}","name":"sensor.readings",
+                "unit":"1","value":{{"field":"v"}},"attributes":{{"sensor.mode":"test"}}}}]}}}}"#
+            );
+            check_go_preview(&definition, &["/emit/metrics/0"], true);
+        }
+    }
+
+    #[test]
     fn a_call_counter_keeps_the_hook_and_its_captures_without_conditions_or_rules() {
         let point = parse(
             r#"{"target": {"module": "m", "symbol": "f"}, "at": {"event": "return"},
