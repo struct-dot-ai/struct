@@ -240,3 +240,18 @@ pub fn standard_unit(raw: Option<&str>, metric: Option<&str>) -> Option<String> 
         .map(|(_, unit)| *unit);
     Some(foreign.unwrap_or(text).to_string())
 }
+
+/// How the name of a metric that measures a fraction of a whole ends, lower-cased (OpenTelemetry's
+/// `system.cpu.utilization`, Prometheus's `_ratio`).
+const RATIO_NAMES: [&str; 2] = ["utilization", "ratio"];
+
+/// The unit an alert card shows `metric`'s value in: `unit`, as [`standard_unit`] writes it, but
+/// none for a `1` whose metric isn't named as a fraction ([`RATIO_NAMES`]).
+///
+/// A card writes a value in `1` as a percentage. Counts are sent with `1` too, so the unit alone
+/// would write a queue of 340 jobs as `34,000%`; without a unit the card writes `340`.
+pub fn metric_unit(unit: Option<String>, metric: &str) -> Option<String> {
+    let name = metric.to_lowercase();
+    let fraction = RATIO_NAMES.iter().any(|ending| name.ends_with(ending));
+    unit.filter(|unit| unit != "1" || fraction)
+}

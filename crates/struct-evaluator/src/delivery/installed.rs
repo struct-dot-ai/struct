@@ -20,6 +20,7 @@ impl NativeSender {
             charts: None,
             series: None,
             template_names: std::sync::Arc::new(BTreeMap::new()),
+            units: None,
         }
     }
 
@@ -27,6 +28,15 @@ impl NativeSender {
     /// from `names` (each template's id and display name).
     pub fn with_template_names(mut self, names: BTreeMap<String, String>) -> NativeSender {
         self.template_names = std::sync::Arc::new(names);
+        self
+    }
+
+    /// The same sender, showing an alert card's values in the units `units` gives its metrics.
+    pub fn with_units_from(
+        mut self,
+        units: std::sync::Arc<dyn units::MetricUnits>,
+    ) -> NativeSender {
+        self.units = Some(units);
         self
     }
 

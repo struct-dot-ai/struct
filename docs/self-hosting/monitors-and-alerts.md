@@ -388,6 +388,11 @@ Slack app's signing secret (see [Muting an alert card from Slack](#muting-an-ale
   (each reader sees their own time), the limit, and the `detail` or else the window it counts over:
   `since 2:43 AM · limit 5 · last 1 min`; once the value is back from its worst, the line starts
   with the value now, such as `now 12 · since 2:43 AM · …`. Then the `note`, on a line of its own.
+  A metric's value is shown in the unit the metric was sent with, such as `7.52 GB` for a metric in
+  bytes, unless the monitor names a unit itself. A value sent with the unit `1` is shown as a
+  percentage only when the metric's name ends in `utilization` or `ratio`; otherwise it stays the
+  plain number, because counts are often sent with `1` too. When Struct can't read that unit within
+  2 seconds, the card goes out with the plain number.
 - A chart of the monitor's value with its limit and when it fired, when the Slack app has the
   `files:write` and `files:read` scopes (see [Slack destinations](#slack-destinations)). It covers
   at least the last hour and reaches back to when the firing started, at most 24 hours, in at

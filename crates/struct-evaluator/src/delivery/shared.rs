@@ -20,6 +20,7 @@ use struct_ql::parser::TextParser;
 
 pub mod cards;
 pub mod clicks;
+pub mod units;
 
 /// The time an alert card's operation starts at, and its lease's: the wall clock's, unless a test
 /// sets its own ([`NativeSender::with_clock`]).
@@ -64,6 +65,8 @@ pub struct NativeSender {
     /// The display name of each monitor template the installation offers, by its id: a template
     /// monitor's card is worded with it, and one whose template isn't here keeps the plain message.
     template_names: std::sync::Arc<BTreeMap<String, String>>,
+    /// Where the alert card reads the units of its metrics; none shows its values without one.
+    units: Option<std::sync::Arc<dyn units::MetricUnits>>,
 }
 
 /// A statement sent unnamed, so nothing of it outlives its transaction (PgBouncer in transaction
