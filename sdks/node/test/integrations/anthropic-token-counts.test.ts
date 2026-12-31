@@ -315,6 +315,42 @@ describe("Anthropic token counts — message threads and tool runners", () => {
   const { Stream } = load("anthropic-v1/streaming");
   const open = () => streams["thread().stream()"]!(clientFor(whole(first)));
 
+  it("leaving a thread ends only its own request when another stream shares the signal", async () => {
+    const { spanExporter } = await setupBoth();
+    const messages = beta(clientFor(opening, { hold: true }));
+    const stream = messages.thread({ model: params.model, max_tokens: 64 }).stream(params.messages);
+    const done = stream.done().catch(() => undefined);
+    let sibling;
+    for await (const event of stream) {
+      if (event.type !== "content_block_delta") continue;
+      sibling = await messages.create({ ...params, model: "claude-y", stream: true }, { signal: stream.controller.signal });
+      break;
+    }
+    await done;
+    expect(sibling.controller.signal.aborted).toBe(true);
+    expect(findSpans(spanExporter, "chat claude-x").map((span) => [span.status.code, counts(span)])).toEqual([
+      [OK, { input: 11, output: 1 }],
+    ]);
+    expect(findSpans(spanExporter, "chat claude-y").map((span) => span.status.code)).toEqual([ERROR]);
+  });
+
+  it("reports a failure making the helper's stream and passes the original error through", async () => {
+    const { spanExporter } = await setupBoth();
+    const failure = new newest.AnthropicError("cannot construct stream");
+    const make = Stream.fromSSEResponse;
+    const factory = vi.spyOn(Stream, "fromSSEResponse")
+      .mockImplementationOnce((...args) => Reflect.apply(make, Stream, args))
+      .mockImplementationOnce(() => { throw failure; });
+    try {
+      await expect(open().finalMessage()).rejects.toBe(failure);
+      expect(factory).toHaveBeenCalledTimes(2);
+    } finally {
+      factory.mockRestore();
+    }
+    const spans = findSpans(spanExporter, "chat claude-x");
+    expect(spans.map((span) => [span.status.code, getAttr(span, "error.type")])).toEqual([[ERROR, "AnthropicError"]]);
+  });
+
   it("leaves the counts out if Struct can't follow the stream, which the app still gets", async () => {
     const { spanExporter } = await setupBoth();
     const changed = vi.spyOn(Stream, "fromSSEResponse").mockImplementationOnce(() => {
@@ -351,6 +387,41 @@ describe("Anthropic token counts — message threads and tool runners", () => {
       expect(contexts.filter((context) => context.deref()).length).toBeLessThan(5);
     });
     expect(kept).toHaveLength(40);
+  });
+
+  it("frees cancelled and failed calls while the app keeps the streams and runners", async () => {
+    await setupBoth();
+    const kept: unknown[] = [];
+    const contexts: WeakRef<object>[] = [];
+    const overloaded = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+    async function call(mode: string, cancel: boolean) {
+      const messages = beta(cancel ? clientFor(opening, { hold: true }) : clientFor([...opening, overloaded]));
+      const pendingToolCalls = {};
+      contexts.push(new WeakRef(pendingToolCalls));
+      const runner = mode === "thread" ? undefined : messages.toolRunner({
+        ...params, stream: true, tools: [], runToolsEagerly: mode === "eager",
+      });
+      const stream = await runWithContext({ pendingToolCalls }, () => runner
+        ? firstOf(runner)
+        : messages.thread({ model: params.model, max_tokens: 64 }).stream(params.messages));
+      kept.push(stream);
+      if (runner) kept.push(runner);
+      if (cancel) stream.on("text", () => stream.controller.abort());
+      await expect(stream.done()).rejects.toBeInstanceOf(cancel ? newest.APIUserAbortError : newest.APIError);
+    }
+    for (const mode of ["thread", "runner", "eager"]) {
+      for (let i = 0; i < 5; i++) {
+        await call(mode, true);
+        await call(mode, false);
+      }
+    }
+    setFlagsFromString("--expose-gc");
+    const collect = runInNewContext("gc");
+    await vi.waitFor(() => {
+      collect();
+      expect(contexts.filter((context) => context.deref()).length).toBeLessThan(5);
+    });
+    expect(kept).toHaveLength(50);
   });
 
   it("unpatch() puts the package's own methods back", async () => {

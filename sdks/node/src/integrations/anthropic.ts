@@ -42,7 +42,7 @@ import {
 } from "../events.js";
 import { propagateUserPromptToParent as sharedPropagateUserPromptToParent } from "../genai-content.js";
 import { instrumentCall } from "../instrument.js";
-import { observeAnswer } from "../observe-answer.js";
+import { observeAnswer, type AnswerObserver } from "../observe-answer.js";
 import { loadCopies, loadOptionalCopies } from "./load.js";
 import { createOwnershipSlot } from "./shared-ownership.js";
 import { followStream, readIn, settle, standIn } from "./stream-reader.js";
@@ -452,10 +452,11 @@ function wrapHelperStream(original: Function): Function {
 }
 
 /** What to do with the stream that the package makes from a response. */
-const awaitedStreams = new WeakMap<object, (stream: unknown) => void>();
+type HelperObserver = Pick<AnswerObserver, "parsed" | "failed">;
+const awaitedStreams = new WeakMap<object, HelperObserver>();
 
 /**
- * Calls `made` with the stream that a helper makes from the response in `props`.
+ * Observes the stream that a helper makes from the response in `props`.
  *
  * The package makes every stream with one method of its stream class. The client doesn't lead to that
  * class, so take it from a stream of this same response, which nobody reads.
@@ -464,18 +465,27 @@ async function onStreamMade(
   request: any,
   client: unknown,
   props: any,
-  made: (stream: unknown) => void
+  observer: HelperObserver
 ): Promise<void> {
   const unread = await request.parseResponse(client, props);
   if (typeof unread.constructor.fromSSEResponse !== "function") throw new TypeError("no fromSSEResponse()");
   wrapMethod(unread.constructor, "fromSSEResponse", wrapFromResponse);
-  awaitedStreams.set(props.response, made);
+  awaitedStreams.set(props.response, observer);
 }
 
 function wrapFromResponse(original: Function): Function {
   return function (this: unknown, response: object, ...rest: unknown[]): unknown {
-    const stream = Reflect.apply(original, this, [response, ...rest]);
-    safe(() => awaitedStreams.get(response)?.(stream), "anthropic.stream_made", defaultInternalLogger);
+    const observer = awaitedStreams.get(response);
+    if (!observer) return Reflect.apply(original, this, [response, ...rest]);
+    awaitedStreams.delete(response);
+    let stream: unknown;
+    try {
+      stream = Reflect.apply(original, this, [response, ...rest]);
+    } catch (err) {
+      observer.failed(err);
+      throw err;
+    }
+    observer.parsed(stream);
     return stream;
   };
 }
@@ -768,7 +778,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         observeAnswer(
           stream,
           {
-            parsed: (raw) => {
+            parsed: (raw, byHelper) => {
               // instrumentRawStream can itself throw at points outside its OWN
               // internal try/catch (e.g. a hostile `Symbol.asyncIterator`
               // getter, read before that internal guard). An uncaught throw
@@ -776,7 +786,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
               // customer's request succeeded. Degrade: end the span with no
               // telemetry and swallow.
               try {
-                instrumentRawStream(raw);
+                instrumentRawStream(raw, byHelper);
               } catch {
                 finalize(undefined, undefined);
               }
@@ -803,7 +813,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       return stream;
     }
 
-    function instrumentRawStream(raw: unknown): unknown {
+    function instrumentRawStream(raw: unknown, byHelper = false): unknown {
       const it = raw as {
         [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
       };
@@ -864,7 +874,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         stopReason?: string;
       } = {};
       if (finalized) return raw; // aborted before the app got the stream
-      const signal = (_opts as { signal?: AbortSignal } | undefined)?.signal;
+      const signal = byHelper && (_opts as { signal?: AbortSignal } | undefined)?.signal;
       if (signal) {
         const left = () => finalize(accToResponseMessage(acc), undefined);
         onLeaving.set(signal, left);

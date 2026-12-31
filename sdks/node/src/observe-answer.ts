@@ -3,7 +3,7 @@ import { reportSuppressed, safe, type InternalLogger } from "./core.js";
 /** How a provider call ended. Exactly one of these runs, once. */
 export interface AnswerObserver {
   /** The answer, as the package parsed it. */
-  parsed(answer: unknown): void;
+  parsed(answer: unknown, byHelper?: boolean): void;
   /**
    * Struct won't see the answer: the app took the raw response, at `endTime`, or Struct can't follow
    * the promise.
@@ -11,10 +11,10 @@ export interface AnswerObserver {
   unseen(endTime?: number): void;
   failed(err: unknown): void;
   /**
-   * A helper of the package took the response to make its own stream from it. Resolves once `made` is
-   * sure to get that stream. Left out for a call that isn't streamed: helpers ask for its answer.
+   * A helper of the package took the response to make its own stream from it. Resolves once `observer`
+   * will see that stream or its construction error. Left out for a call that isn't streamed.
    */
-  streamedByHelper?(props: unknown, made: (stream: unknown) => void): Promise<void>;
+  streamedByHelper?(props: unknown, observer: Pick<AnswerObserver, "parsed" | "failed">): Promise<void>;
 }
 
 type Method = (...args: unknown[]) => unknown;
@@ -110,9 +110,11 @@ export function observeAnswer(
         const taken = Reflect.apply(take, this, args) as Promise<unknown>;
         if (asked || !waiting) return taken;
         helperHasIt = true;
-        const made = (stream: unknown) => settle((told) => told.parsed(stream));
         return taken.then(async (props) => {
-          await waiting?.streamedByHelper?.(props, made).catch(giveUp);
+          await waiting?.streamedByHelper?.(props, {
+            parsed: (stream) => settle((told) => told.parsed(stream, true)),
+            failed: (err) => settle((told) => told.failed(err)),
+          }).catch(giveUp);
           return props;
         });
       });
