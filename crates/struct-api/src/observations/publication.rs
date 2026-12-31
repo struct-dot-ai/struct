@@ -1494,7 +1494,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::observations::go_publication::GoDefinition;
+    use crate::observations::go_publication::{GoDefinition, GoEntry};
     use crate::observations::model::{DraftVersion, ObservationOverlay};
     use crate::observations::{request, MemoryObservations, ObservationsConfig};
     use crate::time::SystemClock;
@@ -1509,9 +1509,11 @@ mod tests {
     fn marked_go(artifact: &str) -> PreparedPublicationDefinition {
         let mut entry = compiler::prepare(artifact).unwrap();
         entry.go = Some(GoDefinition {
-            package: "example.test/checkout".into(),
-            function: "check".into(),
-            captures: vec![],
+            entry: Some(GoEntry {
+                package: "example.test/checkout".into(),
+                function: "check".into(),
+                captures: vec![],
+            }),
             counting: false,
         });
         entry

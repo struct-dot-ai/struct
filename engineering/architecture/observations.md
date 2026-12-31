@@ -32,6 +32,17 @@ See `a_publication_is_built_pulled_and_its_encodings_read` and
 
 Verified by: [observations.rs](../../crates/struct-store/tests/observations.rs)
 
+Preparing a Go definition does not authorize it. After the compiler verifies the stored
+definition, the server identifies the reserved `observation_preview` metric separately from
+other output. Only a server-created expiring preview can publish that counter.
+
+An enrollment pinned to a build catalog covers only function entry, with no condition or a
+single equality. The package and function must match, and every capture must read the catalog's
+named boolean or integer argument. A definition outside that profile remains a Go definition
+for permission checks but cannot match the catalog. Enrollment does not authorize SDK reads.
+See `only_the_pinned_go_entry_matches_the_catalog`
+([go_publication.rs](../../crates/struct-api/src/observations/go_publication.rs)).
+
 ## OBS-WRITE-2 — Recompute preview admission after a race
 
 A concurrent publication can introduce definitions the preview never checked. Prepare the newly required
