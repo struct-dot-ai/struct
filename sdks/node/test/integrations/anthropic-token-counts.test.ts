@@ -6,7 +6,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { InMemoryCache } from "@langchain/core/caches";
 import { SpanStatusCode, type AttributeValue } from "@opentelemetry/api";
-import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { BasicTracerProvider, type ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { runWithContext } from "../../src/context.js";
@@ -393,9 +393,10 @@ describe("Anthropic token counts — message threads and tool runners", () => {
     await setupBoth();
     const kept: unknown[] = [];
     const contexts: WeakRef<object>[] = [];
+    const openTelemetry = { tracerProvider: new BasicTracerProvider() };
     const overloaded = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
     async function call(mode: string, cancel: boolean) {
-      const messages = beta(cancel ? clientFor(opening, { hold: true }) : clientFor([...opening, overloaded]));
+      const messages = beta(cancel ? clientFor(opening, { hold: true }) : clientFor([...opening, overloaded]), { openTelemetry });
       const pendingToolCalls = {};
       contexts.push(new WeakRef(pendingToolCalls));
       const runner = mode === "thread" ? undefined : messages.toolRunner({

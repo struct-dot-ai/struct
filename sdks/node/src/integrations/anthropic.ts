@@ -516,6 +516,31 @@ function observeLeaving(
   });
 }
 
+type Reader = AsyncIterator<unknown>;
+type StreamRead = ReturnType<Reader["next"]>;
+
+function readersFor(methods: {
+  next(reader: Reader, ...args: [] | [unknown]): StreamRead;
+  return(reader: Reader, value?: unknown): StreamRead;
+  throw(reader: Reader, error?: unknown): StreamRead;
+}) {
+  let call: typeof methods | undefined = methods;
+  const follow = (reader: Reader) =>
+    standIn(reader, (inner) => ({
+      next: (...args) => call ? call.next(inner, ...args) : inner.next(...args),
+      return: (value) => {
+        if (call) return call.return(inner, value);
+        return inner.return ? inner.return(value) : Promise.resolve({ done: true, value });
+      },
+      throw: (error) => {
+        if (call) return call.throw(inner, error);
+        return inner.throw ? inner.throw(error) : Promise.reject(error);
+      },
+    }));
+  const release = () => { call = undefined; };
+  return { follow, release };
+}
+
 export function wrapStream(original: StreamMethod): StreamMethod {
   return function wrappedStream(
     this: unknown,
@@ -881,9 +906,9 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         letGo.push(() => onLeaving.get(signal) === left && onLeaving.delete(signal));
       }
       try {
-        const follow = (reader: AsyncIterator<unknown>) =>
-          standIn(reader, (inner) => ({
-            next: (...args) =>
+        const { follow, release } = readersFor(
+          {
+            next: (inner, ...args) =>
               runWithStore(storeSnapshot, () => {
                 iteratorCalls++;
                 return settle(
@@ -912,7 +937,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                   }
                 );
               }),
-            return: (v?: unknown) =>
+            return: (inner, v) =>
               runWithStore(storeSnapshot, () => {
                 // Settle the inner iterator's cleanup BEFORE finalizing, so a
                 // cleanup rejection is recorded as ERROR rather than the span
@@ -935,14 +960,16 @@ export function wrapStream(original: StreamMethod): StreamMethod {
                   }
                 );
               }),
-            throw: (e?: unknown) =>
+            throw: (inner, e) =>
               runWithStore(storeSnapshot, () => {
                 // The thrown value IS the error condition, so finalize ERROR
                 // with it regardless of the inner iterator's cleanup outcome.
                 finalize(undefined, e);
                 return inner.throw ? inner.throw(e) : Promise.reject(e);
               }),
-          }));
+          }
+        );
+        if (byHelper) letGo.push(release);
         const end = (err?: unknown) => finalize(undefined, err);
         letGo.push(followStream(it as AsyncIterable<unknown>, { follow, end }));
       } catch {
