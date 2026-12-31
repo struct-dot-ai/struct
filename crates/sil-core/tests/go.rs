@@ -185,3 +185,86 @@ fn each_point_reads_only_its_own_scalar() {
         unsupported(&two, "/capture");
     }
 }
+
+#[test]
+fn numeric_results_and_counting_copies_have_distinct_metric_shapes() {
+    let positive = r#"{"gt":[{"field":"v"},0]}"#;
+    let active = r#"{"eq":[{"field":"v"},true]}"#;
+    let copy = preview("/emit/metrics/0");
+    for instrument in ["counter", "up_down_counter", "gauge", "histogram"] {
+        let metric = format!(
+            r#"{{"metrics":[{{"type":"{instrument}","name":"sensor.readings","unit":"1",
+              "value":{{"field":"v"}},"attributes":{{"sensor.mode":"test"}}}}]}}"#
+        );
+        for (phase, kind, read, condition) in [
+            ("return", "int", "result", positive),
+            (
+                "unwind",
+                "float",
+                "result['1']",
+                r#"{"gt":[{"field":"v"},0.0]}"#,
+            ),
+        ] {
+            let source = |emit| point(phase, kind, read, condition, emit);
+            let measured = replay(&source(&metric));
+            let counted = replay(&source(&copy));
+            assert_ne!(measured.content_digest, counted.content_digest);
+            for compiled in [measured, counted] {
+                assert_eq!(compiled.requirements.points, [phase]);
+                assert_eq!(compiled.requirements.read_roots, ["result"]);
+                assert_eq!(compiled.output_paths, ["/emit/metrics/0"]);
+                assert!(!compiled
+                    .definition()
+                    .unwrap()
+                    .to_json()
+                    .contains("observation.go.completion"));
+            }
+        }
+        for output in [&metric, &copy] {
+            unsupported(
+                &point("enter", "int", "args['n']", positive, output),
+                "/emit",
+            );
+        }
+        unsupported(&point("return", "bool", "result", active, &metric), "/emit");
+        for invalid in [
+            metric.replace("sensor.readings", "observation_preview"),
+            metric.replace("sensor.readings", "OBSERVATION_PREVIEW"),
+            metric.replace("sensor.mode", "Observation_Preview.id"),
+            metric.replace(r#""test""#, r#"{"field":"v"}"#),
+            metric.replace(r#""test""#, "0"),
+            metric.replace(r#"{"field":"v"}"#, "1"),
+            metric.replace(r#""value":"#, r#""when":{"eq":[{"field":"v"},1]},"value":"#),
+        ] {
+            unsupported(
+                &point("return", "int", "result", positive, &invalid),
+                "/emit",
+            );
+        }
+    }
+}
+
+#[test]
+fn counting_copies_require_the_exact_reserved_counter() {
+    let copy = preview("/emit/metrics/0");
+    for invalid in [
+        copy.replace("sample-1", ""),
+        copy.replace("/emit/metrics/0", "/emit/metrics/1"),
+        copy.replace("observation_preview.id", "custom.id"),
+        copy.replace("observation_preview\"", "OBSERVATION_PREVIEW\""),
+        copy.replace("counter", "gauge"),
+        copy.replace("{match}", "1"),
+        copy.replace(r#""value":1"#, r#""value":1.0"#),
+    ] {
+        unsupported(
+            &point(
+                "return",
+                "int",
+                "result",
+                r#"{"eq":[{"field":"v"},2]}"#,
+                &invalid,
+            ),
+            "/emit",
+        );
+    }
+}

@@ -94,4 +94,11 @@ attribute. Before hashing, the compiler adds `observation.go.completion` with `r
 instead of emitting either attribute. Compilation does not authorize publication or prove that
 a running program can supply the requested values.
 
+Instead of an event, a completion can emit one `counter`, `up_down_counter`, `gauge` or
+`histogram`. Its value must reference the numeric result. Labels must be literal strings.
+Put conditions on the point, not on the metric. The name `observation_preview` and label
+prefix `observation_preview.` are reserved regardless of case. A counting copy uses the
+exact reserved counter with value `1`, unit `{match}` and three labels identifying the
+preview, Observation and original output (`/emit/event` or `/emit/metrics/0`).
+
 Verified by: [go.rs](../../crates/sil-core/tests/go.rs)
