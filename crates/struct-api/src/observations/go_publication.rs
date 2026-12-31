@@ -14,10 +14,15 @@ pub(super) enum ArgumentType {
 
 #[derive(Debug)]
 pub(super) struct GoDefinition {
+    pub entry: Option<GoEntry>,
+    pub counting: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct GoEntry {
     pub package: String,
     pub function: String,
     pub captures: Vec<(String, ArgumentType)>,
-    pub counting: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -100,10 +105,63 @@ impl GoPreparedPublication {
     }
 
     pub(super) fn allows_entry(&self, go: &GoDefinition) -> bool {
-        go.package == self.entry.package
-            && go.function == self.entry.function
-            && go.captures.iter().all(|(name, value_type)| {
-                *name == self.entry.argument && *value_type == self.entry.argument_type
-            })
+        go.entry.as_ref().is_some_and(|entry| {
+            entry.package == self.entry.package
+                && entry.function == self.entry.function
+                && entry.captures.iter().all(|(name, value_type)| {
+                    *name == self.entry.argument && *value_type == self.entry.argument_type
+                })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observations::compiler;
+
+    #[test]
+    fn only_the_pinned_go_entry_matches_the_catalog() {
+        let binary = "ab".repeat(32);
+        let catalog = format!(
+            r#"{{"binary_sha256":"{binary}","preparation":{{
+                "package":"acme.example/checkout/internal/order","function":"quote",
+                "argument":"retry","argument_type":"bool"}}}}"#
+        );
+        let enroll = |binary: &str, catalog: &str, hash: &str| {
+            GoPreparedPublication::from_pinned_catalog(
+                "checkout".into(),
+                "test".into(),
+                "one".into(),
+                binary,
+                hash,
+                catalog,
+            )
+        };
+        let hash = hex(digest(&SHA256, catalog.as_bytes()).as_ref());
+        assert!(enroll(&"cd".repeat(32), &catalog, &hash).is_err());
+        assert!(enroll(&binary, &format!("{catalog} "), &hash).is_err());
+        let rule = enroll(&binary, &catalog, &hash).unwrap();
+        let document = compiler::compile(include_bytes!(
+            "../../../../contracts/sil/examples/compiler-only/go-prepared-entry.json"
+        ))
+        .unwrap();
+        let prepared = |index: usize, version: usize| {
+            compiler::prepare(&document.observations[index].versions[version].artifact_json)
+                .unwrap()
+                .go
+                .unwrap()
+        };
+        assert!(!rule.allows_entry(&prepared(0, 0)));
+        let event = prepared(0, 1);
+        assert!(rule.allows_entry(&event));
+        assert!(!event.counting);
+        let preview = prepared(1, 0);
+        assert!(rule.allows_entry(&preview));
+        assert!(preview.counting);
+        assert!(!rule.allows_entry(&GoDefinition {
+            entry: None,
+            counting: false,
+        }));
     }
 }

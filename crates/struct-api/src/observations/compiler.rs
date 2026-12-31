@@ -7,7 +7,7 @@
 
 use sil_core::{Diagnostic, Value};
 
-use super::go_publication::{ArgumentType, GoDefinition};
+use super::go_publication::{ArgumentType, GoDefinition, GoEntry};
 use super::model::{SilCompilerIdentity, SilDiagnostic};
 
 /// One version as the compiler produced it.
@@ -144,7 +144,7 @@ pub(super) fn prepare(
         Some(go_definition(&artifact).ok_or_else(|| {
             vec![diagnostic(Diagnostic {
                 code: sil_core::Code::InvalidDefinitionArtifact,
-                message: "A stored Go definition lacks its prepared entry.".into(),
+                message: "A stored Go definition lacks its output.".into(),
                 path: Some("/definition".into()),
                 position: None,
             })]
@@ -186,21 +186,47 @@ fn string(value: &Value) -> Option<&str> {
 
 fn go_definition(artifact: &Value) -> Option<GoDefinition> {
     let definition = member(artifact, "definition")?;
+    let emit = member(definition, "emit")?;
+    let counting = match member(emit, "metrics") {
+        Some(Value::Array(metrics)) => metrics.iter().any(|metric| {
+            member(metric, "name").and_then(string) == Some(super::preview::PREVIEW_METRIC)
+        }),
+        _ => false,
+    };
+    Some(GoDefinition {
+        entry: go_catalog_entry(definition),
+        counting,
+    })
+}
+
+fn go_catalog_entry(definition: &Value) -> Option<GoEntry> {
+    if string(member(member(definition, "at")?, "event")?)? != "enter"
+        || member(definition, "when").is_some_and(|when| member(when, "eq").is_none())
+    {
+        return None;
+    }
     let target = member(definition, "target")?;
     let captures = match member(definition, "capture") {
         None => Vec::new(),
         Some(Value::Object(fields)) => fields
             .iter()
             .map(|(_, field)| {
-                let Value::Array(steps) = member(member(field, "read")?, "steps")? else {
+                let read = member(field, "read")?;
+                if string(member(read, "root")?)? != "args" {
+                    return None;
+                }
+                let Value::Array(steps) = member(read, "steps")? else {
                     return None;
                 };
                 let [Value::Array(step)] = steps.as_slice() else {
                     return None;
                 };
-                let [_, Value::String(argument)] = step.as_slice() else {
+                let [Value::String(kind), Value::String(argument)] = step.as_slice() else {
                     return None;
                 };
+                if kind != "key" {
+                    return None;
+                }
                 let kind = match string(member(field, "type")?)? {
                     "bool" => ArgumentType::Bool,
                     "int" => ArgumentType::Int,
@@ -211,11 +237,10 @@ fn go_definition(artifact: &Value) -> Option<GoDefinition> {
             .collect::<Option<Vec<_>>>()?,
         _ => return None,
     };
-    Some(GoDefinition {
+    Some(GoEntry {
         package: string(member(target, "module")?)?.to_owned(),
         function: string(member(target, "symbol")?)?.to_owned(),
         captures,
-        counting: member(member(definition, "emit")?, "metrics").is_some(),
     })
 }
 
