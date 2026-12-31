@@ -211,13 +211,21 @@ check's request, interval, last run, state and alert groups. Its last 24 hours a
 from one `POST /api/telemetry/query` of the least `synthetic.monitor.success` by
 `resource.struct.synthetic.monitor_id`. Only the admin role may change checks; anyone else sees the
 list and no changes. For a signed-in person with the admin role, **New check** opens
-`/monitors/synthetics/new` and Edit opens `/monitors/synthetics/:checkId/edit`. Test sends
+`/monitors/synthetics/new` and Edit opens `/monitors/synthetics/:checkId/edit`. Edit on a check's
+alert opens the check's form too, or this tab while the check is not known, because saving a check
+puts its alert's name and condition back. Test sends
 `POST /api/synthetic-monitors/test`, and Run and Run now send
 `POST /api/synthetic-monitors/{monitor_id}/run`; neither stores a run. Save sends only the fields
 that changed. A stored header's value is never shown, and sent back as `********` it keeps the
 stored value. The form checks the URL's form and leaves where it points to the server, which may
 allow networks of its own (`STRUCT_SYNTHETIC_ALLOWED_NETWORKS`). Turn off and Delete ask first and
 name the alert they turn off or delete.
+
+The Monitors tab lists a check's alert with the other monitors, marked `Synthetic check`. **Kind**
+offers **Synthetic check** when there is such an alert or the link asks for it; it shows only these
+alerts, and **Metrics** leaves them out. An alert's menu there keeps the silence choices and **Copy
+link** and has no **Turn on**, **Turn off** or **Delete**, and it can't be picked for a change to
+several monitors: those changes are made on the check.
 
 Verified by: [Synthetics.test.tsx](../../web/app/src/monitors/Synthetics.test.tsx)
 

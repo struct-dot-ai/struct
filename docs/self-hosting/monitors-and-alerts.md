@@ -652,8 +652,10 @@ curl -s -X POST $STRUCT_URL/api/synthetic-monitors/$CHECK_ID/run -H "Authorizati
 (`alertMonitorId`) that fires when two runs in a row fail and resolves when one passes. It sends to
 `notificationGroupIds`, at `severity` (`critical` unless you choose), and carries the label
 `struct_synthetic_monitor_id`. Missing data never fires it: a synthetic monitor that is off does not
-page. Changing the synthetic monitor's name, interval or on/off changes its alert too; you can
-silence the alert and resolve or re-send its firings as for any monitor.
+page. Its name, its condition and whether it is on follow the synthetic monitor: any change to the
+synthetic monitor puts them back, so change them there. In the web app, **Edit** on the alert opens
+the synthetic monitor. You can silence the alert and resolve or re-send its firings as for any
+monitor.
 
 **Headers** can hold secrets, so their values are stored sealed with
 `STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE`'s key: without one, a synthetic monitor with headers is

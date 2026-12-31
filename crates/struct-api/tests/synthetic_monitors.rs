@@ -175,6 +175,10 @@ async fn a_synthetic_monitor_is_created_read_listed_changed_and_deleted_with_its
         condition.contains("synthetic.monitor.consecutive_failures"),
         "{condition}"
     );
+    let (_, read) = server
+        .json("GET", &format!("/monitors/{rule_id}"), None)
+        .await;
+    assert_eq!(read["kind"], "synthetic", "{read}");
 
     // The value is sealed in the store and never answered.
     let stored = server.synthetic.get(&id).await.unwrap().unwrap();

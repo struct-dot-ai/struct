@@ -1,10 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { SessionContext } from '../session';
 import { json, ME, stubServer, type SentRequest } from '../test/server';
-import { MonitorsPage, SyntheticPage } from './Monitors';
+import { MonitorPage, MonitorsPage, SyntheticPage } from './Monitors';
 
 vi.mock('../services/RangeChart', () => ({ Plot: () => <div data-testid="plot" /> }));
 
@@ -135,6 +135,7 @@ function visit(path: string, permission: 'member' | 'admin' = 'admin') {
             <Route path="/monitors" element={<MonitorsPage />} />
             <Route path="/monitors/synthetics/new" element={<SyntheticPage />} />
             <Route path="/monitors/synthetics/:checkId/edit" element={<SyntheticPage />} />
+            <Route path="/monitors/:monitorId" element={<MonitorPage />} />
           </Routes>
           <Location />
         </MemoryRouter>
@@ -277,5 +278,191 @@ describe('Synthetics', () => {
       ({ url: to, init }) => to === '/api/synthetic-monitors/s1' && init.method === 'PATCH'
     );
     expect(saved?.body).toEqual({ name: 'Checkout health, EU' });
+  });
+
+  it('edits a check’s alert in the check’s form, and from the Synthetics tab until the check is known', async () => {
+    let list!: (answer: Response) => void;
+    const checks = new Promise<Response>((resolve) => {
+      list = resolve;
+    });
+    stubServer((request) => (request.url === '/api/synthetic-monitors' ? checks : answer(request)));
+    visit('/monitors/r1');
+    const edit = await screen.findByRole('link', { name: 'Edit' });
+    expect(edit).toHaveAttribute('href', '/monitors?tab=synthetics');
+    list(json(200, { maxMonitors: 50, monitors: [quiet, check] }));
+    await waitFor(() => expect(edit).toHaveAttribute('href', '/monitors/synthetics/s1/edit'));
+    fireEvent.click(edit);
+    expect(await screen.findByRole('textbox', { name: 'URL' })).toHaveValue(check.url);
+  });
+
+  it.each([
+    [
+      'a list without its check',
+      () => json(200, { maxMonitors: 50, monitors: [quiet] }),
+      'success',
+    ],
+    ['an empty list', () => json(200, { maxMonitors: 50, monitors: [] }), 'success'],
+    ['an unavailable server', () => json(503, { detail: 'Private reason.' }), 'error'],
+    ['an answer that is no list', () => json(200, { monitors: 'none' }), 'error'],
+    [
+      'a check with no name',
+      () => json(200, { maxMonitors: 50, monitors: [{ id: 's1' }] }),
+      'error',
+    ],
+    ['no connection', () => Promise.reject(new TypeError('Private reason.')), 'error'],
+  ])(
+    'keeps Edit on the Synthetics tab after %s, until a later read finds the check',
+    async (_, first, status) => {
+      const key = ['synthetic-monitors', 'list'];
+      let checks: () => Response | Promise<Response> = first;
+      const sent = stubServer((request) =>
+        request.url === '/api/synthetic-monitors' ? checks() : answer(request)
+      );
+      const client = visit('/monitors/r1');
+      const edit = await screen.findByRole('link', { name: 'Edit' });
+      await waitFor(() => expect(client.getQueryState(key)?.status).toBe(status));
+      expect(edit).toHaveAttribute('href', '/monitors?tab=synthetics');
+      expect(screen.getByRole('heading', { name: rule.name })).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain('Private reason');
+
+      const readAgain = () =>
+        act(async () => {
+          await client.refetchQueries({ queryKey: key });
+          await new Promise((shown) => setTimeout(shown));
+        });
+      checks = () => json(200, { maxMonitors: 50, monitors: [quiet, check] });
+      await readAgain();
+      expect(edit).toHaveAttribute('href', '/monitors/synthetics/s1/edit');
+      checks = first;
+      await readAgain();
+      expect(edit).toHaveAttribute(
+        'href',
+        status === 'error' ? '/monitors/synthetics/s1/edit' : '/monitors?tab=synthetics'
+      );
+      expect(sent.filter(({ url }) => url === '/api/synthetic-monitors')).toHaveLength(3);
+      expect(sent.every(({ init }) => init.method === 'GET')).toBe(true);
+    }
+  );
+
+  it('reads the checks for a check’s alert only, and only for a person who may change it', async () => {
+    const plain = { ...rule, id: 'm1', name: 'Slow checkout', kind: 'metrics' };
+    const sent = stubServer((request) =>
+      request.url === '/api/monitors/m1' ? json(200, plain) : answer(request)
+    );
+    visit('/monitors/m1');
+    expect(await screen.findByRole('link', { name: 'Edit' })).toHaveAttribute(
+      'href',
+      '/monitors/m1/edit'
+    );
+    cleanup();
+    visit('/monitors/r1', 'member');
+    expect(await screen.findByRole('heading', { name: rule.name })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Edit' })).not.toBeInTheDocument();
+    expect(sent.some(({ url }) => url.startsWith('/api/synthetic-monitors'))).toBe(false);
+  });
+
+  describe('A check’s alert among the other monitors', () => {
+    const calm = {
+      ...rule,
+      id: 'r2',
+      name: 'Synthetic monitor: Docs home',
+      currentState: 'inactive',
+    };
+    const slow = { ...calm, id: 'm1', name: 'Slow checkout', kind: 'metrics' };
+    const errors = { ...rule, id: 'm2', name: 'Checkout errors', kind: 'metrics' };
+    const list = (request: SentRequest) => {
+      const { pathname } = new URL(request.url, 'https://example.test');
+      if (pathname === '/api/monitors/') {
+        return json(200, { monitors: [rule, calm, slow, errors] });
+      }
+      return request.init.method === 'GET' ? answer(request) : json(200, {});
+    };
+    const monitorNames = () =>
+      [
+        ...screen.queryAllByRole('article').map((tile) => tile.getAttribute('aria-label')),
+        ...screen
+          .queryAllByRole('row')
+          .slice(1)
+          .map((row) => within(row).getByRole('link').textContent),
+      ].sort();
+    const open = async (name: string | RegExp) => {
+      fireEvent.keyDown(await screen.findByRole('button', { name }), { key: 'Enter' });
+      return within(await screen.findByRole('menu'));
+    };
+    const items = async (name: string) => {
+      const menu = await open(`More for ${name}`);
+      const words = menu.getAllByRole('menuitem').map((item) => item.textContent);
+      fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument());
+      return words;
+    };
+    const writes = (sent: SentRequest[]) =>
+      sent
+        .filter(({ init }) => init.method !== 'GET')
+        .map(({ url, init }) => `${init.method} ${url}`);
+
+    it('is what Synthetic check shows, and is left out of Metrics', async () => {
+      stubServer(list);
+      visit('/monitors');
+      await screen.findByRole('link', { name: calm.name });
+      expect(monitorNames()).toEqual([errors.name, slow.name, calm.name, rule.name].sort());
+      expect(screen.getAllByText('Synthetic check')).toHaveLength(2);
+      let menu = await open(/^Kind/);
+      expect(menu.getAllByRole('menuitemradio').map((item) => item.textContent)).toEqual([
+        'All4',
+        'Metrics2',
+        'Logs0',
+        'Traces0',
+        'Synthetic check2',
+      ]);
+      fireEvent.click(menu.getByRole('menuitemradio', { name: /^Synthetic check/ }));
+      await waitFor(() => expect(monitorNames()).toEqual([calm.name, rule.name].sort()));
+      expect(screen.getByText('/monitors?kind=synthetic')).toBeInTheDocument();
+      menu = await open(/^Kind/);
+      fireEvent.click(menu.getByRole('menuitemradio', { name: /^Metrics/ }));
+      await waitFor(() => expect(monitorNames()).toEqual([errors.name, slow.name].sort()));
+    });
+
+    it('offers its silence and its link, firing or not, and not what its check changes', async () => {
+      const sent = stubServer(list);
+      visit('/monitors');
+      await screen.findByRole('link', { name: calm.name });
+      const silences = [
+        'Silence for 1 hour',
+        'Silence for 4 hours',
+        'Silence until tomorrow 9:00 UTC',
+      ];
+      expect(await items(rule.name)).toEqual([...silences, 'Copy link']);
+      expect(await items(calm.name)).toEqual([...silences, 'Copy link']);
+      expect(await items(errors.name)).toEqual([...silences, 'Turn off', 'Delete']);
+      expect(await items(slow.name)).toEqual([...silences, 'Turn off', 'Delete']);
+      const menu = await open(`More for ${calm.name}`);
+      fireEvent.click(menu.getByRole('menuitem', { name: 'Silence for 1 hour' }));
+      await waitFor(() => expect(writes(sent)).toEqual(['POST /api/monitors/r2/silence']));
+    });
+
+    it.each([
+      ['Silence for 1 hour', 'POST /api/monitors/m1/silence'],
+      ['Turn off', 'PUT /api/monitors/m1'],
+      ['Delete', 'DELETE /api/monitors/m1'],
+    ])('is never sent when every monitor is picked for %s', async (action, request) => {
+      const sent = stubServer((each) =>
+        each.init.method === 'DELETE' ? json(200, { deleted: true }) : list(each)
+      );
+      visit('/monitors');
+      await screen.findByRole('link', { name: calm.name });
+      expect(screen.getByRole('checkbox', { name: `Select ${slow.name}` })).toBeInTheDocument();
+      expect(screen.queryByRole('checkbox', { name: `Select ${calm.name}` })).toBeNull();
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Select every monitor on this page' }));
+      expect(screen.getByText('1 selected')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: action }));
+      if (action === 'Delete') {
+        const dialog = within(await screen.findByRole('dialog'));
+        fireEvent.click(dialog.getByRole('button', { name: 'Delete monitor' }));
+      }
+      await waitFor(() => expect(writes(sent)).toEqual([request]));
+      await waitFor(() => expect(screen.queryByText('1 selected')).not.toBeInTheDocument());
+      expect(writes(sent)).toEqual([request]);
+    });
   });
 });

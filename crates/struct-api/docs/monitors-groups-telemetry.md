@@ -48,12 +48,18 @@ group and telemetry endpoints in `contract/endpoints.json`.
 The evaluator reads the document, defaults and derived fields stored in `monitors`.
 
 Every answer that holds a monitor works out, on read, what it watches and which services
-(`monitors_kind::kind_and_services`): `kind` is `slo` for a burn-rate condition (an `all` of
-thresholds on formulas whose name or expression says `burn`, with one shared limit), else its first
-query's signal; `services` is the sorted `service.name` values every query requires, `[]` when none
-names one, and null when some queries name one and others read every service. Both are null when no
-condition can be read from the monitor. `kind` is never `synthetic` here: that is a synthetic check's
-alert rule, which one installation does not have.
+(`monitors_kind::kind_and_services`). `kind` is the first of these that applies:
+
+- `synthetic` for a synthetic monitor's alert rule: one whose `struct_synthetic_monitor_id` label is
+  a string that isn't empty, whatever its condition says and even when it can't be read;
+- `slo` for a burn-rate condition: an `all` of thresholds on formulas whose name or expression says
+  `burn`, with one shared limit;
+- its first query's signal.
+
+`services` comes from the condition alone, a synthetic monitor's rule included: the sorted
+`service.name` values every query requires, `[]` when none names one, and null when some queries
+name one and others read every service. When no condition can be read from the monitor, `services` is
+null, and `kind` is null too unless a synthetic monitor owns the rule.
 
 An SLO's two burn alerts carry its id under the `struct_slo_id` label. The monitor routes refuse
 (409) to create a monitor with that label, or to change or delete one that has it: change, turn off

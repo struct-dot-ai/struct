@@ -64,6 +64,28 @@ function failure(error: unknown): RequestFailure {
   return { status: error.status, code: error.code, message: error.message, issues: error.issues };
 }
 
+export const checkHrefs: SyntheticSource['hrefs'] = {
+  list: withParams('/monitors', { tab: 'synthetics' }),
+  new: '/monitors/synthetics/new',
+  edit: (id) => `/monitors/synthetics/${encodeURIComponent(id)}/edit`,
+};
+
+/** Every check, read again each minute. */
+export function useSyntheticChecks(csrf: string, enabled = true) {
+  return useQuery({
+    queryKey: ['synthetic-monitors', 'list'],
+    enabled,
+    queryFn: async ({ signal }) => {
+      const data = await apiRequest<SyntheticMonitorList>(csrf, CHECKS, { signal });
+      if (!Array.isArray(data.monitors) || typeof data.maxMonitors !== 'number') {
+        throw new Error('Invalid checks');
+      }
+      return { ...data, monitors: data.monitors.map((check) => checkRecord(check)) };
+    },
+    refetchInterval: MINUTE,
+  });
+}
+
 /**
  * The synthetic checks' reads and writes for the pages inside it, over the server's
  * `/api/synthetic-monitors`. Reading needs a signed-in person; changing, testing and running a
@@ -83,19 +105,7 @@ export function Synthetics({ children }: { children: ReactNode }) {
         useOpenFirings: () => useMonitors().useOpenFirings(),
         useGroups: () => useMonitors().useGroups(),
       },
-      useChecks() {
-        return useQuery({
-          queryKey: ['synthetic-monitors', 'list'],
-          queryFn: async ({ signal: read }) => {
-            const data = await apiRequest<SyntheticMonitorList>(csrf, CHECKS, { signal: read });
-            if (!Array.isArray(data.monitors) || typeof data.maxMonitors !== 'number') {
-              throw new Error('Invalid checks');
-            }
-            return { ...data, monitors: data.monitors.map((check) => checkRecord(check)) };
-          },
-          refetchInterval: MINUTE,
-        });
-      },
+      useChecks: () => useSyntheticChecks(csrf),
       useCheck(id, enabled) {
         return useQuery({
           queryKey: ['synthetic-monitors', 'detail', id],
@@ -157,11 +167,7 @@ export function Synthetics({ children }: { children: ReactNode }) {
         ];
         await Promise.all(keys.map((queryKey) => client.invalidateQueries({ queryKey })));
       },
-      hrefs: {
-        list: withParams('/monitors', { tab: 'synthetics' }),
-        new: '/monitors/synthetics/new',
-        edit: (id) => `/monitors/synthetics/${encodeURIComponent(id)}/edit`,
-      },
+      hrefs: checkHrefs,
       publicUrlsOnly: false,
       failure,
       toast,
