@@ -16,7 +16,7 @@ impl NativeSender {
             notifier,
             web_url,
             clock: std::sync::Arc::new(Utc::now),
-            parser: TextParser::new(),
+            parser: std::sync::Arc::new(TextParser::new()),
             charts: None,
             series: None,
             template_names: std::sync::Arc::new(BTreeMap::new()),

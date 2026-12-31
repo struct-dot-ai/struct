@@ -45,6 +45,7 @@ pub const REMINDER_CAP: i64 = 3;
 const OFFER_CLOCK_MARGIN_SECONDS: i64 = 60;
 
 /// The delivery queue's sender for one installation.
+#[derive(Clone)]
 pub struct NativeSender {
     pool: PgPool,
     /// The installation's schema, quoted.
@@ -55,7 +56,7 @@ pub struct NativeSender {
     /// The alert card's clock.
     clock: Clock,
     /// How the alert card reads a monitor's conditions.
-    parser: TextParser,
+    parser: std::sync::Arc<TextParser>,
     /// What the alert card's chart is drawn and read with; none draws no chart.
     charts: Option<std::sync::Arc<cards::Charts>>,
     /// Where a roll-up card reads its groups' series, whether or not it can draw them; none reads

@@ -1,5 +1,7 @@
 use super::*;
 use serde_json::json;
+use struct_alerts::cards::{CardEvent, ChartImage, EvidenceRead};
+use struct_ql::json::Json;
 
 #[test]
 fn receivers_are_read_from_the_monitors_entries_each_once() {
@@ -553,4 +555,136 @@ fn pagerduty_receivers_deduplicate_across_groups_and_plan_with_ledger() {
     paged_ledger.insert(format!("{}:firing", pagerduty_key(key)), now);
     let (planned_clear, _) = plan(Action::AllClear, &facts, found, &paged_ledger, now, now);
     assert_eq!(ids(&planned_clear), vec![(pagerduty_key(key), false)]);
+}
+
+/// What a card is told for `action` when nobody waits for it any more, from just after the action was
+/// begun (`while_it_runs`) or from before, and whether the action was begun. Its own answer is `Done`,
+/// which comes only for an action that `ends` by itself.
+async fn told(
+    action: &struct_alerts::cards::Action,
+    while_it_runs: bool,
+    shared: bool,
+    ends: bool,
+) -> (Option<CardEvent>, bool) {
+    let begun = std::cell::Cell::new(false);
+    let (waiting, mut waited) = tokio::sync::watch::channel(());
+    let mut waiting = while_it_runs.then_some(waiting);
+    let own = async {
+        begun.set(true);
+        waiting.take();
+        tokio::task::yield_now().await;
+        if !ends {
+            std::future::pending::<()>().await;
+        }
+        Some(CardEvent::Done)
+    };
+    let answer = cards::while_waited(action, own, &mut waited, shared).await;
+    (answer, begun.get())
+}
+
+#[tokio::test]
+async fn a_card_nobody_waits_for_only_finishes_what_it_must() {
+    use struct_alerts::cards::Action as Do;
+    let (channel, ts, file) = ("C0123".to_string(), "1.2".to_string(), "F1".to_string());
+    let (text, key, firing_id) = (String::new(), "C0123".to_string(), "f_1".to_string());
+    let (blocks, attachments) = (Vec::new(), Vec::new());
+    let (metadata, fields, patch) = (Json::Null, Json::Null, Json::Null);
+    let family = struct_alerts::family::Family::new("C", "anomaly", true);
+    let edit = Do::Edit {
+        channel: channel.clone(),
+        ts: ts.clone(),
+        text: text.clone(),
+        blocks: blocks.clone(),
+        attachments: attachments.clone(),
+        metadata: metadata.clone(),
+    };
+    let post = Do::Post {
+        channel: channel.clone(),
+        text: text.clone(),
+        blocks: blocks.clone(),
+        attachments,
+        metadata,
+    };
+    let reply = Do::Reply {
+        channel: channel.clone(),
+        ts,
+        text,
+        blocks,
+        broadcast: false,
+        metadata: None,
+    };
+    let claim = Do::Claim {
+        firing_id: firing_id.clone(),
+        key: key.clone(),
+        wait_seconds: 0.0,
+    };
+    let done = Some(CardEvent::Done);
+
+    // What may already have reached Slack or the store is answered; none of it is begun late.
+    for action in [&post, &edit, &reply, &claim] {
+        assert_eq!(told(action, true, false, true).await, (done.clone(), true));
+        let late = (Some(CardEvent::Failed), false);
+        assert_eq!(told(action, false, false, true).await, late, "{action:?}");
+    }
+    // The edit after a shared chart puts the card's words back, also late.
+    assert_eq!(told(&edit, false, true, true).await, (done.clone(), true));
+    assert!(!told(&post, false, true, true).await.1);
+
+    // A read, an upload and a wait end at once, begun or not.
+    let upload = Do::Upload {
+        channel: channel.clone(),
+        filename: "alert.png".to_string(),
+        chart: ChartImage::Stacked(Vec::new()),
+    };
+    let ready = Do::WaitForImage {
+        channel: channel.clone(),
+        file: file.clone(),
+        timeout_seconds: None,
+    };
+    let ends = [
+        (upload, CardEvent::TimedOut),
+        (ready, CardEvent::NotReady),
+        (Do::OpenFirings, CardEvent::Failed),
+        (
+            Do::Read(EvidenceRead::GroupSeries { end: None }),
+            CardEvent::TimedOut,
+        ),
+        (
+            Do::Read(EvidenceRead::Gather { family }),
+            CardEvent::Evidence(None),
+        ),
+    ];
+    for (action, answer) in ends {
+        let answer = Some(answer);
+        assert_eq!(
+            told(&action, true, false, false).await,
+            (answer.clone(), true)
+        );
+        assert_eq!(
+            told(&action, false, false, false).await,
+            (answer, false),
+            "{action:?}"
+        );
+    }
+
+    // What the card must keep is stored, and an upload it can't show deleted, however late.
+    let save = Do::Save {
+        firing_id,
+        key,
+        patch,
+        thread_ts: None,
+        critical: true,
+        attempt: 1,
+    };
+    let name = "alert_card".to_string();
+    for action in [
+        save,
+        Do::Delete { channel, file },
+        Do::AppEvent { name, fields },
+    ] {
+        assert_eq!(
+            told(&action, false, false, true).await,
+            (done.clone(), true)
+        );
+    }
 }

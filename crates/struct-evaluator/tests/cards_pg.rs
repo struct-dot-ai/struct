@@ -16,6 +16,8 @@
 //! - a sender that dies between Slack taking the post and the card's state being stored leaves the
 //!   lease to lapse; until then another attempt posts nothing, and after it the card is posted
 //!   again, as the hosted service does.
+//! - a send or a click that runs out of its time gives the card back: a post Slack takes late is the
+//!   card, and the next attempt, group, click and all-clear go ahead;
 //! - a destination holding its Slack app's signing secret posts the card with its mute menu; a
 //!   click signed by that app within five minutes mutes the card in its channel (a worse reminder
 //!   then edits it and replies nothing) and Unmute lifts it; a click signed otherwise, by another
@@ -1944,4 +1946,151 @@ async fn a_refreshs_slack_rate_limit_holds_only_its_card_until_retry_after() {
             "{operation}: {says}: {logged}"
         );
     }
+}
+
+/// A sender whose card sends and clicks have one second.
+fn hurried(slack: &Slack, pool: &PgPool) -> NativeSender {
+    let limits = struct_notify::Limits {
+        per_send: Duration::from_secs(1),
+        concurrency: 10,
+    };
+    slack.limited(pool, limits)
+}
+
+/// Slack's answer to a post or an edit, `seconds` after it took it.
+fn late(seconds: u64) -> Value {
+    json!({"hold": seconds, "status": 200,
+           "body": {"ok": true, "channel": CHANNEL, "ts": "1797000000.000100"}})
+}
+
+/// Firing `f_1`'s details once its card's lease is given back: within 10 seconds, far less than the
+/// lease's 60.
+async fn given_back(pool: &PgPool, what: &str) -> Value {
+    for _ in 0..100 {
+        let stored = details(pool).await;
+        if card(&stored)["lease"].is_null() {
+            return stored;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{what}: the card is still held: {}", details(pool).await);
+}
+
+const OUT_OF_TIME: Ends = Ends::Retry("the alert card's operation ran out of time");
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_card_slack_takes_after_its_sends_time_is_kept_and_not_posted_again() {
+    let pool = database().await;
+    seed(&pool, condition(), json!([]), json!({"facts": facts(5.8)})).await;
+    let slack = Slack::start("cards_late_post").await;
+
+    // The send's second runs out while Slack still has the post, which it takes a second later.
+    slack.answer_next(&[late(2)]);
+    let page = deliver(&pool, &hurried(&slack, &pool), "DISPATCH_FIRING").await;
+    assert_ends(&page, &OUT_OF_TIME, "the late post");
+    let stored = given_back(&pool, "the late post").await;
+    assert_eq!(card(&stored)["ts"], "1797000000.000100", "{stored}");
+    assert_eq!(
+        stored["dispatch_threads"]["slack"][CHANNEL],
+        "1797000000.000100"
+    );
+
+    // The next attempt finds the card there.
+    let again = deliver(&pool, &hurried(&slack, &pool), "DISPATCH_FIRING").await;
+    assert!(matches!(again, Ok(SendOutcome::Delivered)), "{again:?}");
+    assert_eq!(slack.requests().len(), 1, "{:#?}", slack.requests());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_card_whose_send_or_click_ran_out_of_time_takes_the_next_click_and_all_clear() {
+    let pool = database().await;
+    seed(&pool, condition(), json!([]), json!({"facts": facts(5.8)})).await;
+    unnamed("UPDATE struct.monitors SET delivery_configs = $1 WHERE id = 'm_1'")
+        .bind(json!([{"type": "slack", "repeat_interval_seconds": 600,
+             "config": {"channel": CHANNEL, "bot_token": TOKEN, "signing_secret": "secret-one"}}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let slack = Slack::start("cards_out_of_time").await;
+    let page = deliver(&pool, &hurried(&slack, &pool), "DISPATCH_FIRING").await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    let stored = details(&pool).await;
+    let clicked = |action: &str, value: &str| {
+        click_payload(
+            card(&stored)["channel_id"].as_str().unwrap(),
+            card(&stored)["ts"].as_str().unwrap(),
+            action,
+            value,
+        )
+    };
+    let clicks =
+        struct_evaluator::delivery::clicks::CardClicks::new(Arc::new(hurried(&slack, &pool)));
+    let now = Utc::now().timestamp();
+
+    // A reminder's reply is taken, and its edit is still with Slack when the time runs out.
+    reminder_due_for(&pool, &[CHANNEL]).await;
+    slack.answer_next(&[late(0), late(2)]);
+    let repeat = deliver(&pool, &hurried(&slack, &pool), "DISPATCH_REPEAT").await;
+    assert_ends(&repeat, &OUT_OF_TIME, "the reminder");
+    given_back(&pool, "the reminder").await;
+
+    // So is a click's edit; the click after it goes ahead.
+    slack.answer_next(&[late(2)]);
+    let mute = clicked("struct_alert_mute", r#"{"f":"f_1","m":"4h"}"#);
+    let (_, click) = signed(&clicks, &mute, "secret-one", now, now as f64).await;
+    assert_eq!(clicks.click(&click.unwrap()).await, "failed");
+    given_back(&pool, "the click").await;
+    let unmute = clicked("struct_alert_unmute", r#"{"f":"f_1"}"#);
+    let (_, click) = signed(&clicks, &unmute, "secret-one", now, now as f64).await;
+    assert_eq!(clicks.click(&click.unwrap()).await, "unmuted");
+
+    // And the all-clear closes the card in place.
+    unnamed(
+        "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let clear = deliver(&pool, &hurried(&slack, &pool), "DISPATCH_RESOLVED").await;
+    assert!(matches!(clear, Ok(SendOutcome::Delivered)), "{clear:?}");
+    let requests = slack.requests();
+    let (method, last) = requests.last().unwrap();
+    assert_eq!(method, "chat.update");
+    assert_eq!(last["ts"], card(&stored)["ts"], "{last}");
+    assert_eq!(last["metadata"]["event_payload"]["status"], "resolved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_group_joins_its_card_after_a_try_that_ran_out_of_time() {
+    let pool = database().await;
+    let details = json!({"facts": facts(5.8)});
+    seed(&pool, per_route(), json!(["http.route"]), details).await;
+    route_firing(&pool, "f_1", "/cart", 3, 5.8).await;
+    let slack = Slack::start("cards_late_join").await;
+    let page = deliver_route(&pool, &slack, "f_1", "DISPATCH_FIRING").await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+
+    // The second group's edit is still with Slack when its send's time runs out.
+    route_firing(&pool, "f_2", "/pay", 1, 7.1).await;
+    slack.answer_next(&[late(2)]);
+    let row = leased_for(&pool, "f_2", "DISPATCH_FIRING").await;
+    let cut = hurried(&slack, &pool)
+        .send(String::new(), row.clone(), row.lease_until)
+        .await;
+    assert_ends(&cut, &OUT_OF_TIME, "the late join");
+    given_back(&pool, "the late join").await;
+
+    let join = deliver_route(&pool, &slack, "f_2", "DISPATCH_FIRING").await;
+    assert!(matches!(join, Ok(SendOutcome::Delivered)), "{join:?}");
+    let posted = slack
+        .requests()
+        .iter()
+        .filter(|(method, body)| method == "chat.postMessage" && body.get("thread_ts").is_none())
+        .count();
+    assert_eq!(posted, 1, "{:#?}", slack.requests());
+    let anchor = details_of(&pool, "f_1").await;
+    assert_eq!(card(&anchor)["members"], json!(["f_1", "f_2"]));
 }

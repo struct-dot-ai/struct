@@ -30,7 +30,7 @@ use struct_alerts::render::{CARD_ACTIONS, MUTE_ACTION_ID, UNMUTE_ACTION_ID};
 use struct_notify::slack_signature::{self, Refusal};
 use struct_ql::json::Json;
 
-use super::cards::{self, Host, Setting, DEFAULT_ZONE};
+use super::cards::{self, Setting, DEFAULT_ZONE};
 use super::{list, q, receivers, Destination, NativeSender, Secret};
 
 /// An answer to Slack: its status and its JSON body.
@@ -250,22 +250,16 @@ impl CardClicks {
             site: self.sender.web_url.as_deref().unwrap_or(""),
             parser: &self.sender.parser,
         };
-        let host = Host {
-            sender: &self.sender,
-            until,
-            token,
-            mutes: true,
-        };
         let start = CardEvent::Change {
             channel: channel.clone(),
             change,
         };
-        let per_send = self.sender.notifier.limits().per_send;
-        let ended =
-            match tokio::time::timeout(per_send, host.operate(start, &facts, &setting)).await {
-                Ok(ended) => ended,
-                Err(_) => return "failed",
-            };
+        let ran = self
+            .sender
+            .run_card(start, &facts, &setting, token, true, until);
+        let Some(ended) = ran.await else {
+            return "failed";
+        };
         match (&ended.outcome, &ended.failure) {
             (Some(machine::Outcome::Changed(_)), _) if unmute => "unmuted",
             (Some(machine::Outcome::Changed(_)), _) => "muted",
