@@ -46,10 +46,16 @@ pub struct TestDb {
 
 impl TestDb {
     pub async fn create(prefix: &str) -> TestDb {
+        Self::create_with(prefix, "").await
+    }
+
+    /// The same, with `options` of `CREATE DATABASE`, such as a locale.
+    pub async fn create_with(prefix: &str, options: &str) -> TestDb {
+        let create = |name: &str| format!("CREATE DATABASE \"{name}\" {options}");
         let name = format!("{prefix}_{}", stamp());
         let options: PgConnectOptions = admin_url().parse().unwrap();
         let mut server = sqlx::PgConnection::connect_with(&options).await.unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(create(&name)))
             .execute(&mut server)
             .await
             .unwrap();

@@ -17,6 +17,8 @@ pub mod band_training;
 #[cfg(feature = "api")]
 pub mod dashboards;
 #[cfg(feature = "api")]
+pub mod deployments;
+#[cfg(feature = "api")]
 pub mod evaluations;
 #[cfg(feature = "api")]
 pub mod keys;
@@ -45,6 +47,8 @@ pub use accounts::PgAccountStore;
 pub use band_training::{
     BandTrainingStore, BandTrainingStoreError, PgBandTrainingStore, StoreFuture,
 };
+#[cfg(feature = "api")]
+pub use deployments::PgDeploymentStore;
 #[cfg(feature = "api")]
 pub use evaluations::PgEvaluationStore;
 #[cfg(feature = "api")]
