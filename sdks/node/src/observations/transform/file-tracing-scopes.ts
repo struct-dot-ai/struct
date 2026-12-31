@@ -311,6 +311,19 @@ function moduleMaskFor(specifier: string | null): number {
   return 0;
 }
 
+/** Names that start a traced value or are traced themselves, wherever nothing shadows them. */
+const TRACED_NAMES = new Set(['process', 'require', 'fileURLToPath', '__dirname', '__filename']);
+
+/**
+ * Whether `node` can start what the analysis follows: one of those names, or a specifier of a
+ * module it knows. In a program where no node does, every mask stays 0 and nothing is traced.
+ */
+export function startsTracing(node: t.Node): boolean {
+  if (node.type === 'Identifier') return TRACED_NAMES.has(node.name);
+  if (node.type === 'StringLiteral') return moduleMaskFor(node.value) !== 0;
+  return node.type === 'TemplateElement' && moduleMaskFor(node.value.cooked ?? null) !== 0;
+}
+
 function staticPropertyName(property: t.Node, computed: boolean): string | null {
   if (!computed && property.type === 'Identifier') return property.name;
   return staticSpecifier(property);
@@ -360,6 +373,12 @@ function findDeclaringFrameIndex(scopes: ScopeFrame[], name: string): number {
   return -1;
 }
 
+interface ClassifyStats {
+  classifyCalls: number;
+  /** The names the current step of the analysis looked up. */
+  names?: Set<string>;
+}
+
 /**
  * Single-pass O(subtree size) expression provenance classifier: visits each child
  * expression at most once per call and returns the bitmask of possible NFT module,
@@ -368,7 +387,7 @@ function findDeclaringFrameIndex(scopes: ScopeFrame[], name: string): number {
 function classifyValueMask(
   node: t.Node | null | undefined,
   scopes: ScopeFrame[],
-  stats?: { classifyCalls: number }
+  stats?: ClassifyStats
 ): number {
   if (!node) return 0;
   const inner = unwrapTypeExpr(node);
@@ -376,6 +395,7 @@ function classifyValueMask(
   if (stats) stats.classifyCalls++;
   switch (inner.type) {
     case 'Identifier': {
+      stats?.names?.add(inner.name);
       const resolved = resolveInScopes(scopes, inner.name);
       if (resolved !== null) return resolved;
       if (inner.name === 'process') return K_PROCESS;
@@ -435,6 +455,7 @@ function classifyValueMask(
           objInner.name === 'globalThis' &&
           resolveInScopes(scopes, 'globalThis') === null
         ) {
+          stats?.names?.add('globalThis');
           return K_PROCESS;
         }
       }
@@ -541,7 +562,7 @@ export function analyzeFileTracingScopes(
   program: t.Program,
   moduleNames: Set<string>,
   loadsAtRunTime: (node: t.ImportDeclaration) => boolean,
-  stats?: { classifyCalls: number }
+  stats: ClassifyStats = { classifyCalls: 0 }
 ): ScopeTable {
   const programFrame = createScopeFrame(moduleNames);
   const table: ScopeTable = {
@@ -716,17 +737,48 @@ export function analyzeFileTracingScopes(
   for (const stmt of program.body) buildScopes(stmt);
 
   // Pass 2: monotone (`OR`-only) fixed-point alias propagation across the persistent scope tree.
-  const scopes: ScopeFrame[] = [programFrame];
-  const varScopes: Array<{ bodyIdx: number; paramIdx: number }> = [{ bodyIdx: 0, paramIdx: -1 }];
-  const simpleCatchParams: Array<{ name: string; frameIdx: number }> = [];
+  // The first pass walks the tree and keeps every step with the scopes it ran in. A later pass
+  // repeats, in the same order, only the steps that use a name changed since they last ran. The
+  // others would change nothing, so each pass ends as another walk of the whole tree would.
+  let scopes: ScopeFrame[] = [programFrame];
+  let varScopes: Array<{ bodyIdx: number; paramIdx: number }> = [{ bodyIdx: 0, paramIdx: -1 }];
+  let simpleCatchParams: Array<{ name: string; frameIdx: number }> = [];
   let changed = false;
+  let clock = 0;
+  const changedAt = new Map<string, number>();
+  const steps: {
+    run: () => void;
+    names: Set<string>;
+    ranAt: number;
+    scopes: typeof scopes;
+    varScopes: typeof varScopes;
+    simpleCatchParams: typeof simpleCatchParams;
+  }[] = [];
+
+  /** Runs one step of the first pass, and keeps it if it used a name that can still change. */
+  const step = (run: () => void): void => {
+    const names = (stats.names = new Set());
+    const ranAt = ++clock;
+    run();
+    if (names.size === 0) return;
+    steps.push({
+      run,
+      names,
+      ranAt,
+      scopes: [...scopes],
+      varScopes: [...varScopes],
+      simpleCatchParams: [...simpleCatchParams],
+    });
+  };
 
   const orWrite = (frame: ScopeFrame, name: string, mask: number): void => {
+    stats.names!.add(name);
     if (mask === 0) return;
     const prev = frame.get(name) ?? K_SHADOWED;
     const next = prev | mask;
     if (next !== prev) {
       frame.set(name, next);
+      changedAt.set(name, clock);
       changed = true;
     }
   };
@@ -765,6 +817,7 @@ export function analyzeFileTracingScopes(
     if (!id) return;
     if (id.type === 'Identifier') {
       if (mask === 0) return;
+      stats.names!.add(id.name);
       const frame = resolveLeafTarget(id.name, mode);
       if (frame) orWrite(frame, id.name, mask);
       return;
@@ -833,13 +886,13 @@ export function analyzeFileTracingScopes(
         scopes.push(paramFrame);
         for (const p of node.params) {
           propagate(p);
-          propagatePatternMask(p, 0, false, 'lexical');
+          step(() => propagatePatternMask(p, 0, false, 'lexical'));
         }
         if (bodyFrame && node.body.type === 'BlockStatement') {
           const copied = copiedParamVars.get(node);
           if (copied) {
             for (const name of copied) {
-              orWrite(bodyFrame, name, paramFrame.get(name) ?? 0);
+              step(() => orWrite(bodyFrame, name, paramFrame.get(name) ?? 0));
             }
           }
           varScopes.push({ bodyIdx: scopes.length, paramIdx });
@@ -881,7 +934,7 @@ export function analyzeFileTracingScopes(
           simpleCatchParams.push({ name: simpleParam, frameIdx: catchParamIdx });
         }
         propagate(node.param);
-        propagatePatternMask(node.param, 0, false, 'lexical');
+        step(() => propagatePatternMask(node.param, 0, false, 'lexical'));
         scopes.push(bodyFrame);
         for (const s of node.body.body) propagate(s);
         scopes.pop();
@@ -905,7 +958,7 @@ export function analyzeFileTracingScopes(
         if (frame) scopes.push(frame);
         propagate(node.left);
         if (node.left.type === 'ObjectPattern' || node.left.type === 'ArrayPattern') {
-          propagatePatternMask(node.left, 0, false, 'assign');
+          step(() => propagatePatternMask(node.left, 0, false, 'assign'));
         }
         propagate(node.right);
         propagate(node.body);
@@ -948,8 +1001,11 @@ export function analyzeFileTracingScopes(
         for (const d of node.declarations) {
           propagate(d.init);
           propagate(d.id);
-          if (d.init) propagateBinding(d.id, d.init, mode);
-          else propagatePatternMask(d.id, 0, false, mode);
+          step(() =>
+            d.init
+              ? propagateBinding(d.id, d.init, mode)
+              : propagatePatternMask(d.id, 0, false, mode)
+          );
         }
         return;
       }
@@ -957,7 +1013,7 @@ export function analyzeFileTracingScopes(
         propagate(node.right);
         propagate(node.left);
         if (isTracingAssignmentOperator(node.operator)) {
-          propagateBinding(node.left, node.right, 'assign');
+          step(() => propagateBinding(node.left, node.right, 'assign'));
         }
         return;
       }
@@ -985,7 +1041,18 @@ export function analyzeFileTracingScopes(
   let converged = false;
   for (let pass = 0; pass < MAX_FIXPOINT_PASSES; pass++) {
     changed = false;
-    for (const stmt of program.body) propagate(stmt);
+    if (pass === 0) for (const stmt of program.body) propagate(stmt);
+    else {
+      for (const kept of steps) {
+        let stale = false;
+        for (const name of kept.names) stale ||= (changedAt.get(name) ?? 0) >= kept.ranAt;
+        if (!stale) continue;
+        ({ scopes, varScopes, simpleCatchParams } = kept);
+        stats.names = kept.names;
+        kept.ranAt = ++clock;
+        kept.run();
+      }
+    }
     if (!changed) {
       converged = true;
       break;
