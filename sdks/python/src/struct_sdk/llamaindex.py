@@ -55,7 +55,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import logging
 import threading
 import types
 import weakref
@@ -78,12 +77,13 @@ from struct_sdk._genai_content import (
     stamp_provider_once,
     truncate_and_serialize,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import record_content
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.llamaindex")
+logger = own_logger("struct_sdk.llamaindex")
 
 _TRACER_NAME = "struct-sdk-llamaindex"
 _MAX_TOOL_FIELD = 8192

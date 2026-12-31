@@ -12,13 +12,14 @@ Auto-applied by struct.init() when the claude-agent-sdk package is installed.
 from __future__ import annotations
 
 import functools
-import logging
 from typing import TYPE_CHECKING, Any
+
+from struct_sdk._logging import own_logger
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.claude_agent")
+logger = own_logger("struct_sdk.claude_agent")
 
 
 def patch(sdk: StructSDK) -> None:

@@ -15,7 +15,6 @@ keep theirs.
 
 from __future__ import annotations
 
-import logging
 import threading
 from typing import Any, Mapping, Optional
 
@@ -26,6 +25,7 @@ from opentelemetry.sdk.trace import SpanProcessor
 
 from struct_sdk._container import ContainerMetrics, ContainerReader
 from struct_sdk._event_loop import EventLoopDelay
+from struct_sdk._logging import own_logger
 from struct_sdk._pool import PoolMetrics
 from struct_sdk.core import (
     DEFAULT_ENDPOINT,
@@ -36,7 +36,7 @@ from struct_sdk.core import (
     _struct_export_scope,
 )
 
-logger = logging.getLogger("struct_sdk.metrics")
+logger = own_logger("struct_sdk.metrics")
 
 INGEST_KEY_HEADER = "x-struct-ingest-key"
 RUNTIME_METER = "struct_sdk.runtime"

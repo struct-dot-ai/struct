@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import functools
 import json
-import logging
 import sys
 import types
 from collections.abc import Mapping
@@ -63,12 +62,13 @@ from struct_sdk._genai_content import (
     safe_json,
     truncate_and_serialize,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import record_content
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.autogen")
+logger = own_logger("struct_sdk.autogen")
 
 _TRACER_NAME = "struct-sdk-autogen"
 _AUTOGEN_SCOPE = "autogen-core"

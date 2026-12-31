@@ -41,7 +41,6 @@ import contextlib
 import functools
 import inspect
 import json
-import logging
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Generator, Optional
 
@@ -55,11 +54,12 @@ from struct_sdk._genai_content import (
     record_span_error,
     span_error_description,
 )
+from struct_sdk._logging import own_logger
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.mcp")
+logger = own_logger("struct_sdk.mcp")
 
 _TRACER_NAME = "struct-sdk-mcp"
 _METHOD = "tools/call"

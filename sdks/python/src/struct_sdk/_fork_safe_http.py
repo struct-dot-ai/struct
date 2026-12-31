@@ -34,7 +34,6 @@ imported here, before any of the SDK's threads sends.
 
 from __future__ import annotations
 
-import logging
 import netrc  # noqa: F401
 import os
 import sys
@@ -49,7 +48,9 @@ import requests.cookies
 import requests.utils
 from requests.sessions import merge_setting
 
-logger = logging.getLogger("struct_sdk")
+from struct_sdk._logging import own_logger
+
+logger = own_logger("struct_sdk")
 
 # Sessions belong to requests, not to us, so they're tracked here rather than marked.
 _sessions: weakref.WeakSet[requests.Session] = weakref.WeakSet()

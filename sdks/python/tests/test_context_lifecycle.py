@@ -197,8 +197,10 @@ def test_a_framework_can_own_only_the_provider_calls_it_makes() -> None:
         core.reset_genai(pair)
 
 
+@pytest.mark.parametrize(("error", "expected"), [(OSError, [True]), (BaseException, [True, True])])
 def test_an_owner_that_fails_is_logged_at_debug_and_never_reaches_the_app(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    error: type[BaseException], expected: list[bool],
 ) -> None:
     def broken() -> bool:
         raise RuntimeError("never reaches the app's call")
@@ -206,7 +208,7 @@ def test_an_owner_that_fails_is_logged_at_debug_and_never_reaches_the_app(
     class BadHandler(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
             asked.append(core.is_genai_suppressed())  # as a provider call of its own would
-            raise OSError("neither does this")
+            raise error("neither does this")
 
     asked: list[bool] = []
     monkeypatch.setattr(core, "_first_failure_logged", set())
@@ -214,9 +216,9 @@ def test_an_owner_that_fails_is_logged_at_debug_and_never_reaches_the_app(
     with caplog.at_level(logging.DEBUG, logger="struct_sdk"):
         assert [core.is_genai_suppressed() for _ in range(3)] == [True] * 3
         assert [(r.levelname, r.exc_info is not None) for r in caplog.records] == [("DEBUG", i == 0) for i in range(3)]
-        monkeypatch.setattr(core.logger, "handlers", [BadHandler()])
+        monkeypatch.setattr(logging.getLogger("struct_sdk"), "handlers", [BadHandler()])
         assert core.is_genai_suppressed() is True
-    assert asked == [True, True]  # for the report and for the handler's own error
+    assert asked == expected
     core.reset_genai(pair)
     assert core.is_genai_suppressed() is False
 

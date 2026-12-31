@@ -66,9 +66,43 @@ Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.
 Contain telemetry failures at the instrumentation boundary. Log diagnostics at DEBUG, with the
 traceback on first failure at a site, so a repeated export fault cannot flood application logs.
 
-See the test `test_safe_logs_debug_first_with_traceback_then_terse`.
+Contain ordinary exceptions from the application's log handlers and filters in every message Struct
+logs: they must not keep Struct from starting, lose telemetry, end a Struct thread or fail the
+application's call. Log only through `own_logger`, which does this. Let control exceptions such as
+`KeyboardInterrupt` and `SystemExit` through.
+
+Each message names the code in Struct that logged it. From 0.5.36, it can name `log()` in
+`_logging.py` instead in two cases: the application has put its own in place of one of Python's
+logging methods, or its handler looks up the caller itself, as the one in loguru's guide does.
+Pass the application's methods only what Struct's call passes: one that doesn't take `stacklevel`
+would lose the message.
+
+What OpenTelemetry's exporters and metrics SDK log about Struct's own exports and collections goes
+through it too, to DEBUG under `struct_sdk`, and never straight to the application's handlers. If
+Struct created the application's global meter provider, what is wrong with the application's own
+metrics keeps its level. If the application built the provider, it goes to DEBUG in Struct's
+collections, even if Struct's reader is the only one there. Leave out what urllib3 logs about
+Struct's own exports and polls: moved as well, it would reach a handler that sends logs over HTTP,
+and each upload would cause the next one.
+
+Don't contain the rest on OpenTelemetry's and urllib3's loggers: what OpenTelemetry and its
+instrumentations log while Struct is imported or starts, such as a warning about a wrong setting, a
+filter the application puts before Struct's, and code of the application's that replaces a method of
+these loggers or the function that makes records, and raises by itself. None of this applies to
+Struct's own messages.
+
+See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
+`test_an_error_in_any_part_of_the_apps_logging_ends_in_structs_message`,
+`test_a_message_of_structs_reaches_the_apps_logger`,
+`test_a_message_of_structs_reaches_a_method_the_app_put_on_pythons_logger_class`,
+`test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry` and
+`test_an_app_that_sends_its_logs_over_http_does_not_feed_itself`.
 
 Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
+
+Verified by: [each message](../../sdks/python/tests/test_logging.py)
+
+Verified by: [sending](../../sdks/python/tests/test_export_retry.py)
 
 ## SDK-PY-20 — Exit flushing is bounded by shutdown_timeout_seconds
 

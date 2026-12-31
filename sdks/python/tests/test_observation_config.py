@@ -2613,6 +2613,42 @@ def test_a_withdrawal_commits_before_any_diagnostic_so_a_raising_host_handler_ca
         struct_logger.setLevel(previous)
 
 
+def test_a_log_handler_that_raises_never_changes_what_a_poll_does(
+    server: FakeServer, failing_log_handler: Callable[..., None]
+) -> None:
+    """With everything at DEBUG, urllib3 logs each request and Struct each poll that failed. The
+    settings still arrive, stay through failures that keep their own reasons, go when withdrawn,
+    and come back."""
+    server.respond = serve(fixture("full"))
+    client = client_for(server)
+    failing_log_handler(None)
+    client.poll_once()
+    held = client.current
+    assert held is not None
+
+    refused = build("changes", [*fixture_lines("changes"), b'{"kind":"mystery"}'])
+    for respond, code in [
+        (serve(fixture("full")), None),  # Nothing new: a 304.
+        (serve(fixture("full"), refused), "unknown_record"),
+        (lambda _: (503, {}, b""), "http_503"),
+    ]:
+        server.respond = respond
+        client.poll_once()
+        assert (client.current, client.status.code) == (held, code)
+    client._api_url = "http://127.0.0.1:9"  # nothing listens on the discard port
+    client.poll_once()
+    assert (client.current, client.status.code) == (held, "transport_error")
+    client._api_url = server.url
+
+    server.respond = serve_disabled()
+    client.poll_once()
+    assert client.current is None and client.disabled is not None
+
+    server.respond = serve(fixture("full"))
+    client.poll_once()
+    assert client.current is not None and client.status.reason is None
+
+
 def test_a_disabled_client_is_re_enabled_by_the_next_full_descriptor(server: FakeServer) -> None:
     server.respond = serve_disabled()
     client = client_for(server)
