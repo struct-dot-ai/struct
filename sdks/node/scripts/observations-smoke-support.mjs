@@ -8,12 +8,31 @@ import { readFileSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import { cargoArtifact } from "./cargo-artifact.mjs";
 
 const sdk = join(dirname(fileURLToPath(import.meta.url)), "..");
 const crates = join(sdk, "..", "native", "native");
+
+/**
+ * Whether guarded functions' text works where nothing of their app exists: calls each with 21 in an
+ * empty context of this process and compares what it returns or throws. The guard must also
+ * compare the slot array's type first. Minifiers know the array is declared and turn some other
+ * checks into a plain read, which throws on every call there.
+ */
+export function runsElsewhere(texts, outcomes) {
+  const outcome = (text) => {
+    try {
+      return vm.runInNewContext(`(${text})`)(21);
+    } catch (error) {
+      return String(error);
+    }
+  };
+  const typeFirst = /try\s*\{\s*(?:typeof [\w$]+\s*===?\s*["'`]object|["'`]object["'`]\s*===?\s*typeof )/;
+  return texts.every((text) => typeFirst.test(text)) && JSON.stringify(texts.map(outcome)) === JSON.stringify(outcomes);
+}
 
 /**
  * Compiles `definitions` (`[{ observation, definition }]`) in `work`, and starts the stand-in for

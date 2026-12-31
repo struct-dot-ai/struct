@@ -13,6 +13,7 @@ record linked to its ``chat`` span, never as per-message events.
 
 from __future__ import annotations
 
+import abc
 import asyncio
 import contextlib
 import json
@@ -36,7 +37,14 @@ from agents import (
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.models.openai_responses import OpenAIResponsesModel
 from agents.exceptions import ModelRefusalError
-from agents.tracing import agent_span, function_span, generation_span, get_trace_provider, response_span
+from agents.tracing import (
+    TracingProcessor,
+    agent_span,
+    function_span,
+    generation_span,
+    get_trace_provider,
+    response_span,
+)
 from opentelemetry import trace as otel_trace
 from opentelemetry._logs import SeverityNumber
 from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
@@ -1267,6 +1275,34 @@ def test_patch_registers_once_and_keeps_host_processors(
 
     struct_agents.unpatch()
     assert get_trace_provider()._multi_processor._processors == (host,)  # type: ignore[attr-defined]
+
+
+def test_a_callback_struct_does_not_implement_is_the_agents_sdks_own(
+    make_sdk: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """From 0.27.0 the Agents SDK adds optional callbacks. It looks each one up on
+    the processor's class, skips its own default and logs an error for a class
+    without one."""
+    monkeypatch.setattr(TracingProcessor, "on_something_new", lambda self, span: None, raising=False)
+    make_sdk(ContentCaptureMode.NONE)
+    processor = type(struct_agents.get_tracing_processor())
+    assert issubclass(processor, TracingProcessor)
+    assert processor.on_something_new is TracingProcessor.on_something_new
+
+
+def test_a_newly_required_callback_does_not_stop_the_recording(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    required = abc.abstractmethod(lambda self, span: None)
+    monkeypatch.setattr(TracingProcessor, "on_something_required", required, raising=False)
+    abc.update_abstractmethods(TracingProcessor)
+    try:
+        make_sdk(ContentCaptureMode.NONE)
+        Runner.run_sync(_weather_agent(_weather_api()), "Weather?")
+        assert _named(span_exporter, "invoke_agent Agent workflow")
+    finally:
+        monkeypatch.undo()
+        abc.update_abstractmethods(TracingProcessor)
 
 
 def test_replacing_processors_after_init_can_keep_structs(

@@ -225,6 +225,8 @@ right around the call. Normally only Struct's counts, so you can keep them all. 
 trace without its operation, provider, models and token counts (input, output, cache and reasoning).
 Prices such as `gen_ai.usage.cost` and other custom fields stay on the span that reported them.
 The SDK doesn't calculate prices. Other exporters get each span unchanged.
+For repeated reports Struct takes the higher count of each kind of token. It adds counts for distinct
+response IDs. Retries without distinct IDs can therefore look like one answer and show fewer tokens.
 
 It still counts if Struct doesn't record a call, such as `chat.completions`. If there's another span
 between your own span and the call, both can count.
@@ -480,10 +482,20 @@ agent, named by `functionId`. A call that passes its own
 `experimental_telemetry.integrations`, or `isEnabled: false`, is not
 traced by Struct. AI SDK 5 and 6 are not instrumented.
 
-A `streamText` call finishes, and its agent span ends, only when its result
-is read to the end, drained or aborted. In a server, pass the request's
-signal (`abortSignal: req.signal`) or call `result.consumeStream()` so a
-client disconnect does not leave the call open.
+The AI SDK reports the end of a `streamText` call only when its answer is read to
+the end or aborted. A visitor can leave before that, so do one of these in a server:
+
+- Pass the request's signal (`abortSignal: req.signal`). The call is then recorded
+  as aborted right away, and the model stops writing. Also pass
+  `consumeSseStream: consumeStream` (from `ai`) to `toUIMessageStreamResponse()`.
+  Node can lose the signal, and then this reads the answer to the end.
+- Call `void result.consumeStream()`. The call is then recorded with its token
+  counts, but the model writes the whole answer.
+
+Starting in `0.5.7`, a call is also recorded if your code only stops reading. It
+usually has no token counts and lasts only until the answer started. Struct gets it
+once Node has cleared the answer from memory. That can take minutes, or longer in an
+app with little traffic. If the process stops first, Struct doesn't get the call.
 
 ### LLM SDKs used directly — manual agent + tool scopes required
 
@@ -600,7 +612,8 @@ OTEL_SERVICE_NAME=checkout-api node --require @struct-ai/sdk/register server.cjs
 Use Node 22.22.3+ on Node 22, 24.11.1+ on Node 24, or Node 26+. The normal SDK
 import keeps its existing Node version range. Use `--import` if the app or its
 dependencies use ESM. The preload covers Node HTTP(S) and
-`fetch`, `pg` 8, `redis` 5 (node-redis), Pino 10, and Node event-loop and GC metrics.
+`fetch`, `pg` 8, `redis` 5 and 6 (node-redis; 6 starting in `0.5.7`), Pino 10, and Node event-loop
+and GC metrics.
 It sends existing Pino log records with trace IDs and keeps the configured Pino output.
 It does not send HTTP bodies, PostgreSQL query text or values, or Redis command arguments.
 It does not start GenAI instrumentation or Observations.
@@ -755,7 +768,7 @@ This SDK emits exactly three kinds of value, all alongside span
 | --- | --- | --- |
 | exception class name (e.g. `TypeError`, `APIConnectionError`) | the instrumented call threw | We failed to execute the request. Also records an OTel exception event. |
 | `tool_error` | an `execute_tool` span whose result signalled failure **in band** — Anthropic `tool_result` blocks with `is_error: true`, MCP `CallToolResult.isError`, or a LangChain `ToolMessage` with `status: "error"` | The tool ran and reported a failure back to the model (bad arguments, a domain "no"), so the model can self-correct. No exception object exists, so no class name is available. |
-| the error name of `@anthropic-ai/sdk` (e.g. `api_error`) | a `chat` span whose streamed answer failed in a way that only the package saw, for example because the server cut it short | Your app may have seen no error, so there may be no class name. |
+| `error.type` from another matching model span (e.g. `api_error`), or `_OTHER` if absent | the other span reports failure despite an HTTP success, for example when the server cuts a stream short | Your app may have seen no error, so there may be no class name. |
 
 `tool_error` groups tool failures under one stable value. For example,
 an MCP tool can return `isError: true` without raising an exception.
@@ -823,6 +836,31 @@ model answers, the counts add up every attempt.
   (`EventOnly` or `SpanAndEvent` capture mode; the default is `None`). Pass
   `contentCapture: ContentCaptureMode.EventOnly` (or `captureContent: true`) to
   enable them.
+- **The app stops after a failed AI call:** Node.js reports a failed call that
+  nothing in your app handles as an unhandled rejection, and by default it then
+  stops the app. Struct leaves that to Node. Releases up to `0.5.6` hid these
+  failures of Anthropic and OpenAI calls, so an app can stop after an upgrade
+  where it kept running before. Add a `catch()` to calls you don't wait for. Wait
+  for calls that run at the same time with `Promise.all()`: if you await them in
+  turn, the second can fail while nothing handles it yet. If you only listen for
+  events of a stream from Anthropic's `messages.stream()`, also listen for
+  `error`, and for `abort` if your app calls `stream.abort()`, for example when a
+  visitor leaves. Node.js stops the app before Struct can send the failed call, so
+  look for the error in your app's own log. To see the call in Struct too, let the
+  app stop itself, after Struct has sent it:
+
+  ```js
+  process.on("unhandledRejection", async (error) => {
+    console.error(error);
+    await struct.flush();
+    process.exit(1);
+  });
+  ```
+
+  If Struct can't be reached, the app keeps running for up to 2 seconds, until
+  `struct.flush()` gives up. To keep the app running until you have found the call,
+  log such errors yourself with
+  `process.on("unhandledRejection", (error) => console.error(error))`.
 - **Duplicate chat spans:** Ownership of the `chat` span is fixed (manual >
   framework > provider): when you call
   `ChatAnthropic.invoke()`/`.stream()`, the LangChain integration always owns

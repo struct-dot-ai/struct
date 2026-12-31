@@ -313,6 +313,7 @@ mod tests {
 
     use super::*;
     use crate::clock::ManualClock;
+    use crate::fakes::logs::Capture;
     use crate::signals::RecordingMetrics;
 
     fn now() -> Wall {
@@ -645,6 +646,7 @@ mod tests {
 
     #[test]
     fn a_held_back_due_point_reports_data_delayed_with_whether_the_lag_was_read() {
+        let _logging = Capture::install();
         let sink = Arc::new(RecordingMetrics::default());
         let signals = Signals::new(Some(sink.clone()), "eval-a");
         let watermark = TelemetryWatermark {

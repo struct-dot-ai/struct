@@ -16,7 +16,9 @@ own with `STRUCT_INGEST_PORT`.
 Use a signed API key with `telemetry:write` or a legacy signed ingest key (see [Keys](keys.md)).
 In the examples, `INGEST_KEY` can hold either. Send it in `x-struct-ingest-key` or as
 `Authorization: Bearer <key>`. If both are present, `x-struct-ingest-key` takes precedence.
-A body may be compressed with gzip (`Content-Encoding: gzip`).
+A body may be compressed with gzip (`Content-Encoding: gzip`). If Struct runs behind a reverse
+proxy, redact `x-struct-ingest-key` from its logs (see
+[Reverse proxy logs](keys.md#reverse-proxy-logs)).
 
 Struct takes OTLP over HTTP only. For OTLP over gRPC, see [below](#otlp-over-grpc).
 

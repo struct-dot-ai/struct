@@ -25,6 +25,7 @@ and process metrics bind to the process that ran it.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import json
@@ -176,6 +177,34 @@ class _NoPropagation(TextMapPropagator):
     def fields(self) -> set[str]:
         return set()
 
+
+class _SkippingTracerProvider(trace.TracerProvider):
+    """Struct's provider, minus the spans an instrumentor would make current under a name with one of
+    these endings. The instrumentor gets a span that records nothing, and the one around it stays
+    current."""
+
+    def __init__(self, provider: trace.TracerProvider, endings: tuple[str, ...]) -> None:
+        self._provider = provider
+        self._endings = endings
+
+    def get_tracer(self, *args: Any, **kwargs: Any) -> trace.Tracer:
+        return _SkippingTracer(self._provider.get_tracer(*args, **kwargs), self._endings)
+
+
+class _SkippingTracer(trace.Tracer):
+    def __init__(self, tracer: trace.Tracer, endings: tuple[str, ...]) -> None:
+        self._tracer = tracer
+        self._endings = endings
+
+    def start_span(self, name: str, *args: Any, **kwargs: Any) -> trace.Span:
+        return self._tracer.start_span(name, *args, **kwargs)
+
+    def start_as_current_span(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.endswith(self._endings):
+            return contextlib.nullcontext(trace.INVALID_SPAN)
+        return self._tracer.start_as_current_span(name, *args, **kwargs)
+
+
 # Non-entry-point options handled here rather than by a contrib instrumentor.
 LOGGING = "logging"
 AZURE_SDK = "azure_sdk"
@@ -194,6 +223,14 @@ _LOGGING_MODULE_FUNCTIONS = (
 # The standard OpenTelemetry switch, read the same way as opentelemetry-instrument
 # and the Azure Monitor distro: comma-separated option names, or "*" for all.
 OTEL_PYTHON_DISABLED_INSTRUMENTATIONS = "OTEL_PYTHON_DISABLED_INSTRUMENTATIONS"
+
+# contrib's ``exclude_spans`` as a variable: a comma-separated list of "receive" and "send".
+# contrib reads it from 0.67b0; for FastAPI, Struct applies it to earlier releases too.
+OTEL_PYTHON_ASGI_EXCLUDE_SPANS = "OTEL_PYTHON_ASGI_EXCLUDE_SPANS"
+
+# How contrib names the span it opens for each HTTP message an app receives or sends, by the app
+# hook it calls with that span.
+_HTTP_MESSAGE_SPANS = {"client_request_hook": " http receive", "client_response_hook": " http send"}
 
 
 @dataclass
@@ -563,7 +600,7 @@ def _aws_instrumentor_propagates(entry_point: Any) -> bool:
     )
 
 
-def _skip_before_service_call(*args: Any, **kwargs: Any) -> None:
+def _skip_extension_hook(*args: Any, **kwargs: Any) -> None:
     pass
 
 
@@ -595,10 +632,16 @@ def _quiet_aws_instrumentor(instrumentor: Any) -> None:
     registry = instrumentor.extension_registry
     get_extension = registry.get_extension
 
-    def quiet_get_extension(call_context: Any) -> Any:
-        extension = get_extension(call_context)
-        if call_context.service in _AWS_MESSAGE_PROPAGATING_SERVICES:
-            extension.before_service_call = _skip_before_service_call
+    def quiet_get_extension(*args: Any, **kwargs: Any) -> Any:
+        extension = get_extension(*args, **kwargs)
+        service = next((arg.service for arg in (*args, *kwargs.values()) if hasattr(arg, "service")), None)
+        if service is None or service in _AWS_MESSAGE_PROPAGATING_SERVICES:
+            extension.before_service_call = _skip_extension_hook
+        if service is None:
+            # It may be Bedrock, whose later hooks need the one just skipped: without it, a streamed
+            # answer fails in the app. Record the call without them.
+            extension.on_success = extension.on_error = _skip_extension_hook
+            extension.should_end_span_on_exit = lambda: True
         return extension
 
     registry.get_extension = quiet_get_extension
@@ -712,6 +755,8 @@ def _instrument_one(
         instrumentor.__init__(config=_process_metrics_config())
     else:
         instrumentor.__init__()
+    if entry_point.name == "fastapi":
+        tracer_provider, kwargs = _without_http_message_spans(tracer_provider, kwargs)
     instrumentor.instrument(
         skip_dep_check=True,
         tracer_provider=tracer_provider,
@@ -726,6 +771,24 @@ def _instrument_one(
         _quiet_aws_instrumentor(instrumentor)
     logger.info("Auto-instrumented: %s", entry_point.name)
     return True
+
+
+def _without_http_message_spans(
+    tracer_provider: TracerProvider, options: dict[str, Any]
+) -> tuple[Any, dict[str, Any]]:
+    """The provider and options that make a FastAPI request one span, without another for each HTTP
+    message it receives and sends. The app's own choice comes first: ``exclude_spans`` in its
+    options, then OpenTelemetry's variable. A span that an app hook works on stays too.
+
+    contrib's ``exclude_spans`` is not the default itself because it silences those hooks, and drops
+    the WebSocket message spans, all that a connection shows until it closes."""
+    if "exclude_spans" in options:
+        return tracer_provider, options
+    excluded = os.environ.get(OTEL_PYTHON_ASGI_EXCLUDE_SPANS, "").strip()
+    if excluded:
+        return tracer_provider, {**options, "exclude_spans": [kind.strip() for kind in excluded.split(",")]}
+    endings = tuple(ending for hook, ending in _HTTP_MESSAGE_SPANS.items() if options.get(hook) is None)
+    return _SkippingTracerProvider(tracer_provider, endings), options
 
 
 _DJANGO_SETTINGS_MISSING = (

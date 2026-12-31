@@ -32,6 +32,7 @@ import {
   isNodeServerEnvironment,
   structObservations,
 } from '../../src/observations/vite.js';
+import { OWN_NAMES, SHORTENED, expectOwnNames } from './transform-harness.js';
 
 const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'struct-obs-vite-')));
 
@@ -244,6 +245,13 @@ describe('the Vite plugin', () => {
         esbuild: { reserveProps: new RegExp(`(?:^keep_$)|^(?:${GUARD_PROPERTIES.join('|')})$`) },
       }
     );
+  });
+
+  it("keeps an app's own JSON and parse as they are when esbuild mangles properties", async () => {
+    const app = viteApp('own-names', 'module');
+    write('own-names/src/main.ts', OWN_NAMES);
+    const file = await viteBuild(app, 'own', true, { esbuild: { mangleProps: SHORTENED } });
+    expectOwnNames(readFileSync(file, 'utf8'));
   });
 
   it('maps guarded compiled JavaScript to its own original sources', async () => {
@@ -580,7 +588,7 @@ describe('the Rollup plugin', () => {
       /may run in sloppy mode/
     );
     const { output } = await bundle.generate({ format: 'es' });
-    expect(output[0].code.match(/\.enter\(\)/g)).toHaveLength(1);
+    expect(output[0].code.match(/\.enter\(\d/g)).toHaveLength(1);
     expect(output[0].code.trimEnd().endsWith(GUARD_MARKER)).toBe(true);
     await bundle.close();
     // The guards it already has stay checked when this build adds none: switched off or
@@ -602,7 +610,7 @@ describe('the Rollup plugin', () => {
           /may run in sloppy mode/
         );
         const strict = await rebuilt.generate({ format: 'es' });
-        expect(strict.output[0].code.match(/\.enter\(\)/g)).toHaveLength(1);
+        expect(strict.output[0].code.match(/\.enter\(\d/g)).toHaveLength(1);
         expect(strict.output[0].code.trimEnd().endsWith(GUARD_MARKER)).toBe(true);
         await rebuilt.close();
       }
@@ -688,7 +696,7 @@ describe('the Rollup plugin', () => {
         'import { late } from "../lib/late.jsx";',
         frame,
         'export const done = true;',
-        'console.log("RESULT " + JSON.stringify({ at: at(() => late(1)), layers: (String(late).match(/\\.enter\\(\\)/g) ?? []).length }));',
+        'console.log("RESULT " + JSON.stringify({ at: at(() => late(1)), layers: (String(late).match(/\\.enter\\(\\d/g) ?? []).length }));',
         '',
       ].join('\n')
     );
@@ -784,7 +792,7 @@ describe('the Rollup plugin', () => {
     const frame =
       'const at = (fn) => { try { fn(); } catch (e) { const f = String(e.stack).split("\\n")[1]; return f.slice(f.indexOf("(") + 1, -1); } return ""; };';
     const fns = ['hashed', 'inlined', 'suffixed', 'lone'];
-    const report = `console.log("RESULT " + JSON.stringify({ at: [${fns.map((f, i) => `at(() => ${f}(${i}))`).join(', ')}], layers: [${fns.join(', ')}].map((f) => (String(f).match(/\\.enter\\(\\)/g) ?? []).length) }));`;
+    const report = `console.log("RESULT " + JSON.stringify({ at: [${fns.map((f, i) => `at(() => ${f}(${i}))`).join(', ')}], layers: [${fns.join(', ')}].map((f) => (String(f).match(/\\.enter\\(\\d/g) ?? []).length) }));`;
     const imports = (ref: boolean) =>
       [
         `import { hashed } from "${ref ? './lib/hash.ref.mjs' : '../lib/hash.js'}";`,
@@ -897,7 +905,7 @@ describe('the Rollup plugin', () => {
         'let at = "";',
         'try { sectioned(1); } catch (e) { const f = String(e.stack).split("\\n")[1]; at = f.slice(f.indexOf("(") + 1, -1); }',
         'export const done = true;',
-        'console.log("RESULT " + JSON.stringify({ at, far, value: [lost(5), packed(6), nameless(1), nullNames(1)], layers: [sectioned, lost, remote, packed, nameless, nullNames].map((f) => (String(f).match(/\\.enter\\(\\)/g) ?? []).length) }));',
+        'console.log("RESULT " + JSON.stringify({ at, far, value: [lost(5), packed(6), nameless(1), nullNames(1)], layers: [sectioned, lost, remote, packed, nameless, nullNames].map((f) => (String(f).match(/\\.enter\\(\\d/g) ?? []).length) }));',
         '',
       ].join('\n')
     );
@@ -1012,7 +1020,7 @@ describe('the Rollup plugin', () => {
     );
     const guarded = plugin.transform.call(first, loaded.code, mapped)!;
     expect(guarded.meta['struct-observations'].guarded).toBe(true);
-    expect(guarded.code!.match(/\.enter\(\)/g)).toHaveLength(1);
+    expect(guarded.code!.match(/\.enter\(\d/g)).toHaveLength(1);
   });
 
   describe('with a build cache', () => {
@@ -1024,7 +1032,7 @@ describe('the Rollup plugin', () => {
       await bundle.close();
       return {
         cache: bundle.cache!,
-        guards: (output[0].code.match(/\.enter\(\)/g) ?? []).length,
+        guards: (output[0].code.match(/\.enter\(\d/g) ?? []).length,
         ids: [...output[0].code.matchAll(/id: "([^"]+)"/g)].map((m) => m[1]),
         sources: output[0].map!.sources.map((source) => path.basename(source)),
       };
@@ -1136,7 +1144,7 @@ describe('the Rollup plugin', () => {
       const again = await build(first.cache);
       expect(calls).toEqual(expect.arrayContaining(['policy.js', 'mapped.js']));
       expect(again.code).toContain('"two"');
-      expect(again.code.match(/\.enter\(\)/g)).toHaveLength(2);
+      expect(again.code.match(/\.enter\(\d/g)).toHaveLength(2);
     });
 
     it('invalidates cached modules when preserveFileTracing changes and leaves unchanged settings to later plugins', async () => {
@@ -1158,7 +1166,7 @@ describe('the Rollup plugin', () => {
         if (start === -1) return 0;
         const nextFn = code.indexOf('function ', start + 1);
         const slice = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
-        return (slice.match(/\.enter\(\)/g) ?? []).length;
+        return (slice.match(/\.enter\(\d/g) ?? []).length;
       };
       const buildFt = async (
         cache: RollupCache | undefined,
@@ -1268,14 +1276,14 @@ describe('the Rollup plugin', () => {
       } finally {
         await watcher.close();
       }
-      expect(results[0]).not.toContain('.enter()');
+      expect(results[0]).not.toMatch(/\.enter\(\d/);
       expect(results[1]).toContain('id: "@acme/new-name/src/policy.js"');
       expect(results[1]).toContain('orig/a.ts');
       expect(results[2]).toContain('orig/b.ts');
       expect(results[2]).not.toContain('orig/a.ts');
-      expect(results[2].match(/\.enter\(\)/g)).toHaveLength(2);
+      expect(results[2].match(/\.enter\(\d/g)).toHaveLength(2);
       expect(results[3]).toContain('a * 3');
-      expect(results[3].match(/\.enter\(\)/g)).toHaveLength(2);
+      expect(results[3].match(/\.enter\(\d/g)).toHaveLength(2);
     });
   });
 });

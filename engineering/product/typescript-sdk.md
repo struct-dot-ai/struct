@@ -206,6 +206,14 @@ If Struct can't follow the promise, end the span as a success without token coun
 promise alone. Once the span has ended, the methods Struct replaced on the promise must not keep it
 in memory.
 
+Node reports a failed call that nobody handles, and by default that stops the application. Struct
+watches the call, but it must not hide such a failure. If only Struct has the call's promise, pass the
+failure on to Node. Don't listen for `error` or `abort` on the stream from Anthropic's
+`messages.stream()`: its package reports a failure only if nobody listens. Do listen once the
+application calls `withResponse()` on the stream: releases before 0.71.2 would otherwise also report a
+failure that the application gets from there. If Struct can't tell whether the application handles a
+failure, stay quiet: stopping an application that does is worse than a missing report.
+
 See the tests `lets responses.parse() read the body`,
 `hands over the raw response before its body arrives, unread`,
 `records a call in full when its answer arrives, though the app comes for it later`,
@@ -213,6 +221,11 @@ See the tests `lets responses.parse() read the body`,
 `frees a finished call's record while the app keeps the promise`.
 
 Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
+
+See the tests `is reported once if the app`, `is reported if the app comes for` and
+`isn't reported if the app`.
+
+Verified by: [unhandled-failures.test.ts](../../sdks/node/test/integrations/unhandled-failures.test.ts)
 
 See the test `tracer.startSpan throws — falls through to the original (no span)`.
 
@@ -553,7 +566,15 @@ names the same model. Leave it as it is when Struct doesn't record the call, whe
 gets it doesn't get Struct's, and when Struct can't tell, such as with another record in between.
 A request in a stream listener is separate even if it names the same model.
 
+Take the higher count for each token category on repeated reports of a response. Add counts only
+for distinct nonempty `gen_ai.response.id` values. Compare that total with reports without an ID,
+taking the higher count, not their sum. This can miss retries whose answers have no distinct IDs.
+See `takes the higher counts for repeated reports: %s`.
+
 If Struct's record has no tokens and the answer is still coming, count the other record instead.
+For example, leave `.asResponse()` unread and let a matching enclosing record report usage later.
+An earlier flush can show a span without a counted call. Closing one destination sends its pending
+record and releases it there without closing the others.
 After a failure the other record may never end, so Struct's counts immediately, even without tokens.
 Never hold a record back. A call can go uncounted if the application is killed between the ends of its
 two records. A record that has to count and whose end Struct doesn't get goes out once the application
@@ -571,3 +592,31 @@ Verified by: [counted-once.test.ts](../../sdks/node/test/integrations/counted-on
 See the test `counts a model call once when another library's record goes through the preload`.
 
 Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+## SDK-TS-82 — A Vercel AI SDK call the app drops ends when its answer started
+
+The AI SDK reports the end of a streamed call only if the app reads the answer to the end or aborts
+it. An app can also just stop reading, because the visitor has left, for example. The AI SDK keeps
+the functions it reports with for as long as it can still report something. Once Node has cleared
+them, nothing can go on with the call, so end the spans that are still open.
+
+Give them the time when the AI SDK last reported something. It doesn't report the pieces of an
+answer, so that is usually when the answer started. Leave the status unset, because leaving early is
+not an error. Such a model call has no token counts, because the AI SDK reports those at its end.
+Never end a call that is still going, however slowly the app reads it.
+
+The AI SDK can give several calls the same ID. All runs of its `WorkflowAgent` in a process have one,
+for example. So tie what is watched to one call, not to an ID: clearing an earlier call's functions
+must not end a later call. If calls with the same ID overlap, the AI SDK itself mixes up their
+reports. Then record what it reports, and end the calls it loses like dropped ones.
+
+Node clears memory when it needs to, so Struct gets such a call later than it ended. If the process
+stops first, Struct doesn't get it.
+
+When a provider reports an error in the middle of an answer, the AI SDK can end the agent and leave
+its model call open. End that model call too, as failed if the agent has failed.
+
+See the tests `is recorded when the app`, `isn't taken for a dropped one` and
+`isn't taken for an earlier one with the same ID`.
+
+Verified by: [vercel-dropped-streams.test.ts](../../sdks/node/test/integrations/vercel-dropped-streams.test.ts)

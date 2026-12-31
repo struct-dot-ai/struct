@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { ContentCaptureMode } from "../../src/content-capture.js";
 import { StructSDK, type InitOptions } from "../../src/core.js";
+import { getGlobalState } from "../../src/global-state.js";
 import { patch as patchAnthropic, patchCopy, unpatch as unpatchAnthropic } from "../../src/integrations/anthropic.js";
 import { patch as patchOpenAI, unpatch as unpatchOpenAI } from "../../src/integrations/openai.js";
 import { structSpanProcessor } from "../../src/otel-factories.js";
@@ -250,6 +251,65 @@ describe("a model call that another library records too", () => {
     for await (const event of claude().messages.stream(params)) if (event.type === "content_block_delta") break;
     const { calls } = await received();
     expect(calls.map((span) => span.attributes)).toMatchObject([{ ...tokens, "gen_ai.usage.output_tokens": 1 }]);
+  });
+
+  it.each(["stream", "create"])("distinguishes leaving messages.%s from cancelling it", async (method) => {
+    for (const cancel of [false, true]) {
+      const client = claude();
+      const stream = method === "stream" ? client.messages.stream(params) : await client.messages.create({ ...params, stream: true });
+      for await (const event of stream) if (event.type === "content_block_delta") {
+        if (cancel) stream.controller.abort();
+        break;
+      }
+    }
+    const { calls } = await received();
+    expect(calls.map((s) => [s.statusCode, s.attributes["error.type"]])).toEqual([
+      [SpanStatusCode.OK, undefined], [SpanStatusCode.ERROR, expect.any(String)],
+    ]);
+  });
+
+  it("leaves a raw response unread and counts later usage even after another destination closes", async () => {
+    const first = toStruct();
+    await restartApp([first, toStruct("pk-second")]);
+    await shareApp();
+    const state = getGlobalState().modelCalls as { due: Map<unknown, { record: { senders: unknown[] } }> };
+    const price = { "gen_ai.usage.cost": 0.01 };
+    await trace.getTracer("my-app").startActiveSpan("ask", { attributes: price }, async (span) => {
+      span.setAttributes(counted);
+      const client = new OpenAI({ apiKey: "test-key", fetch });
+      const raw = await client.responses.create({ model: "model-x", input: "hi" }).asResponse();
+      await expect.poll(async () => (await received()).own.length).toBe(1);
+      expect((await received()).calls).toHaveLength(0);
+      await first.shutdown();
+      expect(state.due.get(span.spanContext())?.record.senders).toHaveLength(1);
+      expect(raw.bodyUsed).toBe(false);
+      const { usage } = await raw.json() as { usage: { input_tokens: number; output_tokens: number } };
+      span.setAttributes({ "gen_ai.usage.input_tokens": usage.input_tokens, "gen_ai.usage.output_tokens": usage.output_tokens }).end();
+      expect(state.due.has(span.spanContext())).toBe(false);
+    });
+    const { calls, own } = await received("pk-second");
+    expect(calls.map((s) => s.attributes)).toMatchObject([{ ...counted, ...tokens, ...price }]);
+    expect(own[0]!.attributes["gen_ai.usage.cost"]).toBeUndefined();
+    expect((await received()).calls.map((s) => s.attributes)).toEqual([counted]);
+  });
+
+  it.each([
+    ["no identifiers", ["", ""], 11],
+    ["the same response", ["answer_1", "answer_1"], 11],
+    ["an unmarked repeat", ["answer_1", ""], 11],
+    ["another response before Struct's", ["answer_2"], 22],
+    ["distinct responses", ["answer_1", "answer_2", "answer_2", ""], 22],
+  ] as const)("takes the higher counts for repeated reports: %s", async (_what, ids, input) => {
+    await claude(async (...request) => {
+      for (const id of ids) {
+        const attributes = { ...counted, ...tokens, ...(id && { "gen_ai.response.id": id }) };
+        trace.getTracer("my-app").startSpan("ask", { attributes }).end();
+      }
+      return fetch(...request);
+    }).messages.create(params);
+    expect((await received()).calls.map((s) => s.attributes)).toMatchObject([
+      { "gen_ai.usage.input_tokens": input, "gen_ai.usage.output_tokens": input === 11 ? 7 : 14 },
+    ]);
   });
 
   it.each(["before Struct's", "after Struct's", "after a cut-off stream"])("keeps prices on the app's record when it ends %s", async (when) => {

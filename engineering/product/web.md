@@ -67,11 +67,28 @@ Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.tes
 
 ## WEB-5 — Services: the last hour, a 7-day inventory and at most 10 pages of open firings
 
-The Services list opens on the last hour unless the link names a range. It lists every service in
-the 7-day inventory, with traffic in the window, or targeted by a monitor. Open firings are read
-200 at a time until a page says `hasMore: false` or 10 pages were read; a firing read twice is kept
-once, and a state whose firing was not read says `time unknown`. A page that fails fails the list,
-and Try again reads every page again from the first.
+The Services list opens on the last hour unless the link names a range. Its 7-day inventory reads
+`GET /api/telemetry/services?since_seconds=604800`, returning up to the first 1,000 service names
+alphabetically that sent traces, logs or metrics in the last 7 days. The service switcher and
+loaded workspace search draw only from this capped 7-day inventory, so services beyond the first
+1,000 names alphabetically may be omitted there. In addition to that inventory, the Services list
+includes up to the 1,000 busiest services with trace traffic in the selected window, up to the first
+1,000 alphabetical services in the selected signal-count response, and any service targeted by a
+monitor. Each row and attention tile shows which signals the service sent and each signal's record
+count from `GET /api/telemetry/services` for the selected relative range (1 minute to 30 days),
+or for the last 7 days when the selected range is a fixed window or under 1 minute, naming the
+window covered; reselecting a stale relative window refreshes its signal counts alongside traffic.
+Because `GET /api/telemetry/services` reads from `now - since_seconds` onward—allowing trace and
+log timestamps up to 1 day ahead for clock skew and applying no upper timestamp bound to metric
+counts—and includes incomplete trace spans (`CaptureCompletion = 'incomplete'` and
+single-contribution typed spans) while trace traffic (`Requests`, `Errors`, `p95`) excludes
+incomplete spans, the Services page discloses the timestamp allowance beside the signal counts,
+and services with only incomplete spans or no traces show dashes for requests, error rate and p95.
+When a signal-count response is truncated, services retained only from traffic or monitors report
+unavailable signal counts rather than claiming no records. Open firings are read 200 at a time until a page says
+`hasMore: false` or 10 pages were read; a firing read twice is kept once, and a state whose firing
+was not read says `time unknown`. A page that fails fails the list, and Try again reads every page
+again from the first.
 
 Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.test.tsx)
 

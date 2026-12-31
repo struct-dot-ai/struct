@@ -20,7 +20,18 @@ Identify each by lexical path so similarly named operations can be distinguished
 Large modules can store guard metadata compactly in the generated code. Both immediate and
 deferred registration must receive the same ordered sites and individual parameter arrays.
 
-See the tests `names every eligible function by its lexical path`, `keeps the emitted code small for many eligible functions`
+Bundlers parse and shrink the code added to every function, so keep it small and write what all
+guards share once per file. Only an observed call may use that shared code: an app can run a guarded
+function's text in another place, where nothing of its file exists.
+
+Each file reads its guard metadata with the global `JSON.parse` as it loads. If an app replaced that
+with a function that throws, the file must run as written with its functions unobserved. Don't
+retry when `JSON.parse` is back: only files loaded after that register.
+
+See the tests `names every eligible function by its lexical path`, `keeps the emitted code small for many eligible functions`,
+`let a toString()-serialized function run elsewhere without throwing`,
+`let a minified function's text run elsewhere, where it reaches no runtime`,
+`leaves a file of %i functions unobserved when JSON.parse throws as it loads, with a runtime %s`
 and `expands mixed sites before lazy CommonJS registration without calling module bindings`.
 
 Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.test.ts)
@@ -94,6 +105,10 @@ Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.tes
 Install a load hook once on Node 22 from 22.22.3, Node 24 from 24.13.1, or Node 26. Respect the off
 switch. If shared status cannot safely record installation, skip it. Loading the hook starts no
 providers or network traffic.
+
+Install it on the main thread only. Worker threads capture nothing (SDK-TS-52), so guards there would
+only cost the app time and memory. See `leaves a worker's modules as they are` in
+[worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts).
 
 See the test `registers one load hook, and only once per process`.
 
@@ -232,6 +247,10 @@ Verified by: [runtime-health.test.ts](../../sdks/node/test/observations/runtime-
 Save built-ins as the runtime loads and access them through the primordials module. Looking them up
 again during capture could dispatch into application code.
 
+The memory shared with worker threads is the exception. `worker-memory.ts` saves the few built-ins it
+uses itself, so that a worker with nothing to capture can load it alone. The primordials module would
+also load `https`, `crypto` and `zlib` there.
+
 See the test `the runtime calls built-ins only through the primordials module`.
 
 Verified by: [primordials.test.ts](../../sdks/node/test/observations/primordials.test.ts)
@@ -342,3 +361,30 @@ fixed. With a longer polling interval, capture can pause between successful poll
 See the test `wires observationPollIntervalMs and STRUCT_OBSERVATIONS_POLL_INTERVAL_MS into ConfigClient`.
 
 Verified by: [poll-interval.test.ts](../../sdks/node/test/observations/poll-interval.test.ts)
+
+## SDK-TS-76 — Full batches go without waiting for the tick, and every lost record is counted and shown
+
+Send a batch once 512 events and spans wait, or 2 MiB of them. The one-second tick sends the rest.
+Pack a batch on the next pass of the event loop, outside the async context of the call that filled
+it. Pack at most one a pass so that the app's other work runs in between. While a batch already
+waits behind the one being sent, keep events until 4,096 or 2 MiB wait. Send metric points as soon
+as there is room. End a flush once all that waited when it started is sent, or when a request fails.
+A flush sends the current metric values too. Collect them once the events that waited at the last
+collection are packed, so that flushes close together don't hold each other up.
+
+Keep at most 8 MiB of events and spans, and leave them there while the send queue has no room. Count
+each lost record by reason and definition, including every record of a dropped batch. Report each
+Observation that lost records as `capacity_rejected`, with the reason as its code. Report a lost
+metric point on each Observation that could have recorded into it, not on one that had stopped
+before. The condition recovers five minutes after the last loss.
+
+At shutdown, and at natural exit with the combined preload, wait for captures first, but leave the
+last quarter of the time, one second at most, to logs, spans and a report. Report each Observation
+that still has records unsent as `shutdown_abandoned`. Go on sending them until the deadline, and
+report a recovery if they all arrive. Don't count these records: no batch follows to carry the count.
+
+See the tests `ends a flush once all that waited when it started has arrived, whatever is captured meanwhile`,
+`keeps events while the send queue is full, then counts and reports each one it cannot keep` and
+`has sent the last events or reported their loss when an app %s`.
+
+Verified by: [queue-drain.test.ts](../../sdks/node/test/observations/queue-drain.test.ts)

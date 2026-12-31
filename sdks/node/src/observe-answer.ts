@@ -25,6 +25,9 @@ interface ProviderPromise extends PromiseLike<unknown> {
   _thenUnwrap?: Method;
 }
 
+/** Methods that some versions of the packages put on the promise itself, and not on its class. */
+const OWN_METHODS = new Set(["parseResponse", "asResponse", "withResponse", "_thenUnwrap"]);
+
 /**
  * Tell `observer` how a provider call ended, and leave a raw response to the app.
  *
@@ -36,6 +39,10 @@ interface ProviderPromise extends PromiseLike<unknown> {
  *
  * Struct never calls `.asResponse()` itself: newer packages take that to mean the app has the
  * response, and stop retrying a body that was cut off.
+ *
+ * Node reports a failed call that nobody handles, and by default that stops the app. Struct's own
+ * handler would hide the failure, so Struct then passes it on to Node. It doesn't if the app may have
+ * handled it: that would stop an app that did nothing wrong.
  */
 export function observeAnswer(
   answer: unknown,
@@ -73,10 +80,24 @@ export function observeAnswer(
 
   let asked = false; // for the parsed answer, by the app or by Struct
   let rawTaken = false;
+  // Whether anyone but Struct has the promise of the request, and so gets its failure.
+  let taken = false;
+  let unhandled: Promise<never> | undefined;
+  const take = (): void => {
+    taken = true;
+    unhandled?.catch(() => undefined); // the app handles it after all, and Node reports that too
+  };
   let latest: ProviderPromise; // what the app holds: `responses.parse()` makes a second promise
   const watch = (promise: ProviderPromise): void => {
     latest = promise;
-    const { parse, asResponse, _thenUnwrap: unwrap } = promise;
+    const { responsePromise, parse, asResponse, _thenUnwrap: unwrap } = promise;
+    const isUnknown = ([key, value]: [string, unknown]) => typeof value === "function" && !OWN_METHODS.has(key);
+    if (Object.entries(promise).some(isUnknown)) take();
+    Object.defineProperty(promise, "responsePromise", {
+      configurable: true,
+      get: () => (take(), responsePromise),
+      set: (value) => replace(promise, "responsePromise", value),
+    });
     replace(promise, "parse", function (this: unknown, ...args) {
       if (asked || !waiting) return Reflect.apply(parse, this, args);
       asked = true; // even if `parse` throws, so that Struct doesn't ask again
@@ -92,6 +113,7 @@ export function observeAnswer(
     });
     replace(promise, "asResponse", function (this: unknown, ...args) {
       rawTaken = true;
+      take();
       return Reflect.apply(asResponse, this, args);
     });
     if (typeof unwrap !== "function") return;
@@ -101,9 +123,12 @@ export function observeAnswer(
         settle((told) => told.parsed(value));
         return (transform as Method)(value, ...more);
       };
+      const before = taken;
       const next = Reflect.apply(unwrap, this, [see, ...rest]);
       attempt(() => {
-        if (isProviderPromise(next)) watch(next);
+        if (!isProviderPromise(next)) return take();
+        taken = before; // the package has only passed it on to `next`
+        watch(next);
       });
       return next;
     });
@@ -125,10 +150,14 @@ export function observeAnswer(
     if (typeof (answer as Partial<PromiseLike<unknown>> | undefined)?.then !== "function") {
       settle((told) => told.parsed(answer)); // a synchronous or mocked call
     } else if (isProviderPromise(answer)) {
+      const { responsePromise } = answer;
       watch(answer);
-      answer.responsePromise.then(
+      responsePromise.then(
         () => attempt(arrived),
-        (err) => settle((told) => told.failed(err))
+        (err) => {
+          settle((told) => told.failed(err));
+          if (!taken) unhandled = Promise.reject(err);
+        }
       );
     } else {
       listen(answer as PromiseLike<unknown>); // an ordinary promise: listening reads nothing
@@ -145,6 +174,6 @@ function isProviderPromise(value: unknown): value is ProviderPromise {
   );
 }
 
-function replace(promise: ProviderPromise, method: string, value: Method): void {
-  Object.defineProperty(promise, method, { value, configurable: true, writable: true });
+function replace(promise: ProviderPromise, property: string, value: Method | PromiseLike<unknown>): void {
+  Object.defineProperty(promise, property, { value, configurable: true, writable: true });
 }

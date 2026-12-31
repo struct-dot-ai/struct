@@ -26,7 +26,8 @@ Contracts covered here:
 * structlog events are exported once (natively, or through the log bridge
   when routed via stdlib logging), any field type converts silently, and a
   failing export never raises into the app's log call.
-* Serving model: one SERVER span per FastAPI request with the agent nested in it.
+* Serving model: one SERVER span per FastAPI request with the agent nested in it,
+  and none for its HTTP messages unless the app asks for them.
 * Temporal helpers route Core metrics and workflow/activity spans to Struct,
   keep failed metric exports off Core's console, and a failing span
   processor never blocks a Temporal call or replaces its exception.
@@ -78,6 +79,7 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 from opentelemetry.trace import SpanKind
+from starlette.websockets import WebSocket
 
 from struct_sdk import _auto
 from struct_sdk import temporal as struct_temporal
@@ -3563,6 +3565,152 @@ def test_full_app_setup_failure_keeps_genai_sdk_working(
         pass
     _flush(sdk)
     assert "invoke_agent refund" in captured.span_names()
+
+
+# ---------------------------------------------------------------------------
+# Serving model: a FastAPI request is one span, its HTTP messages on request
+# ---------------------------------------------------------------------------
+
+
+def _add_routes(app: Any) -> Any:
+    from fastapi.responses import StreamingResponse
+
+    @app.post("/orders/{order_id}")
+    async def order(order_id: int, body: dict[str, Any]) -> dict[str, Any]:
+        return body
+
+    @app.get("/parts")
+    async def parts() -> Any:
+        async def numbers() -> AsyncIterator[str]:
+            for i in range(3):
+                yield str(i)
+
+        return StreamingResponse(numbers())
+
+    @app.get("/fails")
+    async def fails() -> None:
+        raise ValueError("card declined")
+
+    @app.websocket("/echo")
+    async def echo(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_text(await socket.receive_text())
+        await socket.close()
+
+    return app
+
+
+def _call_every_route(app: Any) -> None:
+    from fastapi.testclient import TestClient
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.post("/orders/7", json={"item": "tea"}).json() == {"item": "tea"}
+        assert client.get("/parts").text == "012"
+        assert client.get("/fails").status_code == 500
+        with client.websocket_connect("/echo") as socket:
+            socket.send_text("hello")
+            assert socket.receive_text() == "hello"
+
+
+def _message_kinds(captured: _Captured) -> set[str]:
+    """Which ASGI messages have spans: ``http receive``, ``websocket send`` and so on."""
+    return {" ".join(s.name.split()[-2:]) for s in captured.spans if s.kind != SpanKind.SERVER}
+
+
+_HTTP = {"http receive", "http send"}
+_WEBSOCKET = {"websocket receive", "websocket send"}
+
+
+def test_a_fastapi_request_is_the_span_opentelemetry_records_without_its_message_spans(
+    sdk: StructSDK, captured: _Captured
+) -> None:
+    import fastapi
+
+    by_hand = _add_routes(fastapi.FastAPI())
+    _init(sdk)
+    FastAPIInstrumentor.instrument_app(by_hand)
+    automatic = _add_routes(fastapi.FastAPI())
+
+    def requests_of(app: Any) -> list[tuple[Any, ...]]:
+        captured.spans.clear()
+        _call_every_route(app)
+        _flush(sdk)
+        return [
+            (s.name, dict(s.attributes or {}), s.status.status_code, s.status.description,
+             [(e.name, (e.attributes or {}).get("exception.message")) for e in s.events])
+            for s in captured.spans if s.kind == SpanKind.SERVER
+        ]
+
+    expected = requests_of(by_hand)
+    assert _message_kinds(captured) == _HTTP | _WEBSOCKET
+    assert requests_of(automatic) == expected
+    assert _message_kinds(captured) == _WEBSOCKET
+    assert [name for name, *_ in expected] == ["POST /orders/{order_id}", "GET /parts", "GET /fails", "HTTP /echo"]
+
+
+@pytest.mark.parametrize(
+    ("options", "variable", "kinds"),
+    [
+        ({"excluded_urls": "health", "server_request_hook": lambda span, scope: None}, None, _WEBSOCKET),
+        ({"exclude_spans": []}, None, _HTTP | _WEBSOCKET),
+        ({"exclude_spans": None}, None, _HTTP | _WEBSOCKET),
+        ({"exclude_spans": ["send"]}, None, {"http receive", "websocket receive"}),
+        ({}, "none", _HTTP | _WEBSOCKET),
+        ({}, "receive, send", set()),
+        ({}, "receive", {"http send", "websocket send"}),
+        ({}, "", _WEBSOCKET),
+        ({"exclude_spans": []}, "receive,send", _HTTP | _WEBSOCKET),
+    ],
+)
+def test_fastapi_message_spans_follow_the_apps_own_setting(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any], variable: Optional[str], kinds: set[str],
+) -> None:
+    import fastapi
+
+    if variable is None:
+        monkeypatch.delenv("OTEL_PYTHON_ASGI_EXCLUDE_SPANS", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_PYTHON_ASGI_EXCLUDE_SPANS", variable)
+    _init(sdk, instrumentation_options={"fastapi": options})
+    _call_every_route(_add_routes(fastapi.FastAPI()))
+    _flush(sdk)
+
+    assert _message_kinds(captured) == kinds
+    assert [s.kind for s in captured.spans].count(SpanKind.SERVER) == 4
+
+
+@pytest.mark.parametrize(
+    ("hook", "kept"), [("client_request_hook", "receive"), ("client_response_hook", "send")]
+)
+def test_fastapi_message_spans_an_app_hook_works_on_are_kept(
+    sdk: StructSDK, captured: _Captured, hook: str, kept: str
+) -> None:
+    import fastapi
+
+    def note(span: Any, scope: Any, message: Any) -> None:
+        span.set_attribute("app.message", message["type"])
+
+    _init(sdk, instrumentation_options={"fastapi": {hook: note}})
+    _call_every_route(_add_routes(fastapi.FastAPI()))
+    _flush(sdk)
+
+    assert _message_kinds(captured) == {f"http {kept}"} | _WEBSOCKET
+    noted = [s for s in captured.spans if s.name.endswith(kept)]
+    assert noted and all("app.message" in (s.attributes or {}) for s in noted)
+
+
+def test_other_frameworks_keep_their_message_spans(sdk: StructSDK, captured: _Captured) -> None:
+    import starlette.applications
+    from starlette.testclient import TestClient
+
+    _init(sdk)
+    app = starlette.applications.Starlette()
+    with TestClient(app) as client:
+        assert client.get("/missing").status_code == 404
+    _flush(sdk)
+
+    assert _message_kinds(captured) == {"http send"}
 
 
 # ---------------------------------------------------------------------------

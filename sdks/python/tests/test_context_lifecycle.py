@@ -24,6 +24,7 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 
+from struct_sdk import core
 from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations
 
 
@@ -187,6 +188,37 @@ async def test_suppress_genai_detach_on_foreign_task_is_clean(
 
     errs = _detach_errors(caplog)
     assert not errs, f"suppression-key detach logged cross-task: {errs}"
+
+
+def test_a_framework_can_own_only_the_provider_calls_it_makes() -> None:
+    for owned in (True, False):
+        pair = core.suppress_genai_token(owner=lambda: owned)
+        assert core.is_genai_suppressed() is owned
+        core.reset_genai(pair)
+
+
+def test_an_owner_that_fails_is_logged_at_debug_and_never_reaches_the_app(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken() -> bool:
+        raise RuntimeError("never reaches the app's call")
+
+    class BadHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            asked.append(core.is_genai_suppressed())  # as a provider call of its own would
+            raise OSError("neither does this")
+
+    asked: list[bool] = []
+    monkeypatch.setattr(core, "_first_failure_logged", set())
+    pair = core.suppress_genai_token(owner=broken)
+    with caplog.at_level(logging.DEBUG, logger="struct_sdk"):
+        assert [core.is_genai_suppressed() for _ in range(3)] == [True] * 3
+        assert [(r.levelname, r.exc_info is not None) for r in caplog.records] == [("DEBUG", i == 0) for i in range(3)]
+        monkeypatch.setattr(core.logger, "handlers", [BadHandler()])
+        assert core.is_genai_suppressed() is True
+    assert asked == [True, True]  # for the report and for the handler's own error
+    core.reset_genai(pair)
+    assert core.is_genai_suppressed() is False
 
 
 @pytest.mark.parametrize("oversized", [False, True])

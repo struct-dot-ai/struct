@@ -159,7 +159,7 @@ Pass `--observation <observation-id>` to verify one Observation. If your install
 | Field / status | Meaning | Next action |
 | --- | --- | --- |
 | `artifactPending` (`artifact_pending`) | Struct is still building the config artifact for `headRevision` | Wait briefly and re-run `verify` |
-| `unhealthy` (or non-empty `processHealthIssues`) | Running SDK reported an unresolved `struct.observations.health` error (`incompatible`, `target_pending`, `configuration_forbidden`, `capacity_rejected`, etc.) | Read `reason` and `code`, fix the SIL or SDK config, republish and re-verify |
+| `unhealthy` (or non-empty `processHealthIssues`) | Running SDK reported an unresolved `struct.observations.health` error (`incompatible`, `target_pending`, `configuration_forbidden`, `capacity_rejected`, etc.) | Read `reason` and `code`, fix the SIL or SDK config, republish and re-verify. On Node, `capacity_rejected` can also mean that [captured events were lost](/observability/instrumentation/typescript#when-captured-events-are-lost), which republishing the same SIL doesn't fix |
 | `delivering` | Captured traces or logs (`traceCount`, `logCount`), or declared metrics (`metricsSeen`), were found in the window (health events excluded) | Confirmed live — inspect each expected output before building monitors on it |
 | `no_data_yet` | Artifact is ready and no health error is active, but 0 captured rows arrived in the window | Trigger the code path, check `service.name` / `deployment.environment.name` match the scope, or confirm the service restarted with the latest config |
 | `stopped` | Observation is intentionally stopped | No action unless you intend to restore it |
@@ -259,6 +259,12 @@ lists; it does not change SDK downloads or stop anything.
 Use `struct observations scopes --include-archived` to find it and
 `struct observations history <scope-id>` to read past changes. To reuse the pair, create and publish a fresh draft for it.
 The same scope returns to the normal list only when the publish succeeds.
+
+On a self-hosted server, use the API: the self-hosted CLI has no `archive-scope` command. With the
+administrator key, or signed in as an admin, send `PUT /api/observations/scopes/<scope-id>/archive`
+with `expectedHeadRevision` and `expectedArchiveVersion` set to the `headRevision` and
+`archiveVersion` the scope has now. The rules above are the same, and
+`GET /api/observations/scopes?includeArchived=true` lists archived scopes too.
 
 ## Short-lived Observations for triage and investigation
 

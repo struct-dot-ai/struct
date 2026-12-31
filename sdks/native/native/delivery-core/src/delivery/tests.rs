@@ -6,6 +6,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 
+mod wakes;
+
 /// What the receiver does with one request.
 #[derive(Clone, Debug)]
 enum Reply {

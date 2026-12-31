@@ -242,3 +242,43 @@ curl -s -X DELETE "$STRUCT_URL/api/ingest-keys/$INGEST_KEY_ID" -H "Authorization
 
 Ingest remembers a key's answer for 10 seconds, so a revoked ingest key can still send for up to
 10 seconds. After that it gets `401`.
+
+## Reverse proxy logs
+
+An ingest key is a credential. If you run Struct behind a reverse proxy, redact
+`x-struct-ingest-key` from the proxy's access and error logs (and `Authorization`, if your proxy
+does not already redact it). Most proxies hide `Authorization` by default, but write custom headers
+in plain text.
+
+When the `Authorization` header is not needed for anything else, you can send a signed `sk-v1.` API
+key with `telemetry:write` or a legacy `pk-` ingest key as `Authorization: Bearer <key>` instead.
+Many proxies redact `Authorization` by default without extra configuration. Do not send both
+headers: if both are present, `x-struct-ingest-key` takes precedence.
+
+### Caddy
+
+Caddy redacts `Authorization` by default unless `log_credentials` is set, but logs custom headers
+in both access and error logs. Caddy's error log goes through the `default` logger rather than a
+site's `log` block, so add a `filter` encoder to the global `log default` option:
+
+```caddyfile
+{
+  log default {
+    format filter {
+      fields {
+        request>headers>X-Struct-Ingest-Key delete
+      }
+    }
+  }
+}
+```
+
+If a site block also configures its own `log { ... }` block (for example, to write access logs to a
+file), add the same `format filter` block there too: a site-specific logger does not inherit
+`default`'s format.
+
+### nginx
+
+The default `combined` access log format does not include request headers (apart from `Referer` and
+`User-Agent`), so it needs no change. If you use a custom `log_format`, remove
+`$http_x_struct_ingest_key` (and `$http_authorization`) from it.

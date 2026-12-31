@@ -121,7 +121,7 @@ For JavaScript and TypeScript services, see
 | `autogen_ext` (AutoGen 0.7+) | `chat {model}` | AutoGen traces its own agents and tools; Struct adds a `chat` span for each non-streaming call through the OpenAI-family clients (`OpenAIChatCompletionClient`, Azure, OpenAI-compatible endpoints). In owned full-app mode, Struct also stamps the `struct.agent()` session on AutoGen's spans. AutoGen's Anthropic client is covered by the `anthropic` integration. See [AutoGen](#autogen). |
 | `autogen` (AG2 0.x) | `chat {model}`, `execute_tool {name}` | Every `OpenAIWrapper.create` model call and `ConversableAgent` tool execution. AG2's own instrumentation, when you turn it on, owns those calls instead. See [AG2](#ag2). |
 | `claude_agent_sdk` | Claude Code's own `claude_code.*` spans | Telemetry comes from Claude Code itself in the subprocess; ingest credentials are propagated to it via `ClaudeAgentOptions`. Subagents inherit the configuration. Struct stores these spans, logs and metrics as Claude Code emits them: they keep their `claude_code.*` names and carry no `gen_ai.*` attributes. |
-| `langchain_core` `BaseChatModel` | `chat {model}` | When the underlying provider SDK is also instrumented (e.g. `ChatAnthropic` + `anthropic`), the provider's span is suppressed, so there is a single span. |
+| `langchain_core` `BaseChatModel` | `chat {model}` | When the underlying provider SDK is also instrumented (e.g. `ChatAnthropic` + `anthropic`), the provider's span is suppressed, so there is a single span. See [LangChain `BaseChatModel`](#langchain-basechatmodel-no-agentgraph) for the exceptions. |
 | `langchain_core` `BaseTool` | `execute_tool {name}` | `tool_call_id` extracted from the LangChain ToolCall when present. |
 | `langchain_core` `BaseRetriever` | `retrieval {name}` | |
 | `langgraph` `Pregel` | `invoke_agent {name}` | Covers `create_react_agent`, `langchain.agents.create_agent`, and custom graphs. Reads conversation id from any of: `configurable.thread_id` (LangGraph canonical), or `metadata.{thread_id, session_id, conversation_id}`. For multi-turn HTTP-style threading, wrap your entry point in [`struct.agent(session_id=conv_id)`](#recommended-pattern-wrap-langchain-entry-points-in-structagent). |
@@ -501,6 +501,14 @@ span when your global tracer provider records (that span is a child of
 Struct's, so the server stays in the trace). mcp before 1.19 has no `meta`
 parameter: those calls get the span without propagation.
 
+On mcp 2.x your own code, such as client middleware, can send several
+requests during one call. The id is then that of the last attempt at the
+call. The first `tools/call` is an attempt. A later one is too if it asks
+for the same tool in the same session, with the arguments of your call or of
+the attempt before it. Other requests leave the id alone. So if your code
+sends a call twice and returns the first answer, the span has the second
+request's id.
+
 The first MCP call inside a `struct.tool()` scope is recorded on that tool
 span, including its outcome; later calls get child spans. An `isError`
 result is `error.type = tool_error`; a JSON-RPC error records its code in
@@ -557,7 +565,25 @@ async with struct.agent(name="my-agent"):
 
 When you do use `ChatAnthropic` *and* have the `anthropic` SDK installed,
 the chat span comes from the LangChain layer (single span); the Anthropic
-instrumentation skips its own to avoid duplicates.
+instrumentation skips its own to avoid duplicates. A model call that your own
+code makes has its own span, also between the pieces of a streamed LangChain
+answer and in a LangChain callback.
+
+Struct can miss a call you make on a new task or thread that inherits the context of an
+unfinished LangChain call. `asyncio.gather`, `asyncio.to_thread` and, before Python 3.12,
+`asyncio.wait_for` pass it on. So does the threading instrumentation of `struct-sdk[auto]`,
+to any new thread. This happens between the pieces of a streamed answer, in callbacks that
+set `run_inline` and, on threads, in callbacks of a sync method such as `invoke`. Calls from
+other callbacks, and on threads without that context, have a span. A LangChain call stays
+unfinished if a callback refuses it or, before `langchain-core` 1.9.2, if it is cancelled.
+
+Two kinds of custom LangChain model can have more than one span for a call, and
+their tokens can count twice:
+
+- A model that sends its requests from a background task it keeps between calls.
+- A model that makes several requests for one streamed answer, if your app reads
+  the pieces on different threads, or starts the stream inside one of its own
+  spans and finishes it after that span has ended.
 
 #### LiteLLM
 
@@ -565,7 +591,7 @@ instrumentation skips its own to avoid duplicates.
 from struct_sdk import struct
 struct.init(ingest_key="pk-...", service_name="my-agent")
 
-import litellm  # wrapped on import; a `completion` imported before init() is not traced
+import litellm  # after init(), which wraps it on import
 
 async with struct.agent(name="my-agent"):
     response = await litellm.acompletion(model="anthropic/claude-sonnet-5", messages=[...])
@@ -580,7 +606,10 @@ Agents SDK) keeps its own span and LiteLLM adds none. LiteLLM's own
 leave it off when Struct is on. `struct.init()` does not import LiteLLM
 (its import fetches the model cost map over the network): it wraps
 `litellm.completion` and `litellm.acompletion` when your code imports
-`litellm`. `pip install "struct-sdk[litellm]"` installs LiteLLM with its
+`litellm`. A `completion` imported before `init()` bypasses that wrapper: the
+OpenAI integration can still record the calls LiteLLM sends through the
+`openai` package, but calls to other providers are not traced.
+`pip install "struct-sdk[litellm]"` installs LiteLLM with its
 `mcp` extra, which recent LiteLLM releases need for calls that pass `tools`.
 
 ## Content capture
@@ -664,7 +693,7 @@ Emits attributes per the OTel GenAI semantic conventions:
 - `gen_ai.provider.name` — the GenAI provider on inference spans (`anthropic`, `openai`, …); platform-routed calls report the platform value (`aws.bedrock`, `gcp.vertex_ai`, `azure.ai.openai`) when detectable from the client. `invoke_agent` spans inherit the provider from their first child inference call (omitted when no model is reached); `execute_tool`/`retrieval` spans carry no provider.
 - `gen_ai.request.{model, max_tokens, temperature, top_p, top_k, stop_sequences}`
 - `gen_ai.response.{model, id, finish_reasons}`
-- `gen_ai.usage.{input_tokens, output_tokens, cache_read.input_tokens, cache_creation.input_tokens}`
+- `gen_ai.usage.{input_tokens, output_tokens, cache_read.input_tokens, cache_creation.input_tokens, reasoning.output_tokens}`
 - `gen_ai.conversation.id`
 - `gen_ai.tool.{name, call.id, call.arguments, call.result}`
 - `error.type` + `StatusCode.ERROR` on failures
@@ -694,6 +723,18 @@ Note: `gen_ai.usage.input_tokens` for Anthropic is the true total — the
 SDK adds back `cache_read_input_tokens` and
 `cache_creation_input_tokens`, which Anthropic's raw response excludes
 from `input_tokens`.
+
+When a model declines and a fallback model answers, the counts add up every
+attempt, under the name of the model that answered. A cost worked out from
+them is an estimate: Anthropic doesn't bill every declined attempt, and the
+models can have different prices. This works with `create()`,
+`create(stream=True)` and `client.beta.messages.stream()`. With
+`client.messages.stream()`, Anthropic's helper drops the list of attempts, so
+you get only the answering model's tokens, under the name of the model that
+declined.
+
+Thinking tokens are part of the output tokens. With either `stream()` they
+need `anthropic` 0.122.0 or later.
 
 ## Configuration
 
@@ -740,7 +781,9 @@ In pre-fork servers (for example `gunicorn --preload`), save options with
 `struct.init(..., defer_start=True)` in the master before it imports decorated
 code, and call `struct.start()` in each worker (`post_fork`), after its host OTel
 setup. Deferred configuration creates no telemetry resources; repeated `init()`
-does not activate it. Call `struct.shutdown()` from the worker's exit hook.
+does not activate it. Call `struct.shutdown()` from the worker's exit hook. On SIGTERM
+or a reload, Uvicorn workers end before Gunicorn runs that hook, so an app they serve
+also calls it at the end of its lifespan.
 Agent/tool decorators applied after the deferred `init()` activate when the worker
 starts; decorators applied before any `init()` stay no-ops. An app created in the
 master before `start()` needs its framework instrumentor applied in the worker (for
@@ -805,6 +848,35 @@ after `init()`, or reference them through the module as above. For an app
 created before `init()`, call the contrib instrumentor directly (for example
 `FastAPIInstrumentor.instrument_app(app)`). In pre-fork servers, run
 `init()` in each worker, as described above.
+
+After 0.5.35, the FastAPI instrumentor records one span per request. Up to 0.5.35,
+it also records a small span for every HTTP message the app receives or sends for
+that request, such as `GET /items/{item_id} http send`: two for an ordinary GET,
+three for a POST with a body. The request's span, logs and metrics are the same
+without them, and WebSocket messages keep their spans. To keep the small HTTP
+spans, for example because a dashboard uses them or to see when each part of a
+streamed response was sent, set `exclude_spans` to an empty list:
+
+```python
+struct.init(
+    ingest_key="pk-...",
+    instrumentation_options={"fastapi": {"exclude_spans": []}},
+)
+```
+
+For a zero-code start, set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS=none`. An
+`exclude_spans` list you pass takes precedence over that OpenTelemetry variable,
+and either one replaces Struct's default: `["receive", "send"]`, or `receive,send`
+in the variable, leaves out WebSocket message spans as well.
+
+Struct's default keeps the spans your `client_request_hook` or `client_response_hook`
+works on. Explicit exclusions take precedence: excluding `receive` stops the request
+hook, and excluding `send` stops the response hook. This also applies if you set
+`OTEL_PYTHON_ASGI_EXCLUDE_SPANS` on versions of OpenTelemetry's FastAPI instrumentor
+before 0.67b0, which previously ignored the variable.
+
+An app you instrument with `FastAPIInstrumentor.instrument_app(app)` follows
+OpenTelemetry's own `exclude_spans` and environment settings, not Struct's default.
 
 FastAPI 0.142.0 and later traces itself when the contrib instrumentor isn't on
 the app, for example because the class was imported or the app created before
@@ -1047,6 +1119,12 @@ at each site.
 Process exit is bounded by `shutdown_timeout_seconds` and runs in a
 background thread, so a slow or unreachable ingest endpoint cannot hang
 shutdown.
+
+When SIGTERM stops Uvicorn 0.29.0 or later, the process ends before Struct's exit
+hook runs, and the last data is lost. A single Uvicorn process running as a
+container's main process is the exception. Call `struct.shutdown()` at the end of the
+app's lifespan, which is safe either way. See
+[Apps on Uvicorn](../../docs/observability/instrumentation/python.mdx#apps-on-uvicorn).
 
 ## Troubleshooting
 
