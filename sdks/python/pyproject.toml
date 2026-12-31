@@ -178,6 +178,8 @@ test = [
     "fastapi>=0.115.0",
     "requests>=2.32.0",
     "structlog>=21.1",
+    # Real servers stopped by a signal (tests/test_stop.py).
+    "uvicorn>=0.29.0",
     "opentelemetry-instrumentation-fastapi",
     "opentelemetry-instrumentation-logging",
     "opentelemetry-instrumentation-requests",

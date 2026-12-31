@@ -5349,6 +5349,7 @@ dev = [
     { name = "structlog" },
     { name = "temporalio" },
     { name = "ty" },
+    { name = "uvicorn" },
 ]
 django = [
     { name = "aiosqlite" },
@@ -5376,6 +5377,7 @@ django = [
     { name = "structlog" },
     { name = "temporalio" },
     { name = "ty" },
+    { name = "uvicorn" },
 ]
 openai2 = [
     { name = "aiosqlite" },
@@ -5405,6 +5407,7 @@ openai2 = [
     { name = "structlog" },
     { name = "temporalio" },
     { name = "ty" },
+    { name = "uvicorn" },
 ]
 test = [
     { name = "aiosqlite" },
@@ -5429,6 +5432,7 @@ test = [
     { name = "structlog" },
     { name = "temporalio" },
     { name = "ty" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
@@ -5556,6 +5560,7 @@ dev = [
     { name = "structlog", specifier = ">=21.1" },
     { name = "temporalio", specifier = ">=1.11.0" },
     { name = "ty", specifier = "==0.0.100" },
+    { name = "uvicorn", specifier = ">=0.29.0" },
 ]
 django = [
     { name = "aiosqlite", specifier = ">=0.20" },
@@ -5582,6 +5587,7 @@ django = [
     { name = "structlog", specifier = ">=21.1" },
     { name = "temporalio", specifier = ">=1.11.0" },
     { name = "ty", specifier = "==0.0.100" },
+    { name = "uvicorn", specifier = ">=0.29.0" },
 ]
 openai2 = [
     { name = "aiosqlite", specifier = ">=0.20" },
@@ -5611,6 +5617,7 @@ openai2 = [
     { name = "structlog", specifier = ">=21.1" },
     { name = "temporalio", specifier = ">=1.11.0" },
     { name = "ty", specifier = "==0.0.100" },
+    { name = "uvicorn", specifier = ">=0.29.0" },
 ]
 test = [
     { name = "aiosqlite", specifier = ">=0.20" },
@@ -5635,6 +5642,7 @@ test = [
     { name = "structlog", specifier = ">=21.1" },
     { name = "temporalio", specifier = ">=1.11.0" },
     { name = "ty", specifier = "==0.0.100" },
+    { name = "uvicorn", specifier = ">=0.29.0" },
 ]
 
 [[package]]

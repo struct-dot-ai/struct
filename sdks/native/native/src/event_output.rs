@@ -27,7 +27,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use struct_capture_core::ValueIssue;
 
 type Key = (u64, String, String);
@@ -93,6 +93,28 @@ fn seconds(value: f64) -> Duration {
 }
 fn schedule_delay(value: f64) -> Option<Duration> {
     (value.is_finite() && (0.0..=3600.0).contains(&value)).then(|| seconds(value))
+}
+/// Swaps the active metric set out and hands it to delivery. A swap is only skipped, and counted,
+/// while the previous set is still in the handoff slot (no sender has taken it yet) or no spare
+/// set is ready: this waits for both, with the GIL released. False once `until` passes, or when
+/// compact has stopped and nothing measured before that is left.
+fn swap_metrics(
+    py: Python<'_>,
+    compact: &EventQueue,
+    metrics: &crate::metrics::owner::Metrics,
+    until: Instant,
+) -> bool {
+    while !(compact.compact_off() && metrics.active_series(py) == 0) {
+        if metrics.can_swap() && guard::contain(|| compact.tick_metrics(py, true)).unwrap_or(false)
+        {
+            return true;
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        py.detach(|| std::thread::sleep(Duration::from_millis(10)));
+    }
+    false
 }
 /// The user agent of every request Rust delivery sends for the Python SDK (the SDK's Rust
 /// delivery tests tell Rust's batches from Python's by it).
@@ -598,6 +620,19 @@ impl ObservationEvents {
         queue.attach_metrics(Arc::clone(metrics));
         let _ = guard::contain(|| self.metric_outputs.install_builtins(py, metrics, &queue));
         Some(Arc::clone(metrics))
+    }
+
+    /// What a collection outside the regular interval needs, and when `timeout` seconds are over.
+    /// `None` without metrics, and in a forked child.
+    fn metric_swap(
+        &self,
+        timeout: f64,
+    ) -> Option<(&EventQueue, &crate::metrics::owner::Metrics, Instant)> {
+        if self.armed != crate::fork::generation() {
+            return None;
+        }
+        let until = Instant::now().checked_add(seconds(timeout))?;
+        Some((self.compact.get()?, self.metrics.get()?, until))
     }
 
     /// Adds a capture's metric outputs natively, with the GIL held on the caller's thread.
@@ -1141,44 +1176,31 @@ impl ObservationEvents {
         }
         let _ = guard::contain(|| self.metric_outputs.report(py, &metrics, &entries));
     }
-    /// Explicit shutdown's final metric collection, after capture stopped: swaps the active set
-    /// out and hands it to delivery, waiting with the GIL released while the previous set is still
-    /// in the handoff slot (no sender has taken it yet) or no spare set is ready, up to `timeout`
-    /// seconds. True once handed over;
-    /// false without metrics or when the time ran out (the interval is abandoned then).
+    /// Explicit shutdown's final metric collection, after capture stopped, waiting up to
+    /// `timeout` seconds (`swap_metrics`). True once handed over; false without metrics or when
+    /// the time ran out (the interval is abandoned then).
     fn collect_metrics(&self, py: Python<'_>, timeout: f64) -> bool {
-        if self.armed != crate::fork::generation() || self.metrics.get().is_none() {
+        let Some((compact, metrics, until)) = self.metric_swap(timeout) else {
             return false;
+        };
+        let handed = swap_metrics(py, compact, metrics, until);
+        if !handed {
+            // The last interval is abandoned: counted, as the exit rule asks.
+            let lost = metrics.active_series(py);
+            let _ = guard::contain(|| compact.refuse_points("shutdown_abandoned", lost));
         }
-        let Some(compact) = self.compact.get() else {
-            return false;
+        handed
+    }
+    /// Sends the metrics counted so far and counts on: collects them as the next interval would
+    /// (`swap_metrics`), then waits, with the GIL released, until each of their batches was sent
+    /// or given up. True without metrics; false when `timeout` seconds ran out first, and what
+    /// was not collected stays for the next interval.
+    fn flush_metrics(&self, py: Python<'_>, timeout: f64) -> bool {
+        let Some((compact, metrics, until)) = self.metric_swap(timeout) else {
+            return true;
         };
-        let seconds = if timeout.is_finite() {
-            timeout.clamp(0.0, 60.0)
-        } else {
-            0.0
-        };
-        let until =
-            std::time::Instant::now().checked_add(std::time::Duration::from_secs_f64(seconds));
-        let Some(metrics) = self.metrics.get() else {
-            return false;
-        };
-        loop {
-            // While the previous interval's set is still in the handoff slot, or no spare is ready,
-            // the swap would only be skipped (and counted): wait instead.
-            if !metrics.has_collected()
-                && guard::contain(|| compact.tick_metrics(py, true)).unwrap_or(false)
-            {
-                return true;
-            }
-            if until.is_none_or(|until| std::time::Instant::now() >= until) {
-                // The last interval is abandoned: counted, as the exit rule asks.
-                let lost = metrics.active_series(py);
-                let _ = guard::contain(|| compact.refuse_points("shutdown_abandoned", lost));
-                return false;
-            }
-            py.detach(|| std::thread::sleep(std::time::Duration::from_millis(10)));
-        }
+        swap_metrics(py, compact, metrics, until);
+        py.detach(|| guard::contain(|| compact.wait_metrics(until)).unwrap_or(false))
     }
     /// Registers bindings' metric outputs from their definition records: each metric with an
     /// encoding is added natively from then on, under its instrument. Reading the records runs

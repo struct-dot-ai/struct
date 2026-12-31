@@ -704,6 +704,12 @@ impl Metrics {
         self.shared().collected.is_some()
     }
 
+    /// Whether a swap now would hand a set over, not be skipped and counted.
+    pub fn can_swap(&self) -> bool {
+        let shared = self.shared();
+        shared.collected.is_none() && shared.spare.is_some()
+    }
+
     /// Whether the keeper has work: growth asked for, garbage to free, or no spare ready.
     pub fn wants_keeper(&self) -> bool {
         let shared = self.shared();

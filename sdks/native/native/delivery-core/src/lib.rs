@@ -46,8 +46,13 @@ use struct_observation_core::{event_budget, event_compact, event_id, event_ring,
 /// What this crate's tests stand in for a host with.
 #[cfg(test)]
 mod testing {
+    use std::sync::Arc;
+
     use crate::event_compact::{CompactPlan, CompactRecord};
     use crate::event_queue::{EventQueue, Offered};
+    use crate::metrics::owner::Metrics;
+    use crate::metrics::table::{Instrument, Kind, Num};
+    use struct_observation_codec::MetricDefinition;
     use struct_observation_core::event_ring::OneWriter;
 
     /// The tests' one-writer proof.
@@ -61,6 +66,30 @@ mod testing {
     /// A host's own refusal total, carried in every trailer as CPython's are.
     pub(crate) fn host_reasons(reasons: &mut Vec<(&'static str, u64)>) {
         reasons.push(("policy_unproven", 0));
+    }
+
+    /// Tables of `instruments` counters, each with one point for the next collection.
+    pub(crate) fn metrics_with_points(instruments: usize) -> Arc<Metrics> {
+        let metrics = Metrics::new(crate::fork::generation(), 1_000, 1);
+        for slot in 0..instruments {
+            let json = format!(
+                r#"{{"fields":[],"instrument":"counter","kind":"metric","monotonic":true,"name":"calls.{slot}","static":[],"temporality":"delta","unit":"1","version":1}}"#
+            );
+            let definition = MetricDefinition::from_json(json.as_bytes()).unwrap();
+            let instrument = Arc::new(Instrument {
+                kind: Kind::Counter,
+                self_metric: false,
+                encoding_id: definition.encoding_id(),
+                definition: Some(Arc::new(definition)),
+                masked: Box::new([]),
+            });
+            // SAFETY: no other thread has these tables yet.
+            unsafe {
+                assert!(metrics.install(slot, instrument));
+                metrics.add(slot, &[], Num::Int(1), || 1_000);
+            }
+        }
+        Arc::new(metrics)
     }
 
     /// The queue's writer calls, made with [`TestWriter`].

@@ -749,6 +749,44 @@ def test_shutdown_sends_the_interval_nobody_collected(start, app):
     assert sum(point.as_int for name, *_, point in found if name == "calls") == 3
 
 
+def test_a_flush_sends_everything_captured_so_far_and_capturing_goes_on(start, app):
+    """For a process that may end without its exit hooks: once it returns, the events and the
+    metrics have their answers. It takes the interval early, so no collection is skipped for it."""
+    session = start()
+    event = one_int(app)
+    metric = metrics_artifact(app, [{"type": "counter", "name": "calls", "unit": "1", "value": 1}])
+    encodings = [metric_encoding("counter", "calls", "1", [])]
+    session.install([event, metric], separate=True, encodings={
+        event["definition_id"]: encoding_block(event), metric["definition_id"]: items_for(metric, encodings),
+    })
+    known = [canonical(encodings[0]).encode()]
+    for total in (3, 6):
+        for value in range(3):
+            app.run(value)
+        session.owner.flush(5)
+        assert session.outcomes() == {"accepted": total}
+        found = metric_points(session, known, timeout=0)
+        assert sum(point.as_int for name, *_, point in found if name == "calls") == total
+    assert not session.stats().get("metric_collection_skipped")
+
+
+@pytest.mark.parametrize("stop", ["flush", "shutdown"])
+def test_a_stop_after_the_batch_route_went_missing_waits_for_nothing(live, app, stop):
+    begin, receiver = live
+    session = begin()
+    artifact = metrics_artifact(app, [{"type": "counter", "name": "calls", "unit": "1", "value": 1}])
+    encodings = [metric_encoding("counter", "calls", "1", [])]
+    session.install([artifact], encodings={artifact["definition_id"]: items_for(artifact, encodings)})
+    receiver.batch_route_answer = (404,)
+    app.run(1)
+    session.owner.flush(5)
+    assert session.native.compact_off_reason() == "route_missing"
+
+    began = time.monotonic()
+    session.owner.flush(5) if stop == "flush" else session.instance.shutdown()
+    assert time.monotonic() - began < 1
+
+
 def test_shutdown_delivers_queued_events_before_the_final_self_metrics(start, app):
     """Queued events are delivered at exit with delivery still open, then the counters are
     reported once more: the final self-metrics count those events as exported."""

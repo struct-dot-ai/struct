@@ -97,6 +97,8 @@ imports decorated code, and activates the SDK in the process that does the work:
 - gunicorn `--preload`: `post_fork` calls `start()` and instruments the preloaded web app
   (for example `FlaskInstrumentor.instrument_app`), because framework instrumentors replace the
   framework class and miss an app created before activation; `worker_exit` calls `shutdown()`.
+  Uvicorn workers end on their stop signal before gunicorn runs that hook. The SDK sends what they
+  hold on its own (SDK-PY-20).
 - Celery prefork: `worker_process_init` calls `start()`; `worker_process_shutdown` calls
   `shutdown()` before the pool process leaves through `os._exit`. Celery's
   `worker_hijack_root_logger` clears the root logger's handlers when the worker starts, which
@@ -104,6 +106,8 @@ imports decorated code, and activates the SDK in the process that does the work:
 - RQ's forking worker: a `Worker` subclass whose `perform_job` calls `start()` before the job and
   `shutdown()` after it, because each job runs in a new process that leaves through `os._exit`.
   Each job pays for one activation.
+- `multiprocessing` workers: the function each one runs calls `init()`. The SDK sends what they
+  hold when they return (SDK-PY-20).
 
 See the test `test_deferred_workers_capture_with_fresh_process_owned_services`.
 

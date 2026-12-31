@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextvars
 import functools
 import json
-import logging
 import re
 import sys
 import uuid
@@ -27,12 +26,13 @@ from struct_sdk._genai_content import (
     stamp_provider_once,
     truncate_and_serialize,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import record_content
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.langchain")
+logger = own_logger("struct_sdk.langchain")
 
 
 

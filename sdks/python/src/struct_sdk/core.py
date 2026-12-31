@@ -80,6 +80,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from struct_sdk._fork_safe_http import fork_safe_session
+from struct_sdk._logging import own_logger
 from struct_sdk._otel_logs import (
     BatchLogRecordProcessor,
     LoggerProvider,
@@ -97,7 +98,7 @@ from struct_sdk._otel_logs import is_request_too_large as _is_request_too_large
 if TYPE_CHECKING:
     from struct_sdk._auto import FullAppState
 
-logger = logging.getLogger("struct_sdk")
+logger = own_logger("struct_sdk")
 # A library must not configure logging on the host's behalf. Attach a NullHandler
 # to the top-level ``struct_sdk`` logger so that, absent host configuration, the
 # SDK's own records are dropped instead of triggering the "No handlers could be
@@ -614,9 +615,9 @@ _EXPORT_TIMEOUT_SECONDS = 10.0
 # normally answers in milliseconds.
 _EXPORT_ATTEMPT_TIMEOUT_SECONDS = 3.0
 
-_in_struct_export: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "struct_sdk_in_struct_export", default=False
-)
+# What this thread or task does for Struct, if anything: "sending" (or polling), "collecting" metrics,
+# which runs the host's callbacks, or "collecting for the host", whose only reader is then Struct's.
+_in_struct_export: contextvars.ContextVar[str] = contextvars.ContextVar("struct_sdk_in_struct_export", default="")
 
 
 class _StructExportDiagnostics(logging.Filter):
@@ -625,14 +626,23 @@ class _StructExportDiagnostics(logging.Filter):
     host callback that raises while Struct's reader collects. Those faults are
     already handled, so records from Struct's own export and collection activity
     move to DEBUG under struct_sdk; records from the host's own exporters and
-    readers pass through."""
+    readers pass through. What the host's only reader reports keeps its level."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if not _in_struct_export.get():
+        work = _in_struct_export.get()
+        if not work:
             return True
         source = "OpenTelemetry metrics" if record.name.startswith(_METRICS_SDK_LOGGERS) else "OTLP exporter"
-        _safe(lambda: logger.debug("%s: %s", source, record.getMessage()), site="export.diagnostic")
+        level, exc_info = (record.levelno, record.exc_info) if work == "collecting for the host" else (logging.DEBUG, None)
+        _safe(lambda: logger.log(level, "%s: %s", source, record.getMessage(), exc_info=exc_info), site="export.diagnostic")
         return False
+
+
+def _not_about_struct(record: logging.LogRecord) -> bool:
+    """Leaves out what urllib3 logs about Struct's own requests, a line or two for each at DEBUG. Moved to
+    struct_sdk, they would pass a host's handler that sends logs over HTTP and keeps only urllib3's away
+    from itself: it sends them, Struct traces and uploads that request, urllib3 logs the upload, and so on."""
+    return _in_struct_export.get() != "sending"
 
 
 _EXPORT_DIAGNOSTICS = _StructExportDiagnostics()
@@ -665,7 +675,7 @@ _METRICS_SDK_LOGGERS = "opentelemetry.sdk.metrics"
 
 def _filter_exporter_loggers() -> None:
     # Filters on a parent logger skip records logged on its children, and the
-    # module loggers differ across OpenTelemetry releases, so filter every
+    # module loggers differ across releases, so filter every urllib3,
     # opentelemetry.exporter* and metrics SDK logger, rescanning only when new
     # loggers exist.
     global _exporter_loggers_seen
@@ -674,7 +684,11 @@ def _filter_exporter_loggers() -> None:
         return
     with _exporter_loggers_lock:
         for name, candidate in list(loggers.items()):
-            if (
+            if name.partition(".")[0] == "urllib3" and isinstance(candidate, logging.Logger):
+                if _not_about_struct not in candidate.filters:
+                    # Before the host's, which may raise. A new list: another thread may be going through this one.
+                    candidate.filters = [_not_about_struct, *candidate.filters]
+            elif (
                 (
                     name.startswith(("opentelemetry.exporter", _METRICS_SDK_LOGGERS))
                     or name in _BATCH_PROCESSOR_LOGGERS
@@ -687,9 +701,9 @@ def _filter_exporter_loggers() -> None:
 
 
 @contextlib.contextmanager
-def _struct_export_scope() -> Any:
+def _struct_export_scope(work: str = "sending") -> Any:
     _filter_exporter_loggers()
-    token = _in_struct_export.set(True)
+    token = _in_struct_export.set(work)
     try:
         yield
     finally:
@@ -1222,7 +1236,7 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             super().on_end(span)
         finally:
@@ -1232,7 +1246,7 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
 class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):
     def enqueue_translated(self, record: Any) -> None:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             self._batch_processor.emit(record)
         finally:
@@ -1240,7 +1254,7 @@ class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):
 
     def on_emit(self, *args: Any, **kwargs: Any) -> Any:
         _filter_exporter_loggers()
-        token = _in_struct_export.set(True)
+        token = _in_struct_export.set("sending")
         try:
             return super().on_emit(*args, **kwargs)  # type: ignore[misc]
         finally:
@@ -1341,6 +1355,11 @@ class _StructMetricReader(PeriodicExportingMetricReader):
         self._export_lock = threading.Lock()
         super()._at_fork_reinit()
 
+    def _ticker(self) -> None:
+        # The reader's thread logs a collection that timed out from here, outside ``collect``.
+        with _struct_export_scope("collecting for the host"):
+            super()._ticker()
+
     # ``collect`` is final for type checkers only. Every collection goes through
     # it (the reader's own thread, ``force_flush``, the final one at shutdown),
     # so it is the one place a scope can cover the host's callbacks.
@@ -1348,10 +1367,11 @@ class _StructMetricReader(PeriodicExportingMetricReader):
         if self._abandoned or (not self._restart_after_fork and self._pid != os.getpid()):
             return
         if not self._isolate_collection:
-            super().collect(timeout_millis=timeout_millis)
+            with _struct_export_scope("collecting for the host"):
+                super().collect(timeout_millis=timeout_millis)
             return
         collect = super().collect
-        with _struct_export_scope():
+        with _struct_export_scope("collecting"):
             _safe(lambda: collect(timeout_millis=timeout_millis), site="metrics.collect")
 
     def _receive_metrics(self, metrics_data: Any, timeout_millis: float = 10_000, **kwargs: Any) -> None:
@@ -1512,6 +1532,8 @@ class _ProcessLifecycle:
     providers: tuple[Any, Any, Any, Any] = (None, None, None, None)
     pending_processors: list[Any] = dataclasses.field(default_factory=list)
     worker: Optional[threading.Thread] = None
+    # The latest flush before shutdown: its thread, and when its caller stops waiting for it.
+    flush: Optional[tuple[threading.Thread, float]] = None
 
     def attach_processor(self, create: Callable[[], Any], attach: Callable[[Any], None]) -> None:
         """Own each export worker until its provider has accepted ownership."""
@@ -1687,10 +1709,10 @@ class StructSDK:
                 https://obs-api.struct.ai for ingest.struct.ai. Custom ingest hosts need
                 an explicit API URL. An ingest key made before signing never polls
                 configuration.
-            shutdown_timeout_seconds: Maximum time the SDK's atexit shutdown is
-                allowed to spend flushing telemetry providers. If the ingest
-                endpoint is dead or slow, shutdown returns within this budget
-                rather than hanging the user's process exit. Defaults to 5.0.
+            shutdown_timeout_seconds: Maximum time the SDK may spend sending what
+                it holds when the process exits or a signal stops its Uvicorn
+                server. If the ingest endpoint is dead or slow, both go on within
+                this budget rather than hanging. Defaults to 5.0.
             capture_content: Deprecated — use ``content_capture``. ``True``
                 means EVENT_ONLY, ``False`` means NONE.
             content_capture: Controls how LLM message content is captured: a
@@ -1970,7 +1992,13 @@ class StructSDK:
         def register_exit_hook() -> None:
             atexit.register(self._shutdown)
 
+        def register_stop_hooks() -> None:
+            from struct_sdk import _stop
+
+            _stop.register()
+
         _contain_logged(register_exit_hook, site="init.exit_hook")
+        _contain_logged(register_stop_hooks, site="init.stop_hooks")
 
         try:
             if auto_instrument:
@@ -2453,7 +2481,7 @@ class StructSDK:
             return
         with job.lock:
             if job.deadline is None:
-                job.deadline = time.monotonic() + max(0, self._shutdown_timeout_seconds)
+                job.deadline = self._stop_deadline(job)
             deadline = job.deadline
             job.requested.set()
         owner = job.runtime
@@ -2476,6 +2504,38 @@ class StructSDK:
             if old_worker is not None and old_worker is not threading.current_thread():
                 old.finished.wait(max(0, deadline - time.monotonic()))
         self._prune_pending_cleanup_jobs()
+
+    def _stop_deadline(self, job: _ProcessLifecycle) -> float:
+        """When stopping must be over. A flush that ingest hasn't answered yet has used that time:
+        waiting for ingest again would double how long the process takes to stop."""
+        if job.flush is not None and job.flush[0].is_alive():
+            return job.flush[1]
+        return time.monotonic() + max(0, self._shutdown_timeout_seconds)
+
+    def _start_flush(self) -> Callable[[], bool]:
+        """Send what Struct holds, on a thread of its own, and leave Struct on. Returns what says
+        whether to keep waiting: until it is sent or the shutdown time budget is spent."""
+        job = self._shutdown_job
+        if job is None or job.pid != os.getpid() or job.requested.is_set():
+            return lambda: False  # Nothing of this process's, or shutdown sends it.
+        deadline = self._stop_deadline(job)
+
+        def remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        def flush() -> None:
+            if job.runtime is not None:
+                # Half the time at most, so an unanswered Observation leaves some for the rest.
+                _contain_logged(lambda: job.runtime.flush(remaining() / 2), site="flush.observations")
+            full_app, *providers = job.providers
+            for sender in (*(full_app.senders() if full_app is not None else ()), *providers):
+                if sender is not None:
+                    _contain_logged(functools.partial(sender.force_flush, int(remaining() * 1000)), site="flush")
+
+        worker = threading.Thread(target=flush, name="struct-sdk-flush", daemon=True)
+        job.flush = (worker, deadline)
+        worker.start()
+        return lambda: worker.is_alive() and time.monotonic() < deadline
 
     def _do_shutdown(self, job: _ProcessLifecycle) -> None:
         """Worker that calls each provider's shutdown(); each call is isolated.

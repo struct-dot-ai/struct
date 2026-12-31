@@ -61,7 +61,6 @@ provides the importable ``agents`` package (a customer's own top-level
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import threading
@@ -77,13 +76,14 @@ from struct_sdk._genai_content import (
     stamp_provider_once,
     truncate_and_serialize,
 )
+from struct_sdk._logging import own_logger
 from struct_sdk._operation_details import record_content
 from struct_sdk.openai import _is_number
 
 if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
-logger = logging.getLogger("struct_sdk.openai_agents")
+logger = own_logger("struct_sdk.openai_agents")
 
 _DISTRIBUTION = "openai-agents"
 _MODULE = "agents"
