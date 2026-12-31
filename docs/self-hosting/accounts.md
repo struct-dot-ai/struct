@@ -95,8 +95,14 @@ struct --profile local members reset-password grace@example.com
 In the web app, an admin chooses **Reset password** next to the person on **Members**.
 
 This prints a one-time link that works for 7 days. Using it sets a new password and ends all of
-that person's sessions. People who know their password can change it with
-`POST /api/auth/password`, which ends their other sessions.
+that person's sessions.
+
+### Change your own password
+
+Open **Settings** from the gear at the foot of the sidebar, and choose **Update password** on
+**Account**. It asks for your current password and the new one twice. You stay signed in there, and
+are signed out everywhere else, in other browsers and the CLI. The API route is
+`POST /api/auth/password` with `{"currentPassword", "newPassword"}`, for a signed-in person only.
 
 ## Sign in
 

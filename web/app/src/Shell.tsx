@@ -112,13 +112,11 @@ function SignedInShell() {
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
-                {me.permission === 'admin' ? (
-                  <SettingsMark
-                    to="/settings"
-                    isCollapsed={state.isCollapsed}
-                    onNavigate={state.closeMobileMenu}
-                  />
-                ) : null}
+                <SettingsMark
+                  to="/settings"
+                  isCollapsed={state.isCollapsed}
+                  onNavigate={state.closeMobileMenu}
+                />
               </FootRow>
             }
           />
