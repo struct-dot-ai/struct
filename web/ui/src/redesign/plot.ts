@@ -2,6 +2,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { chartFontsReady, chartFontsSettled, PLOT_SIZE, type ChartMode } from './chartProfile';
 import { followColumn } from './plotColumn';
 import { legendEntryCount, legendForWidth, legendRefitLabelLimit } from './plotLegend';
+import {
+  chartLayout,
+  drawWidthFor,
+  type NarrowFix,
+  nextNarrowFix,
+  sizeForWidth,
+  withFallbackSize,
+} from './plotSize';
 
 export * from './plotColumn';
 export * from './plotLegend';
@@ -10,7 +18,7 @@ export * from './plotSize';
 export type PlotBounds = { left: number; top: number; width: number; height: number };
 export type PlotView = {
   origin(): [number, number];
-  padding(): number | { left?: number; top?: number };
+  padding(): number | { left?: number; top?: number; right?: number };
   width(): number;
   height(): number;
   scenegraph(): object;
@@ -76,6 +84,57 @@ export function drewZeroSize(view: PlotView, multiPanel = false): boolean {
   return !multiPanel && !(view.width() > 0 && view.height() > 0);
 }
 
+/**
+ * The datum under a click. A line or area is one path whose own datum is its first sample, so a
+ * click on one resolves to the sample of that path nearest the pointer along x.
+ */
+export function clickedSample(
+  view: PlotView,
+  event: unknown,
+  item: unknown
+): Record<string, unknown> | null {
+  if (!isRecord(item)) {
+    return null;
+  }
+  const mark = isRecord(item.mark) ? item.mark : null;
+  if (!mark || (mark.marktype !== 'line' && mark.marktype !== 'area')) {
+    return isRecord(item.datum) ? item.datum : null;
+  }
+  const container = view.container();
+  if (!container || !isRecord(event) || typeof event.clientX !== 'number') {
+    return null;
+  }
+  let x = event.clientX - container.getBoundingClientRect().left - plotBounds(view).left;
+  let { group } = mark;
+  while (isRecord(group)) {
+    x -= typeof group.x === 'number' ? group.x : 0;
+    group = isRecord(group.mark) ? group.mark.group : null;
+  }
+  let nearest: Record<string, unknown> | null = null;
+  let distance = Infinity;
+  for (const sample of Array.isArray(mark.items) ? mark.items : []) {
+    if (isRecord(sample) && isRecord(sample.datum) && typeof sample.x === 'number') {
+      const away = Math.abs(sample.x - x);
+      if (away < distance) {
+        [nearest, distance] = [sample.datum, away];
+      }
+    }
+  }
+  return nearest;
+}
+
+/**
+ * The width a chart at its own size takes without its top legend: its plot, the axes to its left
+ * and its right padding. It grows to hold a legend wider than that. The left padding is left out,
+ * as it is from where Vega says a legend ends.
+ */
+export function chartOwnWidth(view: PlotView): number {
+  const padding = view.padding();
+  return (
+    view.origin()[0] + view.width() + (typeof padding === 'number' ? padding : (padding.right ?? 0))
+  );
+}
+
 /** A key for a spec's content: the same for equal specs, whatever their key order. */
 function contentKey(value: unknown): string {
   if (Array.isArray(value)) {
@@ -128,6 +187,61 @@ export function usePlotState<T extends object>(spec: T) {
     setDrawn,
     renderError,
     setRenderError,
+  };
+}
+
+/**
+ * A chart's size in its column (see `plotSize`): the spec to draw, the width its legend is sized
+ * for, and `fitPlot`, which looks at a finished draw and says whether it asked for another one that
+ * suits the column better. A chart drawn at its own plot width (`keepsWidth`) fits its legend
+ * first, so it isn't narrowed to the column, and its plot stretched, for the legend's sake.
+ */
+export function usePlotSize(
+  content: Record<string, unknown>,
+  specKey: string,
+  column: number | null,
+  zeroSize: boolean
+) {
+  const [narrow, setNarrow] = useState<{
+    specKey: string;
+    column: number | null;
+    fix: NarrowFix;
+  } | null>(null);
+  const layout = useMemo(() => chartLayout(content), [content]);
+  const fix = narrow?.specKey === specKey && narrow.column === column ? narrow.fix : null;
+  const drawWidth = drawWidthFor(content, column, fix);
+  const fullHeight = fix?.fullHeight === true;
+  const plotWidth =
+    layout === 'explicit' && !zeroSize && typeof content.width === 'number' ? content.width : null;
+  const sized = useMemo(
+    () => (zeroSize ? withFallbackSize(content) : sizeForWidth(content, drawWidth, { fullHeight })),
+    [content, drawWidth, fullHeight, zeroSize]
+  );
+  const fitPlot = useCallback(
+    (view: PlotView) => {
+      const { width } = drawnSvgSize(view);
+      let next: NarrowFix | null = null;
+      if (drawWidth !== null) {
+        next = nextNarrowFix(
+          fix,
+          { width, plotWidth: view.width(), plotHeight: view.height() },
+          content
+        );
+      } else if (layout === 'explicit' && fix === null && column !== null && width > column) {
+        // Its plot fit the column, but not with its axes around it.
+        next = { columnWidth: true };
+      }
+      if (next === null) return false;
+      setNarrow({ specKey, column, fix: next });
+      return true;
+    },
+    [column, content, drawWidth, fix, layout, specKey]
+  );
+  return {
+    sized,
+    legendWidth: drawWidth ?? plotWidth ?? undefined,
+    keepsWidth: drawWidth === null && plotWidth !== null,
+    fitPlot,
   };
 }
 
