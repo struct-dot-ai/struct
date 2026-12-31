@@ -155,7 +155,7 @@ If you start Struct without changing code, set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS=n
 Settings you already have take precedence over the new default:
 
 - **Your own `exclude_spans` list, or the `OTEL_PYTHON_ASGI_EXCLUDE_SPANS` variable.** `exclude_spans=["receive", "send"]`, or `receive,send` in the variable, also leaves out the spans of WebSocket messages. If you set both, the list in your code wins.
-- **A `client_request_hook` or `client_response_hook`.** The spans your hook works on stay.
+- **A `client_request_hook` or `client_response_hook`.** Struct's default keeps the spans your hook works on. Explicit exclusions take precedence: excluding `receive` stops the request hook, and excluding `send` stops the response hook. This also applies if you set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS` on versions of OpenTelemetry's FastAPI instrumentor before 0.67b0, which previously ignored the variable.
 - **Your own call to `FastAPIInstrumentor.instrument_app(app)`**, as with [Gunicorn's `--preload`](#servers-that-fork-workers). The app follows OpenTelemetry's own `exclude_spans` and environment settings, not Struct's default.
 
 ## Observations options
