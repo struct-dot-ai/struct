@@ -287,7 +287,8 @@ Publish it with `-p`. Use `STRUCT_PORT` to change the port inside the container,
 programs in the image listen only inside the container.
 
 Struct speaks plain HTTP. It has no setting for TLS. Anywhere beyond your own computer, put a proxy
-or load balancer that handles TLS in front of it.
+or load balancer that handles TLS in front of it, and redact `x-struct-ingest-key` from the
+proxy's logs (see [Reverse proxy logs](keys.md#reverse-proxy-logs)).
 
 ## Health checks
 
