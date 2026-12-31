@@ -305,6 +305,48 @@
         ],
         "type": "object"
       },
+      "CreateDashboardRequest": {
+        "properties": {
+          "document": {
+            "type": "string"
+          },
+          "dryRun": {
+            "default": false,
+            "type": "boolean"
+          },
+          "idempotencyKey": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[^\\x00]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "private",
+                  "team"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "document"
+        ],
+        "type": "object"
+      },
       "CreateIngestKeyRequest": {
         "properties": {
           "description": {
@@ -466,6 +508,551 @@
           "target",
           "expectedTargetRevision",
           "operations"
+        ],
+        "type": "object"
+      },
+      "DashboardActorView": {
+        "properties": {
+          "actor": {
+            "$ref": "#/components/schemas/ObservationActor"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "via": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "actor"
+        ],
+        "type": "object"
+      },
+      "DashboardChange": {
+        "properties": {
+          "after": {},
+          "before": {},
+          "kind": {
+            "enum": [
+              "added",
+              "removed",
+              "changed"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "DashboardChangeCounts": {
+        "properties": {
+          "added": {
+            "type": "integer"
+          },
+          "changed": {
+            "type": "integer"
+          },
+          "removed": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "added",
+          "removed",
+          "changed"
+        ],
+        "type": "object"
+      },
+      "DashboardDetail": {
+        "properties": {
+          "dashboard": {
+            "$ref": "#/components/schemas/DashboardSummary"
+          },
+          "documentText": {
+            "type": "string"
+          },
+          "version": {
+            "$ref": "#/components/schemas/DashboardVersionSummary"
+          }
+        },
+        "required": [
+          "dashboard",
+          "version",
+          "documentText"
+        ],
+        "type": "object"
+      },
+      "DashboardDiff": {
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/DashboardChange"
+            },
+            "type": "array"
+          },
+          "fromVersion": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "$ref": "#/components/schemas/DashboardChangeCounts"
+          },
+          "toVersion": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "changes",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "DashboardErrorDetail": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "DashboardErrorEnvelope": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/DashboardErrorDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "type": "object"
+      },
+      "DashboardInvalidDetail": {
+        "properties": {
+          "code": {
+            "const": "dashboard_invalid",
+            "type": "string"
+          },
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/DashboardIssue"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/DashboardIssue"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "errors",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "DashboardInvalidEnvelope": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/DashboardInvalidDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "type": "object"
+      },
+      "DashboardIssue": {
+        "properties": {
+          "problem": {
+            "type": "string"
+          },
+          "where": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "where",
+          "problem"
+        ],
+        "type": "object"
+      },
+      "DashboardList": {
+        "properties": {
+          "dashboards": {
+            "items": {
+              "$ref": "#/components/schemas/DashboardSummary"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "dashboards"
+        ],
+        "type": "object"
+      },
+      "DashboardPanelRead": {
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "readRows": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "rollup",
+                  "raw",
+                  "mixed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stepWidened": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TelemetryQueryStepWidened"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stopped": {
+            "anyOf": [
+              {
+                "enum": [
+                  "rows",
+                  "time"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "DashboardPanelResult": {
+        "properties": {
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "panelId": {
+            "type": "string"
+          },
+          "queries": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reads": {
+            "items": {
+              "$ref": "#/components/schemas/DashboardPanelRead"
+            },
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "has_data",
+              "empty",
+              "error",
+              "timed_out",
+              "not_run"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "panelId",
+          "status",
+          "queries"
+        ],
+        "type": "object"
+      },
+      "DashboardSaveResult": {
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "changes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DashboardDiff"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dashboard": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DashboardDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "link": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "panels": {
+            "items": {
+              "$ref": "#/components/schemas/DashboardPanelResult"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/DashboardIssue"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "dryRun",
+          "changed",
+          "panels",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "DashboardSummary": {
+        "properties": {
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "deletedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "latestVersion": {
+            "type": "integer"
+          },
+          "link": {
+            "type": "string"
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DashboardActorView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "panelCount": {
+            "type": "integer"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "updatedBy": {
+            "$ref": "#/components/schemas/DashboardActorView"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "title",
+          "visibility",
+          "latestVersion",
+          "panelCount",
+          "createdAt",
+          "updatedAt",
+          "updatedBy",
+          "link"
+        ],
+        "type": "object"
+      },
+      "DashboardVersionSummary": {
+        "properties": {
+          "author": {
+            "$ref": "#/components/schemas/DashboardActorView"
+          },
+          "basedOnVersion": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restoredFromVersion": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "savedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "savedAt",
+          "author"
         ],
         "type": "object"
       },
@@ -5077,6 +5664,359 @@
         ],
         "type": "object"
       },
+      "ScrapeAuthInput": {
+        "properties": {
+          "password": {
+            "anyOf": [
+              {
+                "maxLength": 8192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "token": {
+            "anyOf": [
+              {
+                "maxLength": 8192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "none",
+                  "basic",
+                  "bearer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ScrapeEndpoint": {
+        "properties": {
+          "authType": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastError": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastSamples": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastScrapeAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastSuccessAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "preset": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "url",
+          "preset",
+          "authType",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "ScrapeEndpointList": {
+        "properties": {
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/ScrapeEndpoint"
+            },
+            "type": "array"
+          },
+          "maxEndpoints": {
+            "type": "integer"
+          },
+          "observabilityEnabled": {
+            "type": "boolean"
+          },
+          "scrapeIntervalSeconds": {
+            "type": "integer"
+          },
+          "scraping": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "observabilityEnabled",
+          "scraping",
+          "scrapeIntervalSeconds",
+          "maxEndpoints"
+        ],
+        "type": "object"
+      },
+      "ScrapeEndpointRequest": {
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/ScrapeAuthInput"
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parameters": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "preset": {
+            "default": "generic",
+            "maxLength": 40,
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ScrapeEndpointUpdate": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "ScrapePreset": {
+        "properties": {
+          "auth": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "docs": {
+            "default": "",
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "parameters": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "secret": {
+            "default": "",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "label"
+        ],
+        "type": "object"
+      },
+      "ScrapePresetList": {
+        "properties": {
+          "presets": {
+            "items": {
+              "$ref": "#/components/schemas/ScrapePreset"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ScrapeTestMetric": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "samples": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type",
+          "samples"
+        ],
+        "type": "object"
+      },
+      "ScrapeTestResult": {
+        "properties": {
+          "durationSeconds": {
+            "default": 0.0,
+            "type": "number"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "metricCount": {
+            "default": 0,
+            "type": "integer"
+          },
+          "metrics": {
+            "items": {
+              "$ref": "#/components/schemas/ScrapeTestMetric"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notAlertable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "samples": {
+            "default": 0,
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "name",
+          "url"
+        ],
+        "type": "object"
+      },
       "SetDescriptionOperation": {
         "properties": {
           "description": {
@@ -5482,6 +6422,514 @@
           "observationId",
           "versions"
         ],
+        "type": "object"
+      },
+      "SyntheticMonitor": {
+        "properties": {
+          "alertMonitorId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assertions": {
+            "$ref": "#/components/schemas/SyntheticMonitorAssertions"
+          },
+          "consecutiveFailures": {
+            "type": "integer"
+          },
+          "createdAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "id": {
+            "type": "string"
+          },
+          "intervalSeconds": {
+            "type": "integer"
+          },
+          "lastDurationMs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastError": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastRunAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastStatusCode": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastSuccessAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "locations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "enum": [
+              "GET",
+              "HEAD"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "nextRunAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "enum": [
+                  "info",
+                  "warning",
+                  "critical"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "timeoutSeconds": {
+            "type": "integer"
+          },
+          "updatedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "url",
+          "method",
+          "headers",
+          "intervalSeconds",
+          "timeoutSeconds",
+          "assertions",
+          "locations",
+          "enabled",
+          "consecutiveFailures"
+        ],
+        "type": "object"
+      },
+      "SyntheticMonitorAssertions": {
+        "properties": {
+          "bodyContains": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "maxDurationMs": {
+            "anyOf": [
+              {
+                "maximum": 20000.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "statuses": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "SyntheticMonitorCreate": {
+        "properties": {
+          "alert": {
+            "default": true,
+            "type": "boolean"
+          },
+          "assertions": {
+            "$ref": "#/components/schemas/SyntheticMonitorAssertions"
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "intervalSeconds": {
+            "default": 60,
+            "enum": [
+              60,
+              300,
+              900,
+              3600
+            ],
+            "type": "integer"
+          },
+          "method": {
+            "default": "GET",
+            "enum": [
+              "GET",
+              "HEAD"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "notificationGroupIds": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "severity": {
+            "default": "critical",
+            "enum": [
+              "info",
+              "warning",
+              "critical"
+            ],
+            "type": "string"
+          },
+          "timeoutSeconds": {
+            "default": 10,
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "type": "integer"
+          },
+          "url": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "url"
+        ],
+        "type": "object"
+      },
+      "SyntheticMonitorList": {
+        "properties": {
+          "maxMonitors": {
+            "type": "integer"
+          },
+          "monitors": {
+            "items": {
+              "$ref": "#/components/schemas/SyntheticMonitor"
+            },
+            "type": "array"
+          },
+          "observabilityEnabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "observabilityEnabled",
+          "maxMonitors",
+          "monitors"
+        ],
+        "type": "object"
+      },
+      "SyntheticMonitorRunResult": {
+        "properties": {
+          "attempts": {
+            "type": "integer"
+          },
+          "durationSeconds": {
+            "type": "number"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errorType": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "statusCode": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tlsDaysRemaining": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "passed",
+          "attempts",
+          "durationSeconds"
+        ],
+        "type": "object"
+      },
+      "SyntheticMonitorUpdate": {
+        "properties": {
+          "alert": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assertions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SyntheticMonitorAssertions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headers": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "intervalSeconds": {
+            "anyOf": [
+              {
+                "enum": [
+                  60,
+                  300,
+                  900,
+                  3600
+                ],
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "method": {
+            "anyOf": [
+              {
+                "enum": [
+                  "GET",
+                  "HEAD"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notificationGroupIds": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "enum": [
+                  "info",
+                  "warning",
+                  "critical"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "timeoutSeconds": {
+            "anyOf": [
+              {
+                "maximum": 20.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
         "type": "object"
       },
       "TelemetryDescribeResponse": {
@@ -6066,6 +7514,39 @@
         ],
         "type": "object"
       },
+      "UpdateDashboardRequest": {
+        "properties": {
+          "document": {
+            "type": "string"
+          },
+          "dryRun": {
+            "default": false,
+            "type": "boolean"
+          },
+          "expectedVersion": {
+            "minimum": 1.0,
+            "type": "integer"
+          },
+          "idempotencyKey": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[^\\x00]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "document",
+          "expectedVersion"
+        ],
+        "type": "object"
+      },
       "ValidateSilDocumentRequest": {
         "properties": {
           "document": {
@@ -6443,6 +7924,729 @@
         "x-struct-status": "first_release"
       }
     },
+    "/dashboards": {
+      "get": {
+        "operationId": "listDashboards",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "folder",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "visibility",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "private",
+                    "team"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "deleted",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 512,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "noFolder",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardList"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestPermissionError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 403"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 409"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 413"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardInvalidEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestSchemaError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "key:dashboards:read",
+        "x-struct-status": "first_release"
+      },
+      "post": {
+        "operationId": "createDashboard",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDashboardRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardSaveResult"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardSaveResult"
+                }
+              }
+            },
+            "description": "HTTP 201"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestPermissionError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 403"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 409"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 413"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardInvalidEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestSchemaError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "key:dashboards:write",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/dashboards/{dashboard_id}": {
+      "delete": {
+        "operationId": "deleteDashboard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "dashboard_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expectedVersion",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardSummary"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestPermissionError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 403"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 409"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 413"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardInvalidEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestSchemaError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      },
+      "get": {
+        "operationId": "getDashboard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "dashboard_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardDetail"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestPermissionError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 403"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 409"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 413"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardInvalidEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestSchemaError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "key:dashboards:read",
+        "x-struct-status": "first_release"
+      },
+      "put": {
+        "operationId": "updateDashboard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "dashboard_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDashboardRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardSaveResult"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestPermissionError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 403"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 409"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 413"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardInvalidEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestSchemaError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "key:dashboards:write",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/dashboards/{dashboard_id}/restore": {
+      "post": {
+        "operationId": "restoreDashboard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "dashboard_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardSummary"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestPermissionError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 403"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 409"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                }
+              }
+            },
+            "description": "HTTP 413"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DashboardInvalidEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DashboardErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RequestSchemaError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      }
+    },
     "/ingest-keys/": {
       "get": {
         "operationId": "list_ingest_keys_ingest_keys__get",
@@ -6660,6 +8864,214 @@
               }
             },
             "description": "HTTP 200"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/metric-scrape-endpoints": {
+      "get": {
+        "operationId": "list_scrape_endpoints_metric_scrape_endpoints_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrapeEndpointList"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      },
+      "post": {
+        "operationId": "add_scrape_endpoint_metric_scrape_endpoints_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScrapeEndpointRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrapeEndpoint"
+                }
+              }
+            },
+            "description": "HTTP 201"
+          },
+          "400": {
+            "description": "HTTP 400"
+          },
+          "409": {
+            "description": "HTTP 409"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/metric-scrape-endpoints/presets": {
+      "get": {
+        "operationId": "list_scrape_presets_metric_scrape_endpoints_presets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrapePresetList"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/metric-scrape-endpoints/test": {
+      "post": {
+        "operationId": "test_scrape_endpoint_metric_scrape_endpoints_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScrapeEndpointRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrapeTestResult"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "400": {
+            "description": "HTTP 400"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/metric-scrape-endpoints/{endpoint_id}": {
+      "delete": {
+        "operationId": "remove_scrape_endpoint_metric_scrape_endpoints__endpoint_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "HTTP 204"
+          },
+          "404": {
+            "description": "HTTP 404"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      },
+      "patch": {
+        "operationId": "update_scrape_endpoint_metric_scrape_endpoints__endpoint_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScrapeEndpointUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrapeEndpoint"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "404": {
+            "description": "HTTP 404"
           },
           "422": {
             "content": {
@@ -10014,6 +12426,289 @@
           }
         },
         "x-struct-credential": "key:observations:publish",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/synthetic-monitors": {
+      "get": {
+        "operationId": "list_synthetic_monitors_synthetic_monitors_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyntheticMonitorList"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          }
+        },
+        "x-struct-credential": "key:monitors:read",
+        "x-struct-status": "first_release"
+      },
+      "post": {
+        "operationId": "add_synthetic_monitor_synthetic_monitors_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyntheticMonitorCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyntheticMonitor"
+                }
+              }
+            },
+            "description": "HTTP 201"
+          },
+          "400": {
+            "description": "HTTP 400"
+          },
+          "409": {
+            "description": "HTTP 409"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/synthetic-monitors/test": {
+      "post": {
+        "operationId": "test_synthetic_monitor_synthetic_monitors_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyntheticMonitorCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyntheticMonitorRunResult"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "400": {
+            "description": "HTTP 400"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          },
+          "503": {
+            "description": "HTTP 503"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/synthetic-monitors/{monitor_id}": {
+      "delete": {
+        "operationId": "remove_synthetic_monitor_synthetic_monitors__monitor_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "monitor_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "HTTP 204"
+          },
+          "404": {
+            "description": "HTTP 404"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      },
+      "get": {
+        "operationId": "get_synthetic_monitor_synthetic_monitors__monitor_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "monitor_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyntheticMonitor"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "404": {
+            "description": "HTTP 404"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "key:monitors:read",
+        "x-struct-status": "first_release"
+      },
+      "patch": {
+        "operationId": "update_synthetic_monitor_synthetic_monitors__monitor_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "monitor_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyntheticMonitorUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyntheticMonitor"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "400": {
+            "description": "HTTP 400"
+          },
+          "404": {
+            "description": "HTTP 404"
+          },
+          "409": {
+            "description": "HTTP 409"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          }
+        },
+        "x-struct-credential": "admin",
+        "x-struct-status": "first_release"
+      }
+    },
+    "/synthetic-monitors/{monitor_id}/run": {
+      "post": {
+        "operationId": "run_synthetic_monitor_synthetic_monitors__monitor_id__run_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "monitor_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyntheticMonitorRunResult"
+                }
+              }
+            },
+            "description": "HTTP 200"
+          },
+          "404": {
+            "description": "HTTP 404"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "HTTP 422"
+          },
+          "503": {
+            "description": "HTTP 503"
+          }
+        },
+        "x-struct-credential": "admin",
         "x-struct-status": "first_release"
       }
     },

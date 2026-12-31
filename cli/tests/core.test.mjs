@@ -605,6 +605,9 @@ test('the self-hosted command tree has only the observability commands, with no 
       'doctor',
       'telemetry',
       'monitors',
+      'dashboards',
+      'synthetic-monitors',
+      'scrape-endpoints',
       'notification-groups',
       'keys',
       'setup',
@@ -628,6 +631,11 @@ test('the self-hosted command tree has only the observability commands, with no 
       'resolve',
       'chart',
     ],
+    dashboards: ['list', 'get', 'create', 'update', 'delete', 'restore'],
+    'synthetic-monitors': [
+      'list', 'get', 'clear-notify', 'test', 'add', 'update', 'enable', 'disable', 'run', 'remove',
+    ],
+    'scrape-endpoints': ['presets', 'list', 'test', 'add', 'enable', 'disable', 'remove'],
     'notification-groups': ['list', 'usage', 'get', 'create', 'update', 'test', 'delete'],
     keys: ['list', 'ingest', 'api'],
     observations: [
@@ -674,7 +682,7 @@ test('the self-hosted command tree has only the observability commands, with no 
     ['keys', 'api', 'create', '--name', 'x', '--preset', 'deployment'],
     ['login', '--org', 'acme'],
     ['login', '--admin'],
-    ['dashboards', 'list'],
+    ['connections', 'metric-polling', 'status'],
     ['collector', 'presets'],
   ]) {
     const refused = await run([...args, '--json']);

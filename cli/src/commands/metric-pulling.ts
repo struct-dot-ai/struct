@@ -1,5 +1,5 @@
 /**
- * Hosted metric pulling: metrics Struct pulls for a workspace itself, with nothing installed.
+ * Cloud connection polling and Prometheus endpoints Struct scrapes in both modes.
  *
  * - `struct connections metric-polling status|enable|disable`: the cloud poll. Struct reads a
  *   listed set of AWS, Azure and Google Cloud metrics with each cloud connection's read-only
@@ -26,16 +26,18 @@ import type { AxiosRequestConfig, AxiosResponse } from 'axios';
 import { type Command, Option } from 'commander';
 import {
   addScrapeEndpointMetricScrapeEndpointsPost,
-  getMetricPollingConnectionsMetricPollingGet,
   listScrapeEndpointsMetricScrapeEndpointsGet,
   listScrapePresetsMetricScrapeEndpointsPresetsGet,
   removeScrapeEndpointMetricScrapeEndpointsEndpointIdDelete,
+  testScrapeEndpointMetricScrapeEndpointsTestPost,
+  updateScrapeEndpointMetricScrapeEndpointsEndpointIdPatch,
+} from '../observability/client.js';
+import {
+  getMetricPollingConnectionsMetricPollingGet,
   resetMetricPollingBudgetConnectionsMetricPollingBudgetsProviderDelete,
   setMetricPollingBudgetConnectionsMetricPollingBudgetsProviderPut,
   setMetricPollingConnectionsConnectionIdMetricPollingPut,
   setMetricPollingScopeConnectionsMetricPollingScopesPut,
-  testScrapeEndpointMetricScrapeEndpointsTestPost,
-  updateScrapeEndpointMetricScrapeEndpointsEndpointIdPatch,
 } from '../generated/cloud.js';
 import type {
   MetricPollingBudget,
@@ -49,8 +51,7 @@ import type {
   ScrapeTestResult,
 } from '../generated/cloud.js';
 import { ApiError } from '../api/errors.js';
-import { callSetup } from '../api/setup.js';
-import { type Credential, resolveCredential } from '../auth/credentials.js';
+import { type Credential, edition, resolveCredential } from '../observability/edition.js';
 import {
   canPrompt,
   CliError,
@@ -61,10 +62,9 @@ import {
   result,
   usageError,
 } from '../cli/runtime.js';
-import { promptSecret } from '../cli/secrets.js';
+import { promptSecret, readSecretFile, readStdin } from '../cli/secrets.js';
 import { resourceId } from '../cli/validation.js';
 import { selectedCommand } from '../config/target.js';
-import { readSecretFile, readStdin } from './connect.js';
 import { table } from './monitors.js';
 
 /** Where a scrape endpoint's secret comes from when no `--secret-*` option names another source. */
@@ -95,7 +95,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const KEY = /^[a-z][a-z0-9_]{0,63}$/;
 
 /**
- * `callSetup` with this command's one credential. A validation error's entries are never
+ * The selected server with this command's one credential. A validation error's entries are never
  * printed: a validator's message may quote the submitted value, and a request here carries a
  * credential.
  */
@@ -105,7 +105,7 @@ async function call<T>(
   notFound?: { code: string; message: string }
 ): Promise<T> {
   try {
-    return await callSetup(operation, credential);
+    return await edition().call(operation, credential);
   } catch (error) {
     if (!(error instanceof ApiError)) throw error;
     const typed = typeof (error.detail as { code?: unknown } | null)?.code === 'string';
@@ -878,7 +878,9 @@ export async function scrapeAddCommand(
 
 const ENDPOINT_NOT_FOUND = {
   code: 'endpoint_not_found',
-  message: `No scrape endpoint with that id in this workspace. Run \`${selectedCommand()} scrape-endpoints list\` to see ids.`,
+  get message() {
+    return `No scrape endpoint with that id in this ${edition().text.monitoringScope}. Run \`${selectedCommand()} scrape-endpoints list\` to see ids.`;
+  },
 };
 
 /** `struct scrape-endpoints enable|disable <id>`. */
@@ -930,7 +932,7 @@ const collect = (value: string, previous: string[] = []) => [...previous, value]
 
 function endpointOptions(command: Command): Command {
   return command
-    .argument('[preset]', 'a preset from `struct scrape-endpoints presets` (default: generic)')
+    .argument('[preset]', `a preset from \`${edition().text.monitoringCommand} scrape-endpoints presets\` (default: generic)`)
     .option(
       '--name <name>',
       "the endpoint's name; it becomes service.name on every series (default: the preset's own; a generic endpoint needs one)"
@@ -1076,6 +1078,12 @@ Examples:
       });
   }
 
+  registerScrapeEndpointCommands(program);
+}
+
+export function registerScrapeEndpointCommands(program: Command): void {
+  const { monitoringCommand: cmd, monitoringScope: place } = edition().text;
+  const idHelp = `endpoint id from \`${cmd} scrape-endpoints list\``;
   const endpoints = program
     .command('scrape-endpoints')
     .description(
@@ -1086,17 +1094,18 @@ Examples:
       'after',
       `
 A scrape endpoint is a URL Struct fetches on a schedule (\`list\` shows how often) and stores as
-the workspace's own metrics, with nothing installed. It is not a connection: agents do not query
-it, and it has no entry in \`struct connections\`. A scrape that was missed cannot be read later.
+${place === 'workspace'
+  ? "the workspace's own metrics, with nothing installed. It is not a connection: agents do not query\nit, and it has no entry in `struct connections`."
+  : 'metrics on your server. All commands require administrator access.\nSaving credentials needs a server encryption key.'} A scrape that was missed cannot be read later.
 ${SECRET_HELP}
 
 Examples:
-  struct scrape-endpoints presets
-  ${SCRAPE_SECRET_ENV}=sb_secret_… struct scrape-endpoints test supabase --param project_ref=abcd1234
-  ${SCRAPE_SECRET_ENV}=sb_secret_… struct scrape-endpoints add supabase --param project_ref=abcd1234
-  struct scrape-endpoints add temporal_cloud --secret-env TEMPORAL_CLOUD_API_KEY
-  struct scrape-endpoints add generic --url https://metrics.example.com/metrics --name billing-api
-  struct scrape-endpoints list`
+  ${cmd} scrape-endpoints presets
+  ${SCRAPE_SECRET_ENV}=sb_secret_… ${cmd} scrape-endpoints test supabase --param project_ref=abcd1234
+  ${SCRAPE_SECRET_ENV}=sb_secret_… ${cmd} scrape-endpoints add supabase --param project_ref=abcd1234
+  ${cmd} scrape-endpoints add temporal_cloud --secret-env TEMPORAL_CLOUD_API_KEY
+  ${cmd} scrape-endpoints add generic --url https://metrics.example.com/metrics --name billing-api
+  ${cmd} scrape-endpoints list`
     );
   endpoints
     .command('presets')
@@ -1104,7 +1113,7 @@ Examples:
     .action(scrapePresetsCommand);
   endpoints
     .command('list')
-    .description("List this workspace's scrape endpoints and how each one's last scrape went")
+    .description(`List this ${place}'s scrape endpoints and how each one's last scrape went`)
     .action(scrapeListCommand);
   endpointOptions(
     endpoints
@@ -1138,21 +1147,21 @@ secret cannot be changed later: remove it and add it again.`
   endpoints
     .command('enable')
     .description('Turn scraping on for one endpoint')
-    .argument('<id>', 'endpoint id from `struct scrape-endpoints list`')
+    .argument('<id>', idHelp)
     .action(async (id: string) => {
       await scrapeSetEnabledCommand(id, true);
     });
   endpoints
     .command('disable')
     .description('Turn scraping off for one endpoint, keeping it and its stored credentials')
-    .argument('<id>', 'endpoint id from `struct scrape-endpoints list`')
+    .argument('<id>', idHelp)
     .action(async (id: string) => {
       await scrapeSetEnabledCommand(id, false);
     });
   endpoints
     .command('remove')
     .description('Remove an endpoint and its stored credentials')
-    .argument('<id>', 'endpoint id from `struct scrape-endpoints list`')
+    .argument('<id>', idHelp)
     .option('--yes', 'confirm without a prompt (required with --json or without a terminal)')
     .action(scrapeRemoveCommand);
 }

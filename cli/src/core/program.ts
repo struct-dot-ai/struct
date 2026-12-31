@@ -1,3 +1,6 @@
+import { registerDashboardCommands } from '../commands/dashboards.js';
+import { registerScrapeEndpointCommands } from '../commands/metric-pulling.js';
+import { registerSyntheticMonitorCommands } from '../commands/synthetic-monitors.js';
 import coreDocs from '../generated/core-docs.js';
 import { type Edition, useEdition } from '../observability/edition.js';
 import { createProgram, runProgram } from '../observability/program.js';
@@ -49,6 +52,9 @@ registerLoginCommands(program);
 registerDocsCommands(program);
 registerTelemetryCommands(program);
 registerMonitorCommands(program);
+registerDashboardCommands(program);
+registerSyntheticMonitorCommands(program);
+registerScrapeEndpointCommands(program);
 registerNotificationGroupCommands(program, CORE_GROUPS);
 registerKeyCommands(program);
 registerMemberCommands(program);

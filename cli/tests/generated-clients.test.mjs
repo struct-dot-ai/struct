@@ -82,6 +82,17 @@ for (const [mode, kind, firings] of [
       assert.equal(typeof generated[firings], 'function');
       assert.equal(client.listMonitorFirings, generated[firings]);
       assert.equal(client.describeTelemetry, generated.describeTelemetry);
+      for (const name of [
+        'listDashboards',
+        'createDashboard',
+        'addSyntheticMonitorSyntheticMonitorsPost',
+        'listSyntheticMonitorsSyntheticMonitorsGet',
+        'listScrapeEndpointsMetricScrapeEndpointsGet',
+        'addScrapeEndpointMetricScrapeEndpointsPost',
+      ]) {
+        assert.equal(typeof generated[name], 'function', name);
+        assert.equal(client[name], generated[name]);
+      }
       assert.equal(
         client.previewMonitorMonitorsPreviewPost,
         generated.previewMonitorMonitorsPreviewPost
@@ -200,3 +211,101 @@ for (const [mode, kind, firings] of [
     }
   );
 }
+
+test('self-hosted dashboard, check and scrape commands use only the selected origin', async (t) => {
+  const send = await server(t, 'self-hosted');
+  const cases = [
+    ['dashboards', '/dashboards', { dashboards: [], nextCursor: null }, { limit: '25' }],
+    ['synthetic-monitors', '/synthetic-monitors', { monitors: [] }],
+    ['scrape-endpoints', '/metric-scrape-endpoints', { endpoints: [] }],
+  ];
+  for (const [group, path, reply, query] of cases) {
+    assert.deepEqual(await send([group, 'list'], { path, query, reply }), reply);
+  }
+});
+
+test('self-hosted monitoring examples keep the selected profile without signing in', async (t) => {
+  const { run, api, obs, address } = await profileFixture(t);
+  const profile = ['--profile', 'lab'];
+  await run([...profile, ...address, 'profile', 'add']);
+  for (const args of [['dashboards', 'create'], ['synthetic-monitors'], ['scrape-endpoints']]) {
+    const help = await run([...profile, ...args, '--help'], { text: true });
+    assert.ok(help.includes(`struct --profile lab ${args[0]} `), help);
+    assert.doesNotMatch(help, /workspace|configure permission|struct connections/);
+  }
+  assert.equal(api.state.requests.length + obs.state.requests.length, 0);
+});
+
+test('a self-hosted check refuses a Cloud token and never forwards headers on a redirect', async (t) => {
+  const { run, api, obs, token, address } = await profileFixture(t);
+  const args = [
+    ...address, 'synthetic-monitors', 'test', '--url', 'https://example.com', '--headers-stdin',
+  ];
+  const input = JSON.stringify({ 'X-Check': 'fixture-other' });
+  const env = { ...token, STRUCT_OBSERVABILITY_API_URL: obs.origin() };
+  await run(args, { input, env: { ...env, STRUCT_TOKEN_MODE: 'cloud' }, code: 4 });
+  assert.equal(api.state.requests.length, 0);
+  api.state.api = () => ({ status: 307, headers: { Location: obs.origin() + '/next' }, body: {} });
+  await run(args, { env, input, code: 1 });
+  assert.equal(api.state.requests.length, 1);
+  const [request] = api.state.requests;
+  assert.equal(request.path, '/api/synthetic-monitors/test');
+  assert.equal(request.authorization, 'Bearer fixture-core');
+  assert.deepEqual(JSON.parse(request.body).headers, JSON.parse(input));
+  assert.equal(obs.state.requests.length, 0);
+});
+
+test('self-hosted scrape add tests and saves with one key and never prints the sign-in', async (t) => {
+  const { run, api, obs, address, token } = await profileFixture(t);
+  const path = '/api/metric-scrape-endpoints';
+  const url = 'https://example.com/metrics';
+  const preset = { key: 'generic', label: 'Prometheus', parameters: [] };
+  const endpoint = { id: 'ep-1', name: 'jobs', url, enabled: true };
+  const check = { ok: true, name: endpoint.name, samples: 1, metricCount: 1 };
+  api.state.api = (request) => {
+    if (request.path === path + '/presets') return { body: { presets: [preset] } };
+    if (request.path === path + '/test') return { body: check };
+    if (request.path === path) return { body: endpoint };
+  };
+  const output = await run(
+    [...address, 'scrape-endpoints', 'add', '--name', 'jobs', '--url', url,
+      '--auth', 'bearer', '--secret-stdin'],
+    { env: { ...token, STRUCT_OBSERVABILITY_API_URL: obs.origin() }, input: 'fixture-other' }
+  );
+  assert.deepEqual(output, { endpoint, test: check });
+  assert.deepEqual(
+    api.state.requests.map(({ method, path, authorization }) => [method, path, authorization]),
+    [
+      ['GET', path + '/presets', 'Bearer fixture-core'],
+      ['POST', path + '/test', 'Bearer fixture-core'],
+      ['POST', path, 'Bearer fixture-core'],
+    ]
+  );
+  const [, tested, saved] = api.state.requests;
+  assert.equal(tested.body, saved.body);
+  assert.deepEqual(JSON.parse(saved.body).auth, { type: 'bearer', token: 'fixture-other' });
+  assert.equal(obs.state.requests.length, 0);
+});
+
+test('self-hosted dashboard delete requires confirmation after reading the current version', async (t) => {
+  const { run, api, obs, address, token } = await profileFixture(t);
+  const id = '4b7bccfe-abb2-432d-9ac7-51b732f7a71c';
+  const path = '/api/dashboards/' + id;
+  const dashboard = { id, title: 'Checkout', latestVersion: 3 };
+  api.state.api = ({ method }) => ({ body: method === 'GET' ? { dashboard } : dashboard });
+  const args = [...address, 'dashboards', 'delete', id];
+  const env = { ...token, STRUCT_OBSERVABILITY_API_URL: obs.origin() };
+  await run(args, { env, code: 2 });
+  assert.equal(api.state.requests.length, 1);
+  assert.deepEqual(await run([...args, '--yes'], { env }), dashboard);
+  assert.deepEqual(
+    api.state.requests.map(({ method, path, authorization }) => [method, path, authorization]),
+    [
+      ['GET', path, 'Bearer fixture-core'],
+      ['GET', path, 'Bearer fixture-core'],
+      ['DELETE', path, 'Bearer fixture-core'],
+    ]
+  );
+  assert.deepEqual(api.state.requests[2].query, { expectedVersion: '3' });
+  assert.equal(obs.state.requests.length, 0);
+});

@@ -59,7 +59,8 @@ test('route every projected operation to the correct Cloud origin', () => {
   }
   for (const [verb, path] of cloud) {
     const operation = key([verb, path]);
-    const expected = core.has(operation) || dashboardCalls.has(operation);
+    const onMain = /^\/(synthetic-monitors|metric-scrape-endpoints)(\/|$)/.test(path);
+    const expected = (core.has(operation) && !onMain) || dashboardCalls.has(operation);
     assert.equal(routes.has(operation), expected, operation);
     assert.equal(isObservabilityRoute(verb, concrete(path)), expected, operation);
   }

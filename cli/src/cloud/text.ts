@@ -19,6 +19,12 @@ Examples:
 Creating, changing and deleting need the configure level (\`struct whoami --json\` shows yours).`,
   monitorFirings: 'List open firings across the workspace or history for a monitor',
   monitorFiringsAll: 'include ended firings (past 24 hours across the workspace by default)',
+  monitoringScope: 'workspace',
+  monitoringCommand: 'struct',
+  dashboardAccess: 'During preview, dashboard availability depends on your workspace.',
+  dashboardVisibility:
+    "With your own login a new dashboard is private to you; an API key's is shared with your team.",
+  syntheticAccess: 'Everything but `list` and\n`get` needs the configure permission.',
   groupsDescription:
     'Named sets of Slack channels, PagerDuty services, webhooks, iMessage recipients and SMS numbers that Struct monitors send to',
   groupsHelp: `

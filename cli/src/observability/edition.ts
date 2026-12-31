@@ -42,6 +42,11 @@ export interface EditionText {
   /** `struct monitors firings`: its description, and that of its `--all`. */
   monitorFirings: string;
   monitorFiringsAll: string;
+  monitoringScope: 'workspace' | 'installation';
+  monitoringCommand: string;
+  dashboardAccess: string;
+  dashboardVisibility: string;
+  syntheticAccess: string;
   /** `struct notification-groups`: its description and help text. */
   groupsDescription: string;
   groupsHelp: string;

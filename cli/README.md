@@ -32,7 +32,13 @@ struct --profile local monitors list --json
 struct --profile local logout
 ```
 
-Self-hosted commands cover telemetry, monitors, notification groups, keys, Observations and the people who sign in: `struct setup admin` makes the first admin account and `struct members` invites and manages people. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
+To list saved dashboards, scheduled HTTP checks or Prometheus scrape endpoints, use
+`struct --profile local dashboards list`, `struct --profile local synthetic-monitors list`
+or `struct --profile local scrape-endpoints list` before logging out. Check
+`struct --mode self-hosted --help` first: CLI 7.0.0 and 7.0.1 don't include these
+commands in self-hosted mode. Your server checks permissions on each request.
+
+Self-hosted commands also cover telemetry, monitors, notification groups, keys, Observations and the people who sign in: `struct setup admin` makes the first admin account and `struct members` invites and manages people. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
 
 ## Diagnose telemetry and live Observations
 

@@ -206,20 +206,7 @@ import {
   type ArtifactsVersionsOptions,
 } from './commands/artifacts.js';
 import { SEARCH_TYPES, searchCommand, type SearchOptions } from './commands/search.js';
-import {
-  DASHBOARD_VISIBILITIES,
-  dashboardsCreateCommand,
-  type DashboardsCreateOptions,
-  dashboardsDeleteCommand,
-  type DashboardsDeleteOptions,
-  dashboardsGetCommand,
-  type DashboardsGetOptions,
-  dashboardsListCommand,
-  type DashboardsListOptions,
-  dashboardsRestoreCommand,
-  dashboardsUpdateCommand,
-  type DashboardsUpdateOptions,
-} from './commands/dashboards.js';
+import { registerDashboardCommands } from './commands/dashboards.js';
 import {
   skillsCreateCommand,
   skillsDeleteCommand,
@@ -1687,99 +1674,7 @@ The new version has no attachments; earlier versions keep theirs.`
     });
 }
 
-const dashboards = program
-  .command('dashboards')
-  .description(
-    'Saved dashboards: struct.dashboard/v1 documents, checked against your telemetry on every save'
-  )
-  .addHelpText(
-    'after',
-    `
-Every save checks the document and runs each panel's queries once, then reports each panel:
-has_data, empty, error, timed_out or not_run. A panel without data never blocks the save; an
-invalid document does (dashboard_invalid, with each problem at its JSON Pointer).
-During preview, dashboard availability depends on your workspace.`
-  );
-dashboards
-  .command('list')
-  .description('List dashboards you can read, most recently changed first')
-  .option('--search <words>', 'only dashboards with these words in the title or folder')
-  .option('--folder <folder>', 'only dashboards in this folder')
-  .addOption(
-    new Option('--visibility <visibility>', 'only team or private dashboards').choices(
-      DASHBOARD_VISIBILITIES
-    )
-  )
-  .option('--deleted', 'list deleted dashboards you can restore instead')
-  .option('--limit <n>', 'how many to show, 1 to 100 (default: 25)')
-  .option('--cursor <cursor>', 'continue from the nextCursor of an earlier page')
-  .action(async (options: DashboardsListOptions) => {
-    await dashboardsListCommand(options);
-  });
-dashboards
-  .command('get')
-  .description('Print a dashboard: its JSON document on stdout, or the full answer with --json')
-  .argument('<id>', 'dashboard id or slug')
-  .option('--version <n>', 'a saved version instead of the latest')
-  .action(async (id: string, options: DashboardsGetOptions) => {
-    await dashboardsGetCommand(id, options);
-  });
-dashboards
-  .command('create')
-  .description('Save a new dashboard from a struct.dashboard/v1 JSON file')
-  .option('--file <path>', 'the dashboard document (required; - reads stdin)')
-  .option('--dry-run', 'check the document and run its panels without saving')
-  .addHelpText(
-    'after',
-    `
-With your own login a new dashboard is private to you; an API key's is shared with your team.
-Try it first:
-  struct dashboards create --file dashboard.json --dry-run`
-  )
-  .action(async (options: DashboardsCreateOptions) => {
-    await dashboardsCreateCommand(options);
-  });
-dashboards
-  .command('update')
-  .description('Save the whole document as a new version of a dashboard')
-  .argument('<id>', 'dashboard id or slug')
-  .option('--file <path>', 'the whole dashboard document (required; - reads stdin)')
-  .option(
-    '--expected-version <n>',
-    'the latest version you reviewed (required); refused if the dashboard changed since'
-  )
-  .option('--dry-run', 'check the document and show what would change, without saving')
-  .addHelpText(
-    'after',
-    `
-Struct saves the version only if the dashboard is still at --expected-version
-(dashboard_conflict otherwise). Take the document and version from the same answer:
-  struct dashboards get <id> --json > d.json
-  jq -j .documentText d.json > dashboard.json   # then edit dashboard.json
-  struct dashboards update <id> --file dashboard.json --expected-version "$(jq .version.version d.json)" --dry-run`
-  )
-  .action(async (id: string, options: DashboardsUpdateOptions) => {
-    await dashboardsUpdateCommand(id, options);
-  });
-dashboards
-  .command('delete')
-  .description('Delete a dashboard; it can be restored for 30 days')
-  .argument('<id>', 'dashboard id or slug')
-  .option('--yes', 'delete without asking (required without a terminal)')
-  .option(
-    '--expected-version <n>',
-    'the latest version you reviewed; refused if the dashboard changed since (default: the latest now)'
-  )
-  .action(async (id: string, options: DashboardsDeleteOptions) => {
-    await dashboardsDeleteCommand(id, options);
-  });
-dashboards
-  .command('restore')
-  .description('Restore a dashboard deleted in the last 30 days, with every version')
-  .argument('<id>', 'dashboard id, from `struct dashboards list --deleted`')
-  .action(async (id: string) => {
-    await dashboardsRestoreCommand(id);
-  });
+registerDashboardCommands(program);
 
 registerSkills(agent.command('skills'));
 

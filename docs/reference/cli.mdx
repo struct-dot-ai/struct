@@ -92,7 +92,7 @@ struct --profile work whoami --json
 
 Select that profile on each command with `--profile work` or set `STRUCT_PROFILE=work` for the shell. Creating a profile leaves the default unchanged. See [environment variables and token bindings](/reference/cli-automation#environment) for scripts.
 
-For [self-hosted Struct](/self-hosting/quick-start#optional-cli-access), use a server key and `--mode self-hosted`. Run `struct --mode self-hosted --help` to see the available commands for telemetry, monitors, notification groups, keys and Observations. Use `struct --mode self-hosted docs quick-start` for the offline setup guide.
+For [self-hosted Struct](/self-hosting/quick-start#optional-cli-access), use a server key and `--mode self-hosted`. Run `struct --mode self-hosted --help` to see the available commands for telemetry, monitors, notification groups, keys and Observations. Check that help before using `dashboards`, `synthetic-monitors` or `scrape-endpoints` on your own server: CLI 7.0.0 and 7.0.1 offer these three groups only on Cloud. Use `struct --mode self-hosted docs quick-start` for the offline setup guide.
 
 ### Struct Cloud commands
 
