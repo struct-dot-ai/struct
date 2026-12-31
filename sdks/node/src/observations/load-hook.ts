@@ -20,6 +20,7 @@
 import { realpathSync } from 'node:fs';
 import * as nodeModule from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { isMainThread } from 'node:worker_threads';
 
 import { loadTransformModule } from './load-local.js';
 import type { LoadTransformRequest } from './load-transform.js';
@@ -45,7 +46,12 @@ const QUALIFIED_LINES: Readonly<Record<number, readonly [minor: number, patch: n
   26: [0, 0],
 };
 
-export type LoadHookRefusal = 'disabled' | 'unsupported_node' | 'unavailable' | 'install_error';
+export type LoadHookRefusal =
+  | 'disabled'
+  | 'worker_thread'
+  | 'unsupported_node'
+  | 'unavailable'
+  | 'install_error';
 
 export type LoadHookStatus =
   | {
@@ -311,6 +317,11 @@ export function installLoadHook(options: InstallOptions = {}): LoadHookStatus {
       status = refusal(
         'disabled',
         `STRUCT_OBSERVATIONS=${String(env.STRUCT_OBSERVATIONS).trim()}: the Observations load-time transform is not installed.`
+      );
+    } else if (!isMainThread) {
+      status = refusal(
+        'worker_thread',
+        'Worker threads capture no Observations, so their modules stay as they are.'
       );
     } else if (!supportsLoadTimeTransform(nodeVersion)) {
       status = refusal(

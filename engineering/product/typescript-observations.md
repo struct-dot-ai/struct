@@ -95,6 +95,10 @@ Install a load hook once on Node 22 from 22.22.3, Node 24 from 24.13.1, or Node 
 switch. If shared status cannot safely record installation, skip it. Loading the hook starts no
 providers or network traffic.
 
+Install it on the main thread only. Worker threads capture nothing (SDK-TS-52), so guards there would
+only cost the app time and memory. See `leaves a worker's modules as they are` in
+[worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts).
+
 See the test `registers one load hook, and only once per process`.
 
 Verified by: [load-hook.test.ts](../../sdks/node/test/observations/load-hook.test.ts)
