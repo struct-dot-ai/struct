@@ -7,7 +7,8 @@
 //!   60-second lease ([`cards::LEASE_SECONDS`]) by every change to the card, and merged one patch
 //!   at a time, by the statements the hosted service runs (`claim_slack_card`,
 //!   `merge_slack_card_state`). A save that records the card's message also records it as the
-//!   receiver's thread (`dispatch_threads.slack.<channel>`), in the same statement.
+//!   receiver's thread (`dispatch_threads.slack.<channel>`), in the same statement. An operation
+//!   that outlasts its send's time winds down and gives the lease back ([`while_waited`]).
 //! - **Slack's calls** go through `struct-notify` ([`struct_notify::SlackSender::post_message`] and
 //!   [`struct_notify::SlackSender::update_message`]) with the receiver's bot token, each answer
 //!   classified as a plain message's is.
@@ -53,6 +54,7 @@
 //!   catalogs have nothing to say.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,7 +76,7 @@ use struct_alerts_png::Font;
 use struct_notify::{Delivery, Destination, Outcome, Post, Receiver, Secret, Sent, Update};
 use struct_ql::json::Json;
 use struct_ql::parser::TextParser;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use super::{q, NativeSender, Planned};
@@ -86,6 +88,10 @@ pub const CARD_FAMILIES: [&str; 2] = ["A", "C"];
 pub const ROLLUP_FAMILIES: [&str; 2] = ["A", "B"];
 /// How often a held lease is tried again while a claim waits (Python's `LEASE_POLL_SECONDS`).
 const LEASE_POLL: Duration = Duration::from_millis(500);
+/// How long after a send's time its card operation may still wind down: a Slack message in flight
+/// and, for a chart just shared, the edit after it, each given up after 10 seconds; then what they
+/// came to and the lease's return are stored.
+const WIND_DOWN: Duration = Duration::from_secs(25);
 /// The zone of a mute until tomorrow 9 AM: the hosted service's for a workspace without a zone of
 /// its own (`DEFAULT_TIME_ZONE`), since an installation has none.
 pub(super) const DEFAULT_ZONE: &str = "America/Los_Angeles";
@@ -771,19 +777,67 @@ impl Ended {
     }
 }
 
+/// `performed`'s answer while the operation is waited for. Once it isn't (its time ran out, or its
+/// delivery was cancelled), nothing new is begun: what `action` asks is answered as failed or not
+/// there, which ends the operation by its own rules, the card's lease given back. A message Slack
+/// may still take is answered first, so that a card posted late is the firing's and isn't posted
+/// again; a card whose chart was just `shared` gets its words back; what the card must store is
+/// stored, and an upload it can't show is deleted.
+pub(super) async fn while_waited(
+    action: &Action,
+    performed: impl Future<Output = Option<CardEvent>>,
+    waited: &mut watch::Receiver<()>,
+    shared: bool,
+) -> Option<CardEvent> {
+    let (unasked, finishes) = match action {
+        Action::Save { .. } | Action::Delete { .. } | Action::AppEvent { .. } => {
+            return performed.await
+        }
+        Action::Claim { .. } | Action::Post { .. } | Action::Edit { .. } | Action::Reply { .. } => {
+            (CardEvent::Failed, true)
+        }
+        Action::OpenFirings | Action::Firing { .. } | Action::Firings { .. } => {
+            (CardEvent::Failed, false)
+        }
+        Action::Read(EvidenceRead::Gather { .. } | EvidenceRead::Redraw { .. }) => {
+            (CardEvent::Evidence(None), false)
+        }
+        Action::Read(EvidenceRead::Series { .. } | EvidenceRead::GroupSeries { .. })
+        | Action::Upload { .. } => (CardEvent::TimedOut, false),
+        Action::WaitForImage { .. } => (CardEvent::NotReady, false),
+    };
+    let words_back = shared && matches!(action, Action::Edit { .. });
+    if waited.has_changed().is_err() && !words_back {
+        return Some(unasked);
+    }
+    if finishes {
+        return performed.await;
+    }
+    tokio::select! {
+        answer = performed => answer,
+        _ = waited.changed() => Some(unasked),
+    }
+}
+
 /// One card operation's host: the sender's store and Slack, statements ending by `until`.
-pub(super) struct Host<'a> {
-    pub sender: &'a NativeSender,
-    pub until: DateTime<Utc>,
-    pub token: Secret,
+struct Host<'a> {
+    sender: &'a NativeSender,
+    until: DateTime<Utc>,
+    token: Secret,
     /// Whether the destination offers the mute menu: it holds its Slack app's signing secret.
-    pub mutes: bool,
+    mutes: bool,
 }
 
 impl Host<'_> {
     /// Run one operation, from `start` to its end: each step's actions done in order, and the last
-    /// one's answer passed back.
-    pub async fn operate(&self, start: CardEvent, facts: &Facts, setting: &Setting<'_>) -> Ended {
+    /// one's answer passed back. Once `waited` closes, it winds down ([`while_waited`]).
+    async fn operate(
+        &self,
+        start: CardEvent,
+        facts: &Facts,
+        setting: &Setting<'_>,
+        mut waited: watch::Receiver<()>,
+    ) -> Ended {
         let charted;
         let facts = if self.charts_ready().await {
             charted = Facts {
@@ -803,6 +857,9 @@ impl Host<'_> {
         let mut ended = Ended::default();
         let open = !setting.site.trim().is_empty();
         let mut firing = facts.firing.clone();
+        // Whether the last action was an edit that went through. Only a chart's share is followed by
+        // another edit: it shows the image alone, and the next one puts the card's words back.
+        let mut shared = false;
         loop {
             let step = {
                 let ctx = setting.context(&nouns);
@@ -816,9 +873,13 @@ impl Host<'_> {
             let mut reply = None;
             for (index, action) in step.actions.iter().enumerate() {
                 let asks = index + 1 == count && step.outcome == cards::Outcome::Waiting;
-                let answer = self
-                    .perform(action, open, &mut ended, facts, &firing, &mut chart_until)
-                    .await;
+                let performed =
+                    self.perform(action, open, &mut ended, facts, &firing, &mut chart_until);
+                let answer = while_waited(action, performed, &mut waited, shared).await;
+                shared = matches!(
+                    (action, &answer),
+                    (Action::Edit { .. }, Some(CardEvent::Done))
+                );
                 if let Some(CardEvent::Claimed(claimed)) = &answer {
                     firing = claimed.clone();
                 }
@@ -1430,7 +1491,7 @@ pub(super) struct Jobs<'a> {
     pub until: DateTime<Utc>,
     /// For the log lines.
     pub delivery: &'a Delivery,
-    pub permits: &'a Semaphore,
+    pub permits: &'a Arc<Semaphore>,
 }
 
 impl NativeSender {
@@ -1462,6 +1523,54 @@ impl NativeSender {
         facts
     }
 
+    /// Run one card operation: how it ended within a send's time, or `None` when the time ran out.
+    ///
+    /// It is a task of its own, which outlives the send only to wind down: the answer of a Slack
+    /// message in flight is taken, and the card's lease given back, so the next attempt, an
+    /// all-clear or a click goes ahead instead of waiting out the lease ([`while_waited`]). It keeps
+    /// its delivery's `turn` to the end (a click has none), so no more receivers are sent to at once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_card(
+        &self,
+        start: CardEvent,
+        facts: &Facts,
+        setting: &Setting<'_>,
+        token: Secret,
+        mutes: bool,
+        until: DateTime<Utc>,
+        turn: Option<OwnedSemaphorePermit>,
+    ) -> Option<Ended> {
+        let per_send = self.notifier.limits().per_send;
+        let until = until.max(Utc::now() + per_send + WIND_DOWN);
+        let (sender, facts) = (self.clone(), facts.clone());
+        let (now, site) = (setting.now, setting.site.to_string());
+        let (waiting, waited) = watch::channel(());
+        let task = tokio::spawn(async move {
+            let _turn = turn;
+            let setting = Setting {
+                now,
+                site: &site,
+                parser: &sender.parser,
+            };
+            let host = Host {
+                sender: &sender,
+                until,
+                token,
+                mutes,
+            };
+            host.operate(start, &facts, &setting, waited).await
+        });
+        let ended = tokio::time::timeout(per_send, task).await;
+        drop(waiting);
+        match ended.ok()? {
+            Ok(ended) => Some(ended),
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => None,
+            },
+        }
+    }
+
     /// Run a delivery's card operations, each bounded by a send's time and none started after the
     /// deadline less that time: one [`Sent`] for each send; refreshes answer nothing, since a
     /// check that edits a card is not a delivery and never fails one.
@@ -1477,18 +1586,28 @@ impl NativeSender {
             };
             let mutes = offers_mutes(receiver);
             async move {
-                if Instant::now() + per_send > jobs.deadline {
-                    return Err("deferred: too little time was left to send before the deadline");
-                }
-                let host = Host {
-                    sender: self,
-                    until: jobs.until,
-                    token,
-                    mutes,
+                // A card that winds down keeps its turn past its send's time, so a turn is waited
+                // for only while a send could still start.
+                let latest = jobs.deadline.checked_sub(per_send).unwrap_or(jobs.deadline);
+                let turn = jobs.permits.clone().acquire_owned();
+                let turn = tokio::time::timeout_at(latest, turn).await;
+                let started = std::time::Instant::now();
+                let ran = match turn {
+                    Ok(Ok(turn)) if Instant::now() + per_send <= jobs.deadline => self
+                        .run_card(
+                            start,
+                            facts,
+                            jobs.setting,
+                            token,
+                            mutes,
+                            jobs.until,
+                            Some(turn),
+                        )
+                        .await
+                        .ok_or("the alert card's operation ran out of time"),
+                    _ => Err("deferred: too little time was left to send before the deadline"),
                 };
-                tokio::time::timeout(per_send, host.operate(start, facts, jobs.setting))
-                    .await
-                    .map_err(|_| "the alert card's operation ran out of time")
+                (ran, started)
             }
         };
         let sends = jobs.sends.iter().map(|(receiver, interval)| {
@@ -1507,9 +1626,8 @@ impl NativeSender {
                     log(jobs.delivery, &sent, Operation::Send);
                     return sent;
                 }
-                let _permit = jobs.permits.acquire().await;
-                let started = std::time::Instant::now();
-                let outcome = match run.await {
+                let (ran, started) = run.await;
+                let outcome = match ran {
                     Ok(ended) => ended.outcome(),
                     Err(why) if why.starts_with("deferred") => Outcome::Retriable {
                         kind: "deferred".into(),
@@ -1546,9 +1664,8 @@ impl NativeSender {
                     );
                     return;
                 }
-                let _permit = jobs.permits.acquire().await;
-                let started = std::time::Instant::now();
-                let failed = match run.await {
+                let (ran, started) = run.await;
+                let failed = match ran {
                     Ok(ended) => match (&ended.outcome, &ended.failure) {
                         (_, Some(failure)) => Some(failure.outcome()),
                         (None, None) => Some(ended.outcome()),

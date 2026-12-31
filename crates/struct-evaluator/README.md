@@ -69,7 +69,10 @@ value got worse; and it closes the card in place on the all-clear, except for a 
 disabled, whose card stays as it last read (the hosted service's rule). A reminder the card already
 replied with, as when its edit failed, only edits the card when it is tried again. The card's state is kept on the firing, in
 `evaluation_details.slack_cards.<channel>`, under a 60-second lease, by the hosted service's own
-statements, so a restart in the middle of a life goes on with the same card. A firing whose row the
+statements, so a restart in the middle of a life goes on with the same card. After its 15 seconds, a
+send or click stops new reads, uploads, posts and replies, finishes an in-flight Slack message,
+restores the card's words after sharing a chart, saves state and deletes unused uploads, then returns
+the lease. A firing whose row the
 card can't read sends its Slack receivers nothing: their sends fail and are tried again. Each card
 send, and each failed edit between reminders, is logged as a plain send is (`alert delivered`,
 `alert not delivered`, with `card="send"` or `card="refresh"`). The card has no mute menu unless
