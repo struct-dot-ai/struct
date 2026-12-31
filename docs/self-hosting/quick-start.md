@@ -256,6 +256,11 @@ The server makes the HTTP requests, not your terminal. Its [network settings](se
 control which addresses it can reach. To save check headers or scrape sign-ins, configure
 `STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE` on the server first.
 
+`synthetic-monitors enable`, `disable` and `update` save the check before updating its
+alert. If the alert fails to save, scheduled requests can already be running or stopped.
+Use `synthetic-monitors get <id>` to check the schedule and `monitors get <alert-id>` to
+check the linked alert. Fix the alert error, then repeat the command.
+
 ## Next
 
 - Make a monitor fire and receive its alert: [Your first alert](first-alert.md).

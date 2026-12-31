@@ -255,6 +255,62 @@ test('a self-hosted check refuses a Cloud token and never forwards headers on a 
   assert.equal(obs.state.requests.length, 0);
 });
 
+test('self-hosted enable explains a saved check and failed alert without retrying', async (t) => {
+  const { run, api, address, token } = await profileFixture(t);
+  const args = [...address, 'synthetic-monitors', 'enable', 'sm-1'];
+  const check = { id: 'sm-1', name: 'Checkout', enabled: false, alertMonitorId: 'rule-1' };
+  const alert = { id: 'rule-1', enabled: false };
+  let available = false;
+  api.state.api = ({ method, path, body }) => {
+    if (method !== 'PATCH' || path !== '/api/synthetic-monitors/sm-1') return;
+    check.enabled = body.enabled;
+    if (!available) {
+      const detail = { code: 'monitor_check_unavailable', message: 'Nothing was changed.' };
+      return { status: 503, body: { detail } };
+    }
+    alert.enabled = check.enabled;
+    return { body: check };
+  };
+  assert.deepEqual([check.enabled, alert.enabled], [false, false]);
+  const { error } = await run(args, { env: token, code: 1 });
+  assert.equal(error.code, 'monitor_check_unavailable');
+  assert.match(error.message, /synthetic monitor is enabled.*could not save its alert.*same command again/);
+  assert.doesNotMatch(error.message, /nothing was changed/i);
+  assert.equal(api.state.requests.length, 1);
+  assert.deepEqual([check.enabled, alert.enabled], [true, false]);
+
+  available = true;
+  const retried = await run(args, { env: token });
+  assert.equal(api.state.requests.length, 2);
+  assert.deepEqual([retried.enabled, alert.enabled], [true, true]);
+});
+
+test('self-hosted changes report a save only for a confirmed alert refusal', async (t) => {
+  const { run, api, address, token } = await profileFixture(t);
+  const update = ['update', 'sm-1', '--interval', '5m'];
+  const disable = ['disable', 'sm-1'];
+  const enable = ['enable', 'sm-1'];
+  for (const [args, status, code, saved] of [
+    [update, 400, 'monitor_check_failed', /saved the synthetic monitor settings/],
+    [disable, 409, 'monitor_changed_during_check', /synthetic monitor is disabled/],
+    [enable, 409, 'synthetic_monitor_changed'],
+    [disable, 400, 'unsafe_synthetic_monitor_url'],
+    [update, 503, 'upstream_unavailable'],
+    [update, 503],
+    [enable, 503],
+    [disable, 403, 'monitor_check_unavailable'],
+  ]) {
+    const detail = code ? { code, message: 'Refused.' } : 'Refused.';
+    api.state.api = () => ({ status, body: { detail } });
+    const before = api.state.requests.length;
+    const { error } = await run([...address, 'synthetic-monitors', ...args], { env: token, code: 1 });
+    assert.equal(api.state.requests.length, before + 1);
+    assert.equal(error.code, code ?? 'server_error');
+    if (saved) assert.match(error.message, saved);
+    else assert.equal(error.message, 'Refused.');
+  }
+});
+
 test('self-hosted scrape add tests and saves with one key and never prints the sign-in', async (t) => {
   const { run, api, obs, address, token } = await profileFixture(t);
   const path = '/api/metric-scrape-endpoints';

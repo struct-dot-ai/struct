@@ -41,7 +41,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { resourceId } from '../cli/validation.js';
-import { selectedCommand } from '../config/target.js';
+import { selectedCommand, selection } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 import { readSecretFile, readStdin } from '../cli/secrets.js';
 import { ago } from './metric-pulling.js';
@@ -116,15 +116,46 @@ const OWN_REFUSALS = new Set([
   NOT_FOUND.code,
 ]);
 
+const ALERT_REFUSALS = new Map([
+  ['monitor_check_unavailable', 503],
+  ['monitor_check_failed', 400],
+  ['monitor_check_too_heavy', 400],
+  ['monitor_changed_during_check', 409],
+  ['invalid_condition', 400],
+  ['presentation_required', 400],
+]);
+
 /**
  * An update's error that came from its alert, with what that means said after it. The server
  * stores the synthetic monitor's own change and then brings its alert in step; when the alert
  * is refused it answers with the alert's own error, whose words ("nothing was changed") are true
  * of the alert only.
  */
-function fromItsAlert(error: unknown): ApiError | undefined {
+function fromItsAlert(error: unknown, enabled?: boolean | null): ApiError | undefined {
   if (!(error instanceof ApiError) || OWN_REFUSALS.has(error.code)) return undefined;
-  if (![400, 409, 429, 503].includes(error.status)) return undefined;
+  if (selection.mode === 'self-hosted') {
+    if (ALERT_REFUSALS.get(error.code) !== error.status) return undefined;
+    const saved =
+      enabled === true
+        ? 'The synthetic monitor is enabled. Scheduled requests can run.'
+        : enabled === false
+          ? 'The synthetic monitor is disabled. Scheduled requests have stopped.'
+          : 'Struct saved the synthetic monitor settings.';
+    const reason =
+      error.code === 'monitor_check_unavailable'
+        ? 'The alert check is unavailable. Try the same command again in a minute.'
+        : `Resolve the alert error, then run the same command again. Alert error: ${error.message}`;
+    return new ApiError(
+      error.code,
+      `${saved} Struct could not save its alert. ${reason}`,
+      error.status,
+      error.detail,
+      error.exitCode,
+      error.details,
+      error.retryAfterSeconds
+    );
+  }
+  if (enabled !== undefined || ![400, 409, 429, 503].includes(error.status)) return undefined;
   return new ApiError(
     error.code,
     `${error.message} That answer is from its alert: the synthetic monitor's own change is saved. ` +
@@ -527,31 +558,31 @@ export async function syntheticUpdateCommand(
       `Nothing to change: pass at least one option. See \`${selectedCommand()} synthetic-monitors update --help\`.`
     );
   }
+  const monitor = await patchSynthetic(monitorId, body);
+  result(monitor, `Updated synthetic monitor ${plainText(monitor.name)}.\n${monitorText(monitor)}`);
+}
+
+async function patchSynthetic(
+  monitorId: string,
+  body: SyntheticMonitorUpdate
+): Promise<SyntheticMonitor> {
   const credential = await resolveCredential();
-  let monitor: SyntheticMonitor;
   try {
-    monitor = await call(
+    return await call(
       (request) =>
         updateSyntheticMonitorSyntheticMonitorsMonitorIdPatch(monitorId, ...asJson(body, request)),
       credential,
       NOT_FOUND
     );
   } catch (error) {
-    throw fromItsAlert(error) ?? error;
+    throw fromItsAlert(error, body.enabled) ?? error;
   }
-  result(monitor, `Updated synthetic monitor ${plainText(monitor.name)}.\n${monitorText(monitor)}`);
 }
 
 /** `struct synthetic-monitors enable|disable <id>`. */
 export async function syntheticSetEnabledCommand(id: string, enabled: boolean): Promise<void> {
   const monitorId = resourceId(id, 'synthetic monitor');
-  const credential = await resolveCredential();
-  const monitor = await call(
-    (request) =>
-      updateSyntheticMonitorSyntheticMonitorsMonitorIdPatch(monitorId, { enabled }, request),
-    credential,
-    NOT_FOUND
-  );
+  const monitor = await patchSynthetic(monitorId, { enabled });
   result(
     monitor,
     enabled

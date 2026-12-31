@@ -25,7 +25,9 @@ Deleting and restoring require administrator access.`,
 shared with a scoped API key.`,
   syntheticAccess: `Use monitors:read to list and get checks, and
 monitors:write as well to clear notifications on an alert. Other actions require
-administrator access. Saving headers needs a server encryption key.`,
+administrator access. Saving headers needs a server encryption key.
+\`enable\` and \`disable\` change the schedule before updating the alert. If the alert
+fails to save, fix the alert error and run the same command again.`,
   groupsDescription:
     'Named sets of Slack channels, webhooks and PagerDuty receivers that Struct monitors send to',
   groupsHelp: `
