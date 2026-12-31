@@ -2,7 +2,7 @@
 //! only where the filter grammar places a variable ([`crate::parse::filter_variables`]).
 //!
 //! [`bind_query_variables`] answers as Python's does, in its order: the document checked as
-//! `QueryDoc.model_validate` checks it (its fields, [`crate::model_errors::query_doc_errors`], then
+//! `QueryDoc.model_validate` checks it (its fields, [`crate::model_errors::query_doc_errors_with`], then
 //! its own validator, `QueryDoc._shape`); the selections' select modes; then each query's filter.
 //! Every variable a filter names must have a selection, at a position its select mode fits
 //! (`field = $v` for one value, `field IN $v` and `hasAny(field, $v)` / `hasAll(field, $v)` for a
@@ -18,12 +18,13 @@ use crate::contract::{QueryDoc, Signal};
 use crate::errors::{Fail, Refusal};
 use crate::fields::{resolve, FieldKind};
 use crate::json::Json;
-use crate::model_errors::{query_doc_errors, ValidationIssue};
+use crate::model_errors::{query_doc_errors_with, ValidationIssue};
 use crate::parse::{
     filter_variables, omit_with_compaction, FilterVariable, Unparsed, VariablePosition, MAX_TEXT,
 };
 use crate::parser::Parser;
 use crate::pyfmt::float_repr;
+use crate::scope::Words;
 
 /// `MAX_FILTER_CHARS`: a filter's most characters, as sent and once its variables are written in.
 pub const MAX_FILTER_CHARS: usize = MAX_TEXT;
@@ -341,7 +342,18 @@ pub fn bind_query_variables(
     selections: &[Selection],
     parser: &dyn Parser,
 ) -> Result<Result<Json, BindError>, Fail> {
-    bind(document, selections, parser, None)
+    bind_query_variables_with(document, selections, parser, None)
+}
+
+/// [`bind_query_variables`] for a caller that looks up the deployment a range is anchored to, with
+/// `deployments` as [`crate::validate::validate_condition_with`] takes it.
+pub fn bind_query_variables_with(
+    document: &Json,
+    selections: &[Selection],
+    parser: &dyn Parser,
+    deployments: Option<&Words>,
+) -> Result<Result<Json, BindError>, Fail> {
+    bind(document, selections, parser, None, deployments)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -357,7 +369,7 @@ impl DefaultForm {
         defaults: &[Selection],
         parser: &dyn Parser,
     ) -> Result<Result<Json, BindError>, Fail> {
-        bind(document, defaults, parser, Some(self))
+        bind(document, defaults, parser, Some(self), None)
     }
 }
 
@@ -366,13 +378,14 @@ fn bind(
     selections: &[Selection],
     parser: &dyn Parser,
     form: Option<DefaultForm>,
+    deployments: Option<&Words>,
 ) -> Result<Result<Json, BindError>, Fail> {
     if document.as_object().is_none() {
         return Err(Fail::Refused(Refusal::invalid(
             "a query document is an object",
         )));
     }
-    let errors = query_doc_errors(document)?;
+    let errors = query_doc_errors_with(document, deployments)?;
     if !errors.is_empty() {
         return Ok(Err(BindError::Model(errors)));
     }

@@ -3209,6 +3209,16 @@ fn range(v: &Json, path: &str) -> Result<Range, DocumentError> {
     Ok(r)
 }
 
+/// `contract.DEPLOYMENT_ID_PATTERN`, matched whole: a UUID's hex digits in any letter case.
+pub(crate) fn is_deployment_id(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == DEPLOYMENT_ID_LEN
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 fn deployment_ref(v: &Json, path: &str) -> Result<DeploymentRef, DocumentError> {
     let f = Fields::new(v, path, &["id", "repository", "environment", "nth"])?;
     let strict = |key: &str| -> Result<Option<String>, DocumentError> {
@@ -3226,15 +3236,7 @@ fn deployment_ref(v: &Json, path: &str) -> Result<DeploymentRef, DocumentError> 
     };
     let id = strict("id")?;
     if let Some(id) = &id {
-        let ok = id.len() == DEPLOYMENT_ID_LEN
-            && id.bytes().enumerate().all(|(i, b)| {
-                if [8, 13, 18, 23].contains(&i) {
-                    b == b'-'
-                } else {
-                    b.is_ascii_hexdigit()
-                }
-            });
-        if !ok {
+        if !is_deployment_id(id) {
             return err(
                 &f.path("id"),
                 "a deployment id is a UUID (8-4-4-4-12 hex digits)",
@@ -3310,7 +3312,7 @@ fn deployment_ref(v: &Json, path: &str) -> Result<DeploymentRef, DocumentError> 
             "write {\"id\": \"<an id from list_deployments>\"} or {\"repository\": \"acme/checkout\", \"environment\": \"production\"} (add \"nth\": 2 for the one before the latest)",
         )));
     };
-    if environment != environment.trim() {
+    if environment != pyfmt::strip(environment) {
         let shown: String = environment.chars().take(40).collect();
         return Err(model(ConditionError::at(
             "range.deployment.environment",

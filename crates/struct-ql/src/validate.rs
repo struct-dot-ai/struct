@@ -26,6 +26,7 @@ use crate::parse::{
 };
 use crate::parser::{call, Parser};
 use crate::pyfmt::{parse_float, str_repr};
+use crate::scope::Words;
 
 /// `contract.NAMED_SETS`.
 const NAMED_SETS: [&str; 1] = ["deprecated_models"];
@@ -1116,6 +1117,7 @@ pub(crate) fn query_doc_shape(
 fn read_document(
     surface: &Json,
     parser: &dyn Parser,
+    deployments: Option<&Words>,
 ) -> Result<Result<Document, Vec<String>>, Fail> {
     let kind = match surface.get("kind") {
         None => {
@@ -1130,7 +1132,7 @@ fn read_document(
     match kind {
         Json::Str(k) if k == "query" => {
             // Pydantic's checks of the fields, as the hosted API words their refusals.
-            let issues = crate::model_errors::query_document_issues(surface)?;
+            let issues = crate::model_errors::query_document_issues_with(surface, deployments)?;
             if !issues.is_empty() {
                 return Ok(Err(issues));
             }
@@ -1761,11 +1763,23 @@ fn trace_operator_problems(
 ///
 /// Refused where this port can't answer as Python does: a document the models refuse in a way it
 /// can't word as Pydantic does ([`read_document`]), a trace operator [`parse_trace_operator`] gives
-/// no answer for, and a parse the parser has no tree for.
+/// no answer for, a parse the parser has no tree for, and a range anchored to a deployment.
 pub fn validate_condition(
     surface: &Json,
     catalog: Option<&dyn Catalog>,
     parser: &dyn Parser,
+) -> Result<Validation, Fail> {
+    validate_condition_with(surface, catalog, parser, None)
+}
+
+/// [`validate_condition`] for a caller that looks up the deployment a range is anchored to
+/// ([`crate::results::QueryOptions::deployments`]): the range is checked as any other form is, and
+/// `deployments` is what texts call the one whose deployments it finds. `None` where it looks none up.
+pub fn validate_condition_with(
+    surface: &Json,
+    catalog: Option<&dyn Catalog>,
+    parser: &dyn Parser,
+    deployments: Option<&Words>,
 ) -> Result<Validation, Fail> {
     if surface.as_object().is_none() {
         return Ok(Validation::refused(vec![issue(
@@ -1781,7 +1795,7 @@ pub fn validate_condition(
             "if the request can't be expressed, don't submit a document: say what is missing instead",
         )]));
     }
-    let doc = match read_document(surface, parser)? {
+    let doc = match read_document(surface, parser, deployments)? {
         Ok(doc) => doc,
         Err(errors) => return Ok(Validation::refused(errors)),
     };
@@ -2307,8 +2321,17 @@ fn distribution_metric_problems(d: &QueryDoc, catalog: Option<&dyn Catalog>) -> 
 /// question, so a caller that checks exactly these names checks every name a full catalog would.
 /// Empty for a document of standard fields only, or one whose model checks fail.
 pub fn catalog_lookups(surface: &Json, parser: &dyn Parser) -> Result<BTreeSet<NameLookup>, Fail> {
+    catalog_lookups_with(surface, parser, None)
+}
+
+/// [`catalog_lookups`]: every name [`validate_condition_with`] asks a catalog about.
+pub fn catalog_lookups_with(
+    surface: &Json,
+    parser: &dyn Parser,
+    deployments: Option<&Words>,
+) -> Result<BTreeSet<NameLookup>, Fail> {
     let recorder = Recorder::new();
-    validate_condition(surface, Some(&recorder), parser)?;
+    validate_condition_with(surface, Some(&recorder), parser, deployments)?;
     let asked = recorder.asked.borrow().clone();
     Ok(asked)
 }

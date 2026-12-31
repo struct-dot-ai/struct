@@ -16,7 +16,7 @@
 //! an integer past 128 bits, nesting past 128 levels) is refused as unsupported, never taken for an
 //! unreadable token.
 
-use crate::contract::{QueryDoc, DEPLOYMENT_ID_LEN};
+use crate::contract::{is_deployment_id, QueryDoc};
 use crate::errors::{ConditionError, Fail, Refusal};
 use crate::json::{object, Json, ParseFailure};
 use crate::pyfmt::str_repr;
@@ -495,16 +495,6 @@ fn utf32(bytes: &[u8], big_endian: bool) -> Result<String, Unread> {
         out.push(char::from_u32(word).ok_or(Unread::Unreadable)?);
     }
     Ok(out)
-}
-
-/// `contract.DEPLOYMENT_ID_PATTERN`, matched whole: a UUID's hex digits in any letter case.
-fn is_deployment_id(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == DEPLOYMENT_ID_LEN
-        && bytes.iter().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => *b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
 }
 
 // --------------------------------------------------------------------------- token times
