@@ -215,6 +215,46 @@ Verified by: [windows.rs](../../crates/struct-ql/src/windows.rs)
 Verified by: [wide_typed_spans_clickhouse.rs](../../crates/struct-api/tests/wide_typed_spans_clickhouse.rs)
 Verified by: [window_caps_clickhouse.rs](../../crates/struct-api/tests/window_caps_clickhouse.rs)
 
+## STORE-READ-7 — Count every matching trace or fail the read
+
+A distribution that counts traces (`"count": "traces"`) measures each trace a filter matches from
+every span the trace has in the range. The filter chooses traces, never the spans that count. An
+Observation span whose resource row or whose update isn't stored can't match a filter on them, but
+its trace still lasts until it ends. There is one exception, with or without a filter: where an
+update can rename a span, a span whose updates aren't all stored is left out.
+
+ClickHouse can't spill a set of trace IDs to disk. Without a filter the statement holds none. With one
+it holds at most 500,000. Past that ClickHouse stops it with error 191, and a second statement groups
+every trace in the range and keeps those with a matching span. It reads Observation spans twice when
+the filter needs a catalog table or a span's updates, or when an update can rename a span. Any other
+error is the answer, with no second statement, except error 395 below.
+
+Both statements spill their grouping to disk from 200 MB, in blocks of 64 KiB, and run on two
+threads, so that a small server keeps CPU time for its other reads. They group by a nullable key,
+because ClickHouse 26.8 groups other keys in a new way (`enable_adaptive_aggregator`) that is slower
+here once it spills. Older versions refuse that setting's name, so the statements don't send it.
+
+A setting the reader fixes replaces the statement's own. The statement's limit on the set must not
+become a partial count that way. With `set_overflow_mode = 'break'` fixed, a set would stop there
+without an error, so the first statement refuses to run (error 395) and the second one answers. The
+statements send no limit on groups and no `group_by_overflow_mode`, so a reader's own
+`max_rows_to_group_by` fails the read, as it does for other reads. A reader that also sets a mode
+that drops groups gets partial counts, here as in other reads.
+
+Tested with synthetic spans on ClickHouse with 2 CPUs and 8 GB, each statement of up to 3 million
+traces in 10.5 million spans stayed below 300 MB of its 500 MB limit. More than that wasn't tried.
+No update in that data could rename a span. Where one can, the statement first merges the updates of
+every span in the range. With an update on every third span, filters that match every trace ran out of
+memory on ClickHouse 26.8.
+
+See `a_filter_chooses_traces_and_never_changes_their_durations`,
+`millions_of_traces_are_counted_exactly_within_the_memory_limit`,
+`a_filter_that_matches_more_finds_its_traces_in_the_grouping` and
+`any_other_failure_is_the_answer`.
+
+Verified by: [trace_distribution_clickhouse.rs](../../crates/struct-api/tests/trace_distribution_clickhouse.rs)
+Verified by: [trace_distribution.rs](../../crates/struct-ql/tests/trace_distribution.rs)
+
 ## STORE-READ-5 — Read every field of a typed record, up to 121
 
 A typed row holds an encoding's first eight fields in the numbered slots, with their states in

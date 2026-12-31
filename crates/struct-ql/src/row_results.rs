@@ -301,8 +301,13 @@ fn trace_sources<'a>(
         "SELECT {SUMMARY_COLUMNS} FROM traces WHERE {}",
         span_where(params, &span, "Timestamp", None).join(" AND ")
     );
-    let typed = match runner.observations.as_deref() {
-        Some(catalog) if !catalog.of(Signal::Traces).is_empty() => Some(TypedRead::new(
+    Ok((ids, raw, all_typed_spans(runner, span)?))
+}
+
+/// `results._all_typed_spans`: every encoding's typed spans in `span`; None without span encodings.
+fn all_typed_spans(runner: &Runner, span: Span) -> Result<Option<TypedRead<'_>>, Fail> {
+    match runner.observations.as_deref() {
+        Some(catalog) if !catalog.of(Signal::Traces).is_empty() => Ok(Some(TypedRead::new(
             Signal::Traces,
             catalog,
             Some(span),
@@ -312,10 +317,9 @@ fn trace_sources<'a>(
             &[],
             Vec::new(),
             None,
-        )?),
-        _ => None,
-    };
-    Ok((ids, raw, typed))
+        )?)),
+        _ => Ok(None),
+    }
 }
 
 /// `results._matched_trace_spans`: every span in `span` of each trace with a span that matches `q`
@@ -329,15 +333,90 @@ pub(crate) fn matched_trace_spans(
     let (ids, raw, typed) = trace_sources(runner, q, span, params)?;
     let mut spans = vec![format!("{raw} AND TraceId IN ({ids})")];
     if let Some(typed) = typed {
-        spans.push(typed.bind(
-            &format!(
-                "SELECT {SUMMARY_COLUMNS} FROM {} WHERE TraceId IN ({ids})",
-                TypedRead::RELATION
-            ),
-            params,
-        )?);
+        spans.push(format!(
+            "{} WHERE TraceId IN ({ids})",
+            every_typed_span(&typed, "", params)?
+        ));
     }
     Ok(spans.join(" UNION ALL "))
+}
+
+/// The summary columns, then `more`, of every span of `typed`. It is bound on its own: a filter in
+/// the same text would join the catalogs the filter reads, which leaves out a span whose row there
+/// is missing. The columns include the span's name, so where an update can rename a span, one whose
+/// updates aren't all stored is left out even so.
+fn every_typed_span(typed: &TypedRead, more: &str, params: &Params) -> Result<String, Fail> {
+    typed.bind(
+        &format!(
+            "SELECT {SUMMARY_COLUMNS}{more} FROM {}",
+            TypedRead::RELATION
+        ),
+        params,
+    )
+}
+
+/// `results._MATCHED`: the traces of [`every_trace_span`] with a span that matches the filter.
+pub(crate) const MATCHED: &str = " HAVING max(hit) = 1 AND min(ts) < 9223372036854775807";
+
+/// `results._every_trace_span`: the spans of both sources in `span`; for a query with a filter,
+/// each with `hit`: 1 where `q` matches the span, else 0. A typed filter that reads a catalog or a
+/// span's updates only sees the spans that have theirs, and where an update can rename a span the
+/// spans leave out one that lacks its updates, which can still match. Then the filter is read apart
+/// from the spans: a row of `hit` 1 for each match, with times that change no trace's.
+pub(crate) fn every_trace_span(
+    runner: &Runner,
+    q: &Query,
+    span: Span,
+    params: &Params,
+) -> Result<String, Fail> {
+    let typed = all_typed_spans(runner, span)?;
+    runner.with_request(q, span, |request| {
+        let matches = |side: Option<&TypedRead>, params: &Params| -> Result<String, Fail> {
+            Ok(source_where(request, params, side, false)?.join(" AND "))
+        };
+        let hit = |side: Option<&TypedRead>| -> Result<String, Fail> {
+            match q.filter {
+                Some(_) => Ok(format!(", if({}, 1, 0) AS hit", matches(side, params)?)),
+                None => Ok(String::new()),
+            }
+        };
+        let mut spans = format!(
+            "SELECT {SUMMARY_COLUMNS}{} FROM traces WHERE {}",
+            hit(None)?,
+            span_where(params, &span, "Timestamp", None).join(" AND ")
+        );
+        let Some(typed) = &typed else {
+            return Ok(spans);
+        };
+        // where the filter requires a name that no encoding has, none of the typed spans match
+        let (mut of_typed, mut apart) = (", 0 AS hit".to_string(), String::new());
+        if let Some(matching) = observation_side(request, params, None)? {
+            let unsent = Params::new();
+            let asked = matches(Some(&matching), &unsent)?;
+            matching.bind(&asked, &unsent)?;
+            let leaves_out = matching.merges(&asked)
+                || typed.merges(SUMMARY_COLUMNS)
+                || !matching.catalogs_joined().is_empty();
+            if q.filter.is_some() && leaves_out {
+                let sql = format!(
+                    " UNION ALL SELECT TraceId AS trace, toInt64({}) AS ts, toInt64({}) AS finish, \
+                     0 AS root, '' AS name, '' AS service, 0 AS failed, 1 AS hit FROM {} WHERE {}",
+                    i64::MAX,
+                    i64::MIN,
+                    TypedRead::RELATION,
+                    matches(Some(&matching), params)?
+                );
+                apart = matching.bind(&sql, params)?;
+            } else {
+                of_typed = hit(Some(typed))?;
+            }
+        }
+        spans.push_str(&format!(
+            " UNION ALL {}{apart}",
+            every_typed_span(typed, &of_typed, params)?
+        ));
+        Ok(spans)
+    })
 }
 
 /// Python's `n / d` of two integers: the `f64` nearest the exact quotient (half to even), for a
