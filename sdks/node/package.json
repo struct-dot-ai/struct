@@ -117,6 +117,7 @@
     "test:parity": "node scripts/parity/run.mjs",
     "test:openai-v5": "vitest run -c vitest.openai-v5.config.ts",
     "test:vendors": "npm run install:vendors && vitest run -c vitest.vendors.config.ts",
+    "test:next": "npm ci --prefix test/fixtures/next-versions --ignore-scripts && vitest run -c vitest.next.config.ts",
     "install:compat": "npm ci --prefix test/fixtures/openai-v5 --ignore-scripts && npm ci --prefix test/fixtures/otel-v3 --ignore-scripts",
     "install:vendors": "npm ci --prefix test/fixtures/otel-vendors --ignore-scripts --omit=optional && npm ci --prefix test/fixtures/dd-trace-6.26.0 --ignore-scripts --omit=optional && npm ci --prefix test/fixtures/dd-trace-6.27.0 --ignore-scripts --omit=optional",
     "install:deps": "npm run install:compat"

@@ -53,6 +53,8 @@ export interface StructGlobalState {
   flushables?: Map<unknown, unknown>;
   requestFlush?: boolean;
   requestFlushScheduled?: WeakSet<object>;
+  /** `http.Server`'s own `close()`, once Struct has wrapped it. */
+  serverClose?: import("node:http").Server["close"];
   contentCaptureNoticeLogged?: boolean;
   contextStorage?: unknown;
   register?: { active: boolean; esmHook: boolean };
