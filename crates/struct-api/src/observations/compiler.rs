@@ -314,6 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn compiles_and_prepares_every_rust_capture_limits_definition() {
+        let example = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/sil/examples/compiler-only/rust-capture-limits.json"
+        ));
+        let compiled = compile(example).expect("the Rust example compiles");
+        assert_eq!(compiled.observations.len(), 5);
+        for observation in &compiled.observations {
+            let version = &observation.versions[0];
+            let prepared = prepare(&version.artifact_json).expect("a Rust artifact prepares");
+            assert!(prepared.is_rust, "{}", observation.id);
+            assert!(prepared.go.is_none() && prepared.ruby_gem_sha256.is_none());
+        }
+    }
+
+    #[test]
     fn a_refused_document_has_diagnostics_with_stages() {
         let CompileError::Refused(problems) = compile(b"{\"version\": ").unwrap_err() else {
             panic!("refused")

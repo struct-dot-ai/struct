@@ -1,0 +1,173 @@
+{
+  "version": "0.1.0",
+  "runtime": "rust",
+  "observations": [
+    {
+      "id": "acme.backoff.limit",
+      "description": "Read the scheduler's configured limit and the job's team when a retry is scheduled.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "cargo_target": "lib:acme_jobs",
+              "module": "acme_jobs::retry::Scheduler",
+              "symbol": "schedule"
+            },
+            "at": { "event": "enter" },
+            "capture": {
+              "limit": { "read": "args['self'].config.limit", "type": "int" },
+              "team": { "read": "args['job'].owner.team.name", "type": "string" },
+              "dry_run": { "read": "args['dry_run']", "type": "bool" }
+            },
+            "when": { "eq": [{ "field": "dry_run" }, false] },
+            "emit": {
+              "event": {
+                "name": "acme.retry.limit_read",
+                "requires": ["limit"],
+                "attributes": {
+                  "retry.limit": { "field": "limit" },
+                  "job.team": { "field": "team" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "acme.backoff.decision",
+      "description": "Record which backoff the scheduler chose and how long it waits.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "cargo_target": "lib:acme_jobs",
+              "module": "acme_jobs::retry::Scheduler",
+              "symbol": "choose_backoff"
+            },
+            "at": { "event": "return" },
+            "capture": {
+              "choice": { "read": "result", "type": "string" }
+            },
+            "emit": {
+              "event": {
+                "name": "acme.retry.backoff_chosen",
+                "attributes": { "retry.backoff": { "field": "choice" } }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "acme.backoff.attempt",
+      "description": "Time each retry attempt from entry to return or panic.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "cargo_target": "lib:acme_jobs",
+              "module": "acme_jobs::retry",
+              "symbol": "run_attempt"
+            },
+            "start": {
+              "at": { "event": "enter" },
+              "capture": {
+                "attempt": { "read": "args['attempt'].number", "type": "int" }
+              }
+            },
+            "end": { "events": ["return", "unwind"] },
+            "on": [
+              {
+                "at": { "event": "return" },
+                "capture": {
+                  "took": { "read": "duration_s", "type": "float" },
+                  "ok": { "read": "result.ok", "type": "bool" }
+                },
+                "emit": {
+                  "event": {
+                    "name": "acme.retry.attempt_finished",
+                    "attributes": {
+                      "retry.attempt": { "field": "attempt" },
+                      "retry.ok": { "field": "ok" }
+                    }
+                  },
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "acme.retry.attempt_duration",
+                      "value": { "field": "took" },
+                      "unit": "s"
+                    }
+                  ]
+                }
+              },
+              {
+                "at": { "event": "unwind" },
+                "capture": {
+                  "took": { "read": "duration_s", "type": "float" }
+                },
+                "emit": {
+                  "event": {
+                    "name": "acme.retry.attempt_panicked",
+                    "attributes": {
+                      "retry.attempt": { "field": "attempt" },
+                      "retry.duration_s": { "field": "took" }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "acme.backoff.exhausted",
+      "description": "Record when the scheduler gives up: the returned Backoff enum arrives as its variant name.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "cargo_target": "lib:acme_jobs",
+              "module": "acme_jobs::retry::Scheduler",
+              "symbol": "choose_backoff"
+            },
+            "at": { "event": "return" },
+            "capture": {
+              "choice": { "read": "result", "type": "string" }
+            },
+            "when": { "eq": [{ "field": "choice" }, "Exhausted"] },
+            "emit": {
+              "event": {
+                "name": "acme.retry.exhausted",
+                "attributes": { "retry.backoff": { "field": "choice" } }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "acme.backoff.unlimited",
+      "description": "Record a retry scheduled without a limit: an Option holding None arrives as null.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "cargo_target": "lib:acme_jobs",
+              "module": "acme_jobs::retry::Scheduler",
+              "symbol": "schedule"
+            },
+            "at": { "event": "enter" },
+            "capture": {
+              "limit": { "read": "args['self'].config.limit", "type": "int" }
+            },
+            "when": { "is_null": { "field": "limit" } },
+            "emit": { "event": { "name": "acme.retry.unlimited" } }
+          }
+        }
+      ]
+    }
+  ]
+}
