@@ -12389,6 +12389,17 @@
               }
             ]
           },
+          "expectedUpdatedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "forSeconds": {
             "anyOf": [
               {
@@ -21363,6 +21374,21 @@
         ],
         "type": "object"
       },
+      "UnsilenceMonitorResponse": {
+        "properties": {
+          "ended": {
+            "type": "boolean"
+          },
+          "unsilenced": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ended"
+        ],
+        "type": "object"
+      },
       "UpdateAgentConfigurationRequest": {
         "properties": {
           "githubRepositoryName": {
@@ -28999,7 +29025,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/UnsilenceMonitorResponse"
+                }
               }
             },
             "description": "HTTP 200"
