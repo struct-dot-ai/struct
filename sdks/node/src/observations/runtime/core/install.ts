@@ -1,5 +1,5 @@
 import { getObservationsState } from '../../../global-state.js';
-import { byteLength, defineValue, hasOwn, ownData, safe, saved, startTimer } from '../primordials.js';
+import { byteLength, defineValue, hasOwn, onNextPass, ownData, safe, saved } from '../primordials.js';
 
 export const SUPERSEDED = 'install_superseded';
 export const INFLATE_BUSY = 'inflate_busy';
@@ -40,10 +40,7 @@ export async function inTurns<T>(steps: Generator<void, T, void>, current: () =>
     const step = saved.apply(saved.generatorNext, steps, []) as IteratorResult<void, T>;
     if (step.done) return step.value;
     if (saved.hrtimeBigint() < deadline) continue;
-    await safe(new saved.SafePromise<void>((resolve) => {
-      if (saved.immediateUnref === undefined) startTimer(resolve, 0, { unref: true });
-      else saved.apply(saved.immediateUnref, saved.setImmediate(resolve), []);
-    }));
+    await safe(new saved.SafePromise<void>(onNextPass));
     deadline = saved.hrtimeBigint() + 2_000_000n;
   }
   return SUPERSEDED;

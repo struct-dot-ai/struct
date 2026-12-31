@@ -17,8 +17,10 @@ import { Health } from '../health.js';
 import { type ClockSample, type Deadline, type Overlay, Ready, sample } from './temporary.js';
 import { finishSteps, inTurns, inflate, MAX_DECODED_BYTES, resolveScopeId, SUPERSEDED } from './install.js';
 import {
+  type BatchContents,
   type BatchRecord,
   type Contribution,
+  type Drained,
   type Entry,
   type Header,
   type ResourceValue,
@@ -35,7 +37,9 @@ import {
   SharedSpanIds,
   SpanRecord,
   type RefusalCounter,
+  addOwners,
   encodeBatch,
+  MAX_RECORDS,
   SEED_BYTES,
   SPAN_RANDOM_BYTES,
   SAMPLED,
@@ -78,8 +82,10 @@ export const TERMINAL_ID_MAX = TERMINAL_TIMED - 1;
 /** Paired invocations between their start and end, as the CPython lifecycle bounds them. */
 export const MAX_INVOCATIONS = 1000;
 const MAX_START_STORAGE = 4 << 20;
-/** The record queue's bound, in estimated retained record bytes. */
-const QUEUE_BYTES = 4 << 20;
+/** The record queue's bound, in estimated retained record bytes: all that one unbroken loop of captured calls can keep. */
+const QUEUE_BYTES = 8 << 20;
+/** Waiting bytes worth a batch however few the records: more than one batch holds. */
+const BATCH_READY_BYTES = 2 << 20;
 /** Drained slots a nonempty record queue may leave behind before it moves its records to the front. */
 const QUEUE_COMPACT = 4096;
 /** Metric points collect every minute, as on CPython. */
@@ -234,6 +240,10 @@ interface Series {
 
 interface Instrument {
   entry: Entry;
+  /** How many metrics each Observation records into it. One that stops stays, at 0, until what it recorded is collected. */
+  shares: Record<string, number>;
+  /** Whether a call of a stopped Observation recorded into it since the last collection. */
+  late: boolean;
   kind: number;
   name: string;
   unit: string;
@@ -387,6 +397,7 @@ interface FundedCut {
 interface FrozenCut {
   credit: CutCredit;
   frames: PointRecord[][];
+  contents: BatchContents[];
   sequence: number;
   next: number;
 }
@@ -632,6 +643,12 @@ export class Core {
   private queueHead = 0;
   private queueTail = 0;
   private queueBytes = 0;
+  /** Called when a record leaves enough waiting for a batch of its own; the runtime sends it soon after. */
+  onBatchReady: (() => void) | undefined;
+  /** What the last batch drained carries. */
+  contents: BatchContents | undefined;
+  /** Whose records were lost since `takeLosses` last asked, by reason. */
+  private losses = { __proto__: null } as unknown as Record<string, SavedSet<string> | undefined>;
   private instruments: Record<string, Instrument | undefined> = { __proto__: null } as unknown as Record<string, Instrument | undefined>;
   private instrumentCount = 0;
   private readonly retiredInstruments = { __proto__: null } as unknown as Record<string, Instrument | undefined>;
@@ -647,6 +664,10 @@ export class Core {
   private intervalStart = 0;
   private points: PointRecord[] = [];
   private pointsHead = 0;
+  /** Metric intervals collected, the last one a flush asked for, and the events admitted by the last collection. */
+  intervals = 0;
+  wanted = 0;
+  private collected = 0;
   private sequence = 0;
   private selections: CoreSelection[] = [];
   private refusedCounts: Record<string, number> = { __proto__: null } as unknown as Record<string, number>;
@@ -1426,6 +1447,8 @@ export class Core {
           if (kept === undefined) late[action.key] = { key, instrument, series, ordinary: false };
         }
         this.addMeasurement(instrument, series, action, amount, at);
+        instrument.late = true;
+        this.share(instrument, 0, action.entry);
         this.ran++;
         used = true;
       }
@@ -1585,18 +1608,68 @@ export class Core {
 
   private offer(record: EventRecord | SpanRecord, bytes: number): void {
     if (this.queueBytes + bytes > QUEUE_BYTES) {
-      const id = record instanceof SpanRecord ? record.contributions[0].entry.id : record.entry.id;
-      this.refuseFor(id, hexOf32(id), 'queue_full');
+      this.lose(entryOf(record), 'queue_full', 1);
       return;
     }
     this.queue[this.queueTail] = record;
     this.queueCharges[this.queueTail++] = bytes;
     this.queueBytes += bytes;
     this.admitted++;
+    if (this.batchReady(false)) this.onBatchReady?.();
   }
 
-  private refuse(cause: string): void {
-    this.refusedCounts[cause] = (this.refusedCounts[cause] ?? 0) + 1;
+  /** Events, spans and metric points waiting for a batch. */
+  get waiting(): number {
+    return this.queueTail - this.queueHead + this.points.length - this.pointsHead;
+  }
+
+  get drained(): Drained {
+    return { events: this.admitted - (this.queueTail - this.queueHead), intervals: this.intervals - (this.pointsHead < this.points.length ? 1 : 0) };
+  }
+
+  /** For a flush: asks for the current metric interval, and tells by what was `drained` before a batch whether it holds that, or anything from before now. */
+  mark(): (drained: Drained) => boolean {
+    const events = this.admitted, wanted = (this.wanted = this.intervals + 1);
+    return (drained) => drained.events < events || drained.intervals < wanted;
+  }
+
+  /**
+   * Whether enough waits for a batch of its own: a usual one, or a full one while the sender is
+   * `behind`. Metric points never wait for more: the next interval isn't collected until they go.
+   */
+  batchReady(behind: boolean): boolean {
+    return this.pointsHead < this.points.length ||
+      this.queueTail - this.queueHead >= (behind ? MAX_RECORDS : this.batchRecords) || this.queueBytes >= BATCH_READY_BYTES;
+  }
+
+  private refuse(cause: string, count = 1): void {
+    this.refusedCounts[cause] = (this.refusedCounts[cause] ?? 0) + count;
+  }
+
+  /** Counts captured records that will never arrive, and keeps whose they were for `takeLosses`. */
+  private lose(entry: Entry, reason: string, count: number): void {
+    this.refuse(reason, count);
+    this.countDefinition(entry.id, hexOf32(entry.id), reason, count);
+    addOwners(this.losses[reason] ??= new SavedSet<string>(), entry);
+  }
+
+  /** `lose` for every record of a batch. */
+  loseBatch({ records }: BatchContents, reason: string): void {
+    for (let i = 0; i < records.length; i++) this.lose(records[i].entry, reason, records[i].count);
+  }
+
+  /** The Observations that lost records since the last call, by reason. */
+  takeLosses(): Record<string, SavedSet<string> | undefined> {
+    const losses = this.losses;
+    this.losses = { __proto__: null } as unknown as typeof losses;
+    return losses;
+  }
+
+  /** Adds each Observation with something still here, the current metric interval included. */
+  addUnsent(owners: SavedSet<string>): void {
+    this.collect(now());
+    for (let i = this.queueHead; i < this.queueTail; i++) addOwners(owners, entryOf(this.queue[i]!));
+    for (let i = this.pointsHead; i < this.points.length; i++) addOwners(owners, this.points[i].entry);
   }
 
   /** A definition's refusal: in the reason's total and in its own diagnostic. */
@@ -1661,12 +1734,14 @@ export class Core {
     return rotated;
   }
 
-  /** The controller's tick: collects the metric interval every minute (now, with `force`). True when points wait. */
+  /** The controller's tick: collects the metric interval every minute (now, with `force`), and when a flush asked for it. Points go before
+   * events, so a flush's wait until all that waited at the last collection has gone: they hold up no earlier flush. True when points wait. */
   tick(force: boolean, at = now()): boolean {
     if (this.openSpans !== 0) this.clearCutPairs(at, true);
-    if (force || at - this.intervalStart >= COLLECTION_INTERVAL_NS) {
-      if (this.pointsHead < this.points.length) this.refuse('metric_collection_skipped');
-      else this.collect(at);
+    const due = force || at - this.intervalStart >= COLLECTION_INTERVAL_NS;
+    if (due || (this.wanted > this.intervals && this.drained.events >= this.collected)) {
+      if (this.pointsHead === this.points.length) this.collect(at);
+      else if (due) this.refuse('metric_collection_skipped');
     }
     if (this.retry.length > 0) this.registerMetrics();
     return this.pointsHead < this.points.length || this.frozenCut !== undefined;
@@ -1677,7 +1752,9 @@ export class Core {
    * instrument; a series idle for `IDLE_INTERVALS` collections is forgotten (`series_evicted`).
    */
   private collect(at: number): void {
-    const paid = this.paidCut;
+    const paid = this.paidCut, before = this.drained;
+    this.intervals = before.intervals + 1;
+    this.collected = this.admitted;
     const keys = saved.keys(this.instruments);
     for (let k = 0; k < keys.length; k++) {
       const instrument = this.instruments[keys[k]] as Instrument;
@@ -1727,18 +1804,24 @@ export class Core {
         if (instrument?.retiredOwners === 0) this.forgetRetired(key);
       }
       this.paidCut = undefined;
-      const frames: PointRecord[][] = [], indices: number[] = [];
+      const frames: PointRecord[][] = [], indices: number[] = [], contents: BatchContents[] = [];
       for (let i = 0; i < paid.plan.frames.length; i++) {
         const { points } = paid.plan.frames[i];
         if (points.length === 0) continue;
         append(frames, points);
         append(indices, i);
+        append(contents, contentsOf(points, points.length, before));
       }
-      this.cutDelivery?.publishCut(paid.credit, indices);
+      this.cutDelivery?.publishCut(paid.credit, indices, contents);
       if (frames.length > 0) {
-        this.frozenCut = { credit: paid.credit, frames, sequence: this.sequence, next: 0 };
+        this.frozenCut = { credit: paid.credit, frames, contents, sequence: this.sequence, next: 0 };
         this.sequence += frames.length;
       }
+    }
+    const kept = { ...this.instruments, ...this.retiredInstruments }, all = saved.keys(kept);
+    for (let k = 0; k < all.length; k++) {
+      kept[all[k]]!.late = false;
+      this.share(kept[all[k]]!);
     }
     this.intervalStart = at;
   }
@@ -1841,7 +1924,7 @@ export class Core {
         }
       }
     } finally {
-      if (body === null) this.refuse('encode_failed');
+      if (body === null) this.loseBatch(cut.contents[cut.next], 'encode_failed');
       delivery.offerCut(cut.credit, body);
       points.length = 0;
       if (++cut.next === cut.frames.length) this.frozenCut = undefined;
@@ -1849,8 +1932,8 @@ export class Core {
     return true;
   }
 
-  /** The next uncompressed batch: metric points first, then events and spans in order; or null. */
-  drain(): Uint8Array | null {
+  /** The next uncompressed batch, and its `contents`: metric points first, then up to `limit` events and spans in order; or null. */
+  drain(limit = this.batchRecords): Uint8Array | null {
     const header = this.header;
     if (header === undefined) return null;
     if (this.pointsHead < this.points.length) {
@@ -1863,12 +1946,16 @@ export class Core {
       const reasons = this.reasons();
       const batch = encodeBatch(header, this.sequence, seed, this.wallBase, records, take, { reasons, counters: this.trailerCounters(reasons) });
       if (batch === null) return null;
+      this.contents = contentsOf(records, batch.taken, this.drained);
       this.pointsHead += batch.taken;
       if (this.pointsHead === this.points.length) {
         this.points = [];
         this.pointsHead = 0;
       }
-      if (saved.apply(saved.typedArrayLength, batch.bytes, []) === 0) return this.drain();
+      if (saved.apply(saved.typedArrayLength, batch.bytes, []) === 0) {
+        this.loseBatch(this.contents, 'encode_failed');
+        return this.drain(limit);
+      }
       this.counterCursor += batch.carried;
       this.sequence++;
       this.batches++;
@@ -1876,7 +1963,7 @@ export class Core {
     }
     const waiting = this.queueTail - this.queueHead;
     if (waiting === 0) return null;
-    const take = waiting < this.batchRecords ? waiting : this.batchRecords;
+    const take = waiting < limit ? waiting : limit;
     const records: BatchRecord[] = [];
     let spans = 0;
     let shared: SavedSet<SharedSpanIds> | null = null;
@@ -1896,6 +1983,7 @@ export class Core {
     const reasons = this.reasons();
     const batch = encodeBatch(header, this.sequence, random, this.wallBase, records, take, { reasons, counters: this.trailerCounters(reasons) });
     if (batch === null) return null;
+    this.contents = contentsOf(records, batch.taken, this.drained);
     for (let i = 0; i < batch.taken; i++) {
       this.queueBytes -= this.queueCharges[this.queueHead]!;
       this.queue[this.queueHead] = undefined;
@@ -1915,8 +2003,8 @@ export class Core {
       this.queueTail = left;
     }
     if (saved.apply(saved.typedArrayLength, batch.bytes, []) === 0) {
-      this.refuse('encode_failed');
-      return this.drain();
+      this.loseBatch(this.contents, 'encode_failed');
+      return this.drain(limit);
     }
     this.counterCursor += batch.carried;
     this.sequence++;
@@ -2355,8 +2443,8 @@ export class Core {
       const id = hexBytes(encoding.id, 32);
       if (id === null) refused('encoding_refused');
       const entry: Entry = binding
-        ? { key: '', kind, id, signature, observationId: observation.id, revision: overlayId === undefined ? observation.revision : publication ?? 0, overlayId, functionName: code.functionName, filePath: code.filePath, line: code.line }
-        : { key: '', kind, id, signature, observationId: '', revision: 0, overlayId: undefined, functionName: null, filePath: null, line: null };
+        ? { key: '', kind, id, signature, observationId: observation.id, observations: [observation.id], revision: overlayId === undefined ? observation.revision : publication ?? 0, overlayId, functionName: code.functionName, filePath: code.filePath, line: code.line }
+        : { key: '', kind, id, signature, observationId: '', observations: [observation.id], revision: 0, overlayId: undefined, functionName: null, filePath: null, line: null };
       entry.key = entry.overlayId === undefined
         ? `${encoding.id}\u0000${entry.observationId}\u0000${entry.revision}\u0000${entry.functionName ?? ''}\u0000${entry.filePath ?? ''}\u0000${entry.line ?? ''}`
         : entryKey(entry, entry.revision);
@@ -2900,6 +2988,7 @@ export class Core {
     for (let i = 0; i < binding.metrics.length; i++) {
       const action = binding.metrics[i], instrument = action.instrument;
       if (instrument === null) continue;
+      this.share(instrument, -1, action.entry);
       action.instrument = null;
       let keep = false;
       if (terminal !== null) {
@@ -2927,6 +3016,15 @@ export class Core {
     if (instrument === undefined) return;
     delete this.retiredInstruments[key];
     this.retiredCount--;
+  }
+
+  /** Counts a metric of the entry's Observation in or out, and gives the points made from now on to all with a share. */
+  private share(instrument: Instrument, change = 0, entry?: Entry): void {
+    const shares = instrument.shares;
+    if (entry !== undefined) shares[entry.observations[0]] = (shares[entry.observations[0]] ?? 0) + change;
+    const ids = saved.keys(shares), collected = instrument.measured === 0 && !instrument.overflow?.touched && !instrument.late;
+    for (let i = 0; i < ids.length; i++) if (collected && shares[ids[i]] === 0) delete shares[ids[i]];
+    instrument.entry = { ...instrument.entry, observations: saved.keys(shares) };
   }
 
   private registerMetrics(reconcile = false): void {
@@ -2960,7 +3058,8 @@ export class Core {
               this.forgetRetired(key);
             }
             const funded = this.paidCut?.late[action.key];
-            instrument = { entry: funded?.instrument.entry ?? action.entry, kind: action.kind, name: action.name, unit: action.unit, owners: 0, drainingOwners: 0, series, count: 0, transient, measured: 0, overflow: null, attributes: action.entry.signature.length, masked: action.masked, plain: null, pending: { __proto__: null } as unknown as Record<string, number>, generation: funded?.instrument.generation ?? {}, retiredOwners: funded?.instrument.retiredOwners ?? 0, historicCount: 0, lostLateHistory: funded !== undefined };
+            instrument = { entry: funded?.instrument.entry ?? action.entry, kind: action.kind, name: action.name, unit: action.unit, owners: 0, drainingOwners: 0, series, count: 0, transient, measured: 0, overflow: null, attributes: action.entry.signature.length, masked: action.masked, plain: null, pending: { __proto__: null } as unknown as Record<string, number>, shares: { __proto__: null, ...funded?.instrument.shares } as unknown as Record<string, number>, late: funded !== undefined, generation: funded?.instrument.generation ?? {}, retiredOwners: funded?.instrument.retiredOwners ?? 0, historicCount: 0, lostLateHistory: funded !== undefined };
+            if (funded !== undefined) funded.instrument = instrument;
           }
           this.instruments[action.key] = instrument;
           this.instrumentCount++;
@@ -2970,6 +3069,7 @@ export class Core {
           name.count++;
         }
         action.instrument = instrument;
+        this.share(instrument, 1, action.entry);
         if (binding.registered++ === 0) this.metricBindings++;
       }
       if (binding.registered < binding.metrics.length) {
@@ -3199,6 +3299,26 @@ function bounded(value: unknown): string {
     points++;
   }
   return value;
+}
+
+function entryOf(record: BatchRecord): Entry {
+  return record instanceof SpanRecord ? record.contributions[0].entry : record.entry;
+}
+
+/** The first `taken` records, counted by definition entry. */
+function contentsOf(records: readonly BatchRecord[], taken: number, before: Drained): BatchContents {
+  const out: { entry: Entry; count: number }[] = [];
+  const known = { __proto__: null } as unknown as Record<string, { entry: Entry; count: number } | undefined>;
+  let last: { entry: Entry; count: number } | undefined;
+  for (let i = 0; i < taken; i++) {
+    const entry = entryOf(records[i]);
+    if (last?.entry !== entry) {
+      last = known[entry.key];
+      if (last?.entry !== entry) append(out, (last = known[entry.key] = { entry, count: 0 }));
+    }
+    last.count++;
+  }
+  return { records: out, before };
 }
 
 function hexOf32(bytes: Uint8Array): string {
