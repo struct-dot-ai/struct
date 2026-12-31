@@ -32,6 +32,7 @@ use struct_ql::parser::Parser;
 
 use crate::chart_layout::{self, ChartSpec, Measure};
 use crate::columns::{self, Columns};
+use crate::evidence;
 use crate::family::Family;
 use crate::format;
 use crate::lines::Part;
@@ -181,6 +182,29 @@ pub fn supports(ctx: &Context<'_>, family: &Family, parser: &dyn Parser) -> Opti
         return Some(false);
     };
     Some(family.detail != "heartbeat" || zero_floor(&doc))
+}
+
+/// The query documents the card's evidence is read with, by what [`Reads`] calls each: the columns
+/// and, unless `redraw`, the last log line. None for a card without a counted query.
+pub fn documents(
+    ctx: &Context<'_>,
+    family: &Family,
+    now: DateTime<Utc>,
+    redraw: bool,
+    parser: &dyn Parser,
+) -> Option<Vec<(&'static str, Json)>> {
+    let window = window_of(ctx, family, now, parser)?;
+    let Some(query) = &window.query else {
+        return Some(Vec::new());
+    };
+    let arrivals = evidence::series_doc(query, window.start, window.end, STEP_SECONDS);
+    let last_line = (!redraw).then(|| evidence::last_line_doc(query)).flatten();
+    Some(
+        [("arrivals", arrivals), ("last_line", last_line)]
+            .into_iter()
+            .filter_map(|(name, doc)| Some((name, doc?)))
+            .collect(),
+    )
 }
 
 /// `QuietCard.gather`, once its reads are back: the evidence the card stores. The window (`start`,

@@ -34,6 +34,7 @@ pub mod chart_layout;
 pub mod chart_lines;
 pub mod chart_projection;
 pub mod columns;
+pub mod evidence;
 pub mod families;
 pub mod family;
 pub mod format;

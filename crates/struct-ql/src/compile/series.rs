@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::compile::backend::{compile_query, CompiledQuery, RowShape};
 use crate::compile::decode::{as_datetime, number, parse_group_key, row_group, Labels, Operand};
 use crate::compile::formulas::eval_formula;
+use crate::compile::raw::counts_samples;
 use crate::compile::runner::{query_error, without_empty_groups, zero_when_missing, Runner};
 use crate::compile::spans::{bucket_count, first_bucket, Span};
 use crate::compile::sql::EMPTY_WINDOW_ZERO;
@@ -127,9 +128,10 @@ pub fn empty_bucket_value(
     })
 }
 
+/// Whether `q` pools a histogram's values; a count of its samples is read like any other metric's.
 fn is_histogram(runner: &Runner, q: &Query) -> Result<bool, Fail> {
     match &q.metric {
-        Some(m) if q.signal == Signal::Metrics => {
+        Some(m) if q.signal == Signal::Metrics && !counts_samples(m) => {
             Ok(runner.metric_type(&m.metric)? == MetricType::Histogram)
         }
         _ => Ok(false),

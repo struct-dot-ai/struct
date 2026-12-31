@@ -148,7 +148,7 @@ impl Serialize for ParsedFilters {
 }
 
 /// A run's result as the hosted answer writes it: maps in order, NaN and the infinities as null.
-pub struct ResultValue(RowValue);
+pub struct ResultValue(pub(crate) RowValue);
 
 impl Serialize for ResultValue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

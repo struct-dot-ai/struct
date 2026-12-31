@@ -198,6 +198,18 @@ impl ChartSeries for ApiSeries {
             .await
         })
     }
+
+    fn read_document(
+        &self,
+        document: serde_json::Value,
+        at: chrono::DateTime<chrono::Utc>,
+        budget_seconds: f64,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, String>> + Send + 'static>> {
+        let app = self.0.clone();
+        Box::pin(async move {
+            struct_api::routes::document_evidence(&app, &document, at, budget_seconds).await
+        })
+    }
 }
 
 /// Start the evaluator's loops. The role is serving, on `/readyz`, once its first round of checks

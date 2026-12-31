@@ -61,7 +61,11 @@ hosted service's roll-up: the first group's page posts it, a later group's joins
 reads as several groups, with their series read from the API's monitor chart), and the last
 group's all-clear closes it; the card spaces and counts its own reminders. A firing of an anomaly
 monitor gets the hosted service's unusual-value card: worded from the firing's facts, against the
-band the monitor learned. The delivery's sender
+band the monitor learned. A monitor that alerts when something stops arriving, and any monitor's
+no-data alert, gets the "went quiet" card: how long nothing came and the last log line, read with
+query documents made from the monitor's condition. A no-data alert never joins its groups' card,
+as it does in the hosted service: while that card is open, it keeps the plain message. The
+delivery's sender
 runs the card's life with `struct-alerts` (`src/delivery/cards.rs`): it
 posts the card on the page; at each reminder the checks offer, it edits the card with the current
 value and replies in its thread when the reminder is this receiver's (its interval passed) or the
@@ -140,7 +144,10 @@ deleted group's all-clear, and a held ledger row ending the attempt by its lease
 `tests/cards_pg.rs` runs the alert card through the native sender on PostgreSQL against the
 stand-in Slack, each delivery by a sender of its own as after a restart: a threshold card posted,
 worse, reminded, edited and closed; a firing paged as the plain message before keeping it; an
-anomaly card posted and closed; alerts that keep the plain message (a forecast among them); each
+anomaly card posted and closed; a "went quiet" card posted from the telemetry it reads, or without
+it when the reads fail, and closed; a grouped monitor's no-data alert carded from its own group's
+telemetry, and as the plain message while its groups' card is open; alerts that keep the plain
+message (a forecast among them); each
 Slack failure the card tells apart (`ok: false` for a channel the app left, a channel gone, a
 refused token, a deleted message; a 429 with `Retry-After`; a 5xx; a timeout) failing the delivery
 with the card kept; a reminder whose edit fails, replied once, its next attempt only editing the

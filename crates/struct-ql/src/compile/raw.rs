@@ -1452,7 +1452,7 @@ fn metric_sql_inner(
         Ok(t.ts())
     };
 
-    if mtype == MetricType::Histogram {
+    if mtype == MetricType::Histogram && !counts_samples(m) {
         if !matches!(m.time, None | Some(MetricTime::Increase)) {
             let time = m.time.map_or("None".to_string(), |t| str_repr(t.as_str()));
             return Err(ConditionError::new(
@@ -1640,8 +1640,14 @@ fn metric_sql_inner(
     } else {
         time_agg(m.time).unwrap_or("argMax(Value, TimeUnix)")
     };
+    // A histogram's points have no `Value`, and only their count is read.
+    let value = if mtype == MetricType::Histogram {
+        "Count AS Value"
+    } else {
+        "Value"
+    };
     let sql = format!(
-        "WITH pts AS (\n            SELECT {gsel}{bsel}{SERIES} AS sid, TimeUnix, Value FROM {table}\n            WHERE {where_sql} AND TimeUnix {in_lo} {p_start} AND TimeUnix {in_hi} {p_end}\n        ), per_series AS (SELECT {galias}{bkey}sid, {per_bucket} AS v, toFloat64(count()) AS n FROM pts GROUP BY {galias}{bkey}sid)\n        "
+        "WITH pts AS (\n            SELECT {gsel}{bsel}{SERIES} AS sid, TimeUnix, {value} FROM {table}\n            WHERE {where_sql} AND TimeUnix {in_lo} {p_start} AND TimeUnix {in_hi} {p_end}\n        ), per_series AS (SELECT {galias}{bkey}sid, {per_bucket} AS v, toFloat64(count()) AS n FROM pts GROUP BY {galias}{bkey}sid)\n        "
     );
     if request.per_series {
         return Ok((
@@ -1926,10 +1932,16 @@ pub fn metric_types_sql(names: &[String], params: &Params, recent: bool) -> Stri
     branches.join(" UNION ALL ")
 }
 
+/// Whether `metric` counts its samples, which any type has. Validation refuses it for a counter or a
+/// histogram, so only a document Struct makes itself asks it of those.
+pub(crate) fn counts_samples(metric: &MetricAggregation) -> bool {
+    metric.time == Some(MetricTime::Count) && metric.space == "sum"
+}
+
 /// `raw.metric_type_fits`: whether `metric_sql` reads `metric` as `mtype` instead of refusing it for
 /// that type alone.
 pub fn metric_type_fits(metric: &MetricAggregation, mtype: MetricType) -> bool {
-    if mtype == MetricType::Histogram {
+    if mtype == MetricType::Histogram && !counts_samples(metric) {
         return matches!(metric.time, None | Some(MetricTime::Increase))
             && (percentile_level(&metric.space).is_some()
                 || metric.space == "avg"
