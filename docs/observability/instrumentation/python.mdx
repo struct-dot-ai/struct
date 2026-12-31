@@ -166,6 +166,31 @@ class StructWorker(Worker):
 
 Starting and stopping Struct adds about 0.4 seconds to each job.
 
+## FastAPI request spans
+
+**After `struct-sdk` 0.5.35, Struct's FastAPI instrumentation records one span per request.** Up to 0.5.35, it also records a small span for every HTTP message your app receives or sends for that request, such as `GET /items/{item_id} http send`. An ordinary GET has two of them, and a POST with a body has three. Without them, the request's own span, logs and metrics stay the same. WebSocket messages keep their spans.
+
+To keep the small spans, for example because a dashboard uses them or to see when each part of a streamed response was sent, set `exclude_spans` to an empty list:
+
+```python
+import os
+from struct_sdk import struct
+
+struct.init(
+    ingest_key=os.environ["STRUCT_INGEST_KEY"],
+    service_name="checkout-api",
+    instrumentation_options={"fastapi": {"exclude_spans": []}},
+)
+```
+
+If you start Struct without changing code, set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS=none` instead. If you haven't set up span exclusions, you can add either setting before you upgrade: 0.5.35 and earlier already record the small spans by default.
+
+Settings you already have take precedence over the new default:
+
+- **Your own `exclude_spans` list, or the `OTEL_PYTHON_ASGI_EXCLUDE_SPANS` variable.** `exclude_spans=["receive", "send"]`, or `receive,send` in the variable, also leaves out the spans of WebSocket messages. If you set both, the list in your code wins.
+- **A `client_request_hook` or `client_response_hook`.** Struct's default keeps the spans your hook works on. Explicit exclusions take precedence: excluding `receive` stops the request hook, and excluding `send` stops the response hook. This also applies if you set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS` on versions of OpenTelemetry's FastAPI instrumentor before 0.67b0, which previously ignored the variable.
+- **Your own call to `FastAPIInstrumentor.instrument_app(app)`**, as with [Gunicorn's `--preload`](#servers-that-fork-workers). The app follows OpenTelemetry's own `exclude_spans` and environment settings, not Struct's default.
+
 ## Observations options
 
 Keep the default `struct.init()` configuration so you can add signals later without a restart. [Observations](/observability/observations/overview) require the native runtime on CPython 3.12, 3.13 or 3.14.5+ and a key with configuration access. Free-threaded builds are unsupported. An ordinary HTTP trace can arrive even when live capture is unavailable.

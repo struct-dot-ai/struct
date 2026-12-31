@@ -464,3 +464,24 @@ Verified by: [test_python_check.py](../../sdks/python/tests/test_python_check.py
 See `VERIFIED_SDK` and `diagnose` for the verified pair and the verdicts.
 
 Verified by: [struct-python-check.py](../../sdks/python/scripts/struct-python-check.py)
+
+## SDK-PY-119 — A FastAPI request is one span by default
+
+Record no span for the HTTP messages a FastAPI request receives and sends. OpenTelemetry's
+instrumentor opens one for each, so an ordinary GET would be three spans. Keep everything else it
+records: the request's span, logs and metrics, and the WebSocket message spans, which are all a
+connection shows until it closes. Other frameworks keep their message spans.
+
+Decide in this order: `exclude_spans` in the app's `fastapi` options, even when empty; then a
+non-blank `OTEL_PYTHON_ASGI_EXCLUDE_SPANS`, also with instrumentor releases before 0.67b0, which
+don't read it; then this default, which keeps the spans an app's `client_request_hook` or
+`client_response_hook` works on. An instrumentor the app turns on itself follows its own settings.
+
+OpenTelemetry's `exclude_spans` can't be the default, because it silences those hooks and drops
+WebSocket message spans.
+
+See the tests `test_a_fastapi_request_is_the_span_opentelemetry_records_without_its_message_spans`,
+`test_fastapi_message_spans_follow_the_apps_own_setting` and
+`test_fastapi_message_spans_an_app_hook_works_on_are_kept`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)

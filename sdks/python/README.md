@@ -849,6 +849,35 @@ created before `init()`, call the contrib instrumentor directly (for example
 `FastAPIInstrumentor.instrument_app(app)`). In pre-fork servers, run
 `init()` in each worker, as described above.
 
+After 0.5.35, the FastAPI instrumentor records one span per request. Up to 0.5.35,
+it also records a small span for every HTTP message the app receives or sends for
+that request, such as `GET /items/{item_id} http send`: two for an ordinary GET,
+three for a POST with a body. The request's span, logs and metrics are the same
+without them, and WebSocket messages keep their spans. To keep the small HTTP
+spans, for example because a dashboard uses them or to see when each part of a
+streamed response was sent, set `exclude_spans` to an empty list:
+
+```python
+struct.init(
+    ingest_key="pk-...",
+    instrumentation_options={"fastapi": {"exclude_spans": []}},
+)
+```
+
+For a zero-code start, set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS=none`. An
+`exclude_spans` list you pass takes precedence over that OpenTelemetry variable,
+and either one replaces Struct's default: `["receive", "send"]`, or `receive,send`
+in the variable, leaves out WebSocket message spans as well.
+
+Struct's default keeps the spans your `client_request_hook` or `client_response_hook`
+works on. Explicit exclusions take precedence: excluding `receive` stops the request
+hook, and excluding `send` stops the response hook. This also applies if you set
+`OTEL_PYTHON_ASGI_EXCLUDE_SPANS` on versions of OpenTelemetry's FastAPI instrumentor
+before 0.67b0, which previously ignored the variable.
+
+An app you instrument with `FastAPIInstrumentor.instrument_app(app)` follows
+OpenTelemetry's own `exclude_spans` and environment settings, not Struct's default.
+
 FastAPI 0.142.0 and later traces itself when the contrib instrumentor isn't on
 the app, for example because the class was imported or the app created before
 `init()`, or because you turned `fastapi` off. Struct then receives FastAPI's own
