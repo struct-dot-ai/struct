@@ -12,6 +12,7 @@ covers:
   - sdks/node/src/observations/transform/**
   - sdks/node/src/observations/load*.ts
   - sdks/node/src/observations/transform-thread*.ts
+  - sdks/node/src/observations/worker-threads.ts
   - sdks/node/src/otel-factories.ts
   - sdks/node/src/otel-bindings.cjs
   - sdks/node/src/private-trace.cjs
@@ -145,6 +146,59 @@ See the tests `shares one preload SDK and stops polling on application shutdown 
 and `drains preload-owned spans at natural exit with $response ingest`.
 
 Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+## NODE-RUNTIME-12 — Share memory with worker threads without locks
+
+A worker thread of the app can be terminated between any two instructions. So neither it nor the main
+thread ever locks the memory they share, or waits for the other to use it. Nothing captures in a
+worker yet.
+
+Give each worker one block. It alone writes messages and counts there, and publishes a message by
+moving the end once all its bytes are in place. The main thread alone reads them, sets guard slots,
+and frees a block only once its worker has ended. Two workers never write to the same place, except
+for numbers they add to atomically.
+
+Publish configuration beside the last one, which a worker may still be reading, and number it. What a
+worker copied or looked up counts only if no later publication had begun to replace it. Otherwise the
+worker looks again. Then set the guard slots of every worker. A guard that finds nothing to do clears
+its slot and checks the number again, so no change is missed. In the same way, the main thread first
+asks to be woken by a worker's call and then looks for messages. Every call notifies it, as the first
+one may come from a worker that is terminated before it does.
+
+After a successful poll, share its time by both clocks in full. A worker may look only weeks later. It
+checks that time as it takes it over, and goes by its own readings from then on (SDK-TS-53). Raise the
+poll number before writing the two times and again afterwards. A worker takes them over only when the
+number is even, and still the same once it has read both. Otherwise it leaves them to its next call. So
+no poll is taken over twice, which could start configuration again that had expired since.
+
+At a limit, refuse at once and count what is lost:
+
+- Up to 256 workers have a block. One that finds none captures nothing and adds itself to the count of
+  workers that can't. A block is free again once its worker has ended and the main thread has read what
+  it left.
+- Each worker has 256 KiB for messages. It drops a message that doesn't fit and counts it in its
+  block. Reading makes room again. A count nobody takes for hours stops at about a billion.
+- The main thread's limits on open calls, and on the pairs, start values and spans they hold, count
+  only its own. All workers together get half of each on top, so all threads hold at most one and a
+  half times a limit. A worker that wants more first writes what it wants to hold and then adds up all
+  blocks. If that is more than the workers' half, it takes its part back and counts the call as
+  refused. Workers that do this at the same moment never hold more than their half, but at the limit
+  two may both be refused. One that wants less writes that and is done: another one may already have
+  got the rest.
+- Configuration that doesn't fit its memory stops capture in every worker and adds one to the count of
+  workers that can't. The next one that fits starts it again.
+
+See the tests `keeps every whole message of a worker terminated while it writes, and counts those with
+no room`, `gives every worker empty blocks of its own when many claim at once, also those ended workers
+had`, `hands a worker whole publications only, however often the main thread replaces them`,
+`never lets workers together hold more than half of a limit, wherever another one comes in between`,
+`lets a worker hold less at once, and never takes back what another one got meanwhile`,
+`lets configuration go stale in a worker when it does on the main thread, by either clock`,
+`takes each poll over once and whole, wherever the next comes in between, so none starts expired
+configuration again` and
+`misses no call of a worker, when the main thread first asks for one and then looks`.
+
+Verified by: [worker-memory.test.ts](../../sdks/node/test/observations/worker-memory.test.ts)
 
 ## NODE-HEALTH-1 — Retry Observation health independently
 

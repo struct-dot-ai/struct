@@ -62,6 +62,13 @@ export class Freshness {
     }
   }
 
+  /** A poll succeeded on another thread at these times of the same clocks. Both are checked at once: that may be long ago. */
+  renewAt(wallAt: number, monotonicAt: number): void {
+    this.wallAt = this.wallSeen = wallAt;
+    this.monotonicAt = monotonicAt;
+    this.fresh();
+  }
+
   expire(): void {
     this.wallAt = undefined;
   }
