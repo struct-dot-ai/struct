@@ -568,7 +568,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     //
     // Suppress nested instrumentation: `stream()` makes its request by calling `create()` on the
     // same patched prototype, before it returns, and `wrapCreate` would record that a second time.
-    // Only that request belongs to this call. A listener can make another one to the same model.
+    // The suppression ends there. The stream goes on reading in this scope and runs the app's
+    // listeners in it, and the calls they make are the app's own.
     const scope: StructContext = { ...getStore(), suppressGenAi: true, modelCall };
     let stream: unknown;
     try {
@@ -590,7 +591,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       finalize(undefined, err);
       throw err;
     } finally {
-      scope.modelCall = undefined;
+      scope.suppressGenAi = false;
     }
 
     // The entire branch-dispatch region below — reading `ee.on`/`.then`/

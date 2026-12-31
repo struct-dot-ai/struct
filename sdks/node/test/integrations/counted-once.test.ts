@@ -188,6 +188,26 @@ const underWay: Record<string, () => Promise<() => Promise<unknown>>> = {
 };
 
 describe("a model call that another library records too", () => {
+  it.each(["model-y", "model-x"])("counts the stream and a listener request to %s once each", async (model) => {
+    const { messages } = claude();
+    const stream = messages.stream(params);
+    const listener = new Promise((resolve) => stream.once("text", () =>
+      resolve(messages.create({ ...params, model, max_tokens: 30 }))
+    ));
+    await stream.done();
+    await listener;
+    const { calls, copies } = await received();
+    expect(calls.map((s) => s.scope)).toEqual(["struct-sdk-anthropic", "struct-sdk-anthropic"]);
+    expect(calls.map(({ attributes }) => attributes)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ...counted, ...tokens }),
+      expect.objectContaining({ ...counted, ...tokens, "gen_ai.request.model": model, "gen_ai.usage.input_tokens": 30 }),
+    ]));
+    const original = otherTool.getFinishedSpans().filter(isCall);
+    expect(original).toHaveLength(2);
+    expect(copies.map((s) => s.spanId).sort()).toEqual(original.map((s) => s.spanContext().spanId).sort());
+    for (const span of copies) expect(Object.keys(span.attributes).some((k) => LABELS.test(k))).toBe(false);
+  });
+
   it("keeps Anthropic's only record of a listener request to the same model", async () => {
     const { messages } = claude();
     const stream = messages.stream(params);
