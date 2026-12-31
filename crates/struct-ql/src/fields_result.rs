@@ -195,6 +195,48 @@ fn listing_settings() -> [(&'static str, SettingValue); 5] {
     ]
 }
 
+/// `results._trace_count_settings`: a selection's own settings when it counts traces, whose grouping
+/// spills a trace ID for each value a trace carries:
+/// - It runs on two threads: each holds groups of its own while it groups and while it reads the
+///   spilled ones back, and more would take a small server's CPUs from its other reads.
+/// - It spills at 250 MB, later than `_FIELDS_SPILL`'s size, so there are fewer files to read back at
+///   once, and in blocks of 64 KiB, not 1 MiB. ClickHouse's share of the memory limit is off.
+fn trace_count_settings() -> [(&'static str, SettingValue); 4] {
+    [
+        (
+            "max_bytes_before_external_group_by",
+            SettingValue::Int(250_000_000),
+        ),
+        (
+            "max_bytes_ratio_before_external_group_by",
+            SettingValue::Int(0),
+        ),
+        ("temporary_files_buffer_size", SettingValue::Int(65_536)),
+        ("max_threads", SettingValue::Int(2)),
+    ]
+}
+
+/// `results._TRACE_SHARE`: which of 128 shares a trace (`t`) is counted in, by its ID's hash. The
+/// largest share holds twice as many traces as the smallest: shares of one size would all outgrow
+/// their tables at once, taking the memory far past the size where the grouping spills.
+const TRACE_SHARE: &str = "toUInt8(128 * log2(1 + cityHash64(t) / 18446744073709551616))";
+
+/// `results._trace_counts_sql`: each (key, value) pair of `pairs` and how many distinct traces
+/// (`t`) carry it, `c`.
+///
+/// ClickHouse counts distinct IDs by holding every one, and can only spill or merge a group whole.
+/// A value most spans carry has nearly every trace of the range in its group, so its traces are
+/// counted in shares, picked by the ID, and added up. No trace is in two shares, so the sum is exact.
+///
+/// ClickHouse 26.8 has a new way of grouping (`enable_adaptive_aggregator`) that can pass the size
+/// where the grouping spills by 200 MB. Older versions refuse that setting's name, but it doesn't
+/// group by a nullable key, so both groupings have one.
+fn trace_counts_sql(pairs: &str) -> String {
+    format!(
+        "SELECT key AS k, v, sum(n) AS c FROM (SELECT toNullable(k) AS key, v, uniqExact(t) AS n FROM ({pairs}) WHERE v != '' GROUP BY key, v, {TRACE_SHARE}) GROUP BY key, v"
+    )
+}
+
 /// `results._fields_settings`: `{**_row_settings(...), **_FIELDS_SPILL}`.
 fn fields_settings(
     runner: &Runner,
@@ -585,13 +627,25 @@ async fn selected_fields(
             keys.join(", ")
         )
     };
-    let count = if traces { "uniqExact(t)" } else { "count()" };
+    let counted = if traces {
+        trace_counts_sql(&source)
+    } else {
+        format!("SELECT k, v, count() AS c FROM ({source}) WHERE v != '' GROUP BY k, v")
+    };
     let sql = format!(
-        "SELECT k, v, {count} AS c FROM ({source}) WHERE v != '' GROUP BY k, v ORDER BY k ASC, c DESC, {by_value}v ASC LIMIT {} BY k",
+        "{counted} ORDER BY k ASC, c DESC, {by_value}v ASC LIMIT {} BY k",
         i128::from(per_field) + 1
     );
-    let settings = fields_settings(runner, q, span)?;
-    let rows = runner.execute(sql, params.into_values(), &settings).await?;
+    let mut settings: OMap<String, SettingValue> =
+        fields_settings(runner, q, span)?.into_iter().collect();
+    if traces {
+        for (name, value) in trace_count_settings() {
+            settings.insert(name.to_string(), value);
+        }
+    }
+    let rows = runner
+        .execute(sql, params.into_values(), &settings.into_vec())
+        .await?;
     let mut matched: i128 = 0;
     let mut cut: BTreeSet<usize> = BTreeSet::new();
     let mut counted: Vec<Vec<Counted>> = vec![Vec::new(); names.len()];
