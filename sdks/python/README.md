@@ -1040,6 +1040,12 @@ set before it is imported, and the Pub/Sub publisher and subscriber need
 
 ## Reliability
 
+From the next release after 0.5.35, when the compiled encoder and a compatible
+OpenTelemetry exporter are available, finishing a request can do a little
+more work on the application thread. Struct packs finished spans into bytes
+so Python has fewer objects to check between uploads. Uploads still run in
+the background. Python 3.10 and 3.11 keep encoding spans at upload time.
+
 The SDK is designed never to break your application. Instrumentation
 hooks, span exports, and shutdown all swallow exceptions internally and log
 at DEBUG on the `struct_sdk` logger, with a traceback for the first failure

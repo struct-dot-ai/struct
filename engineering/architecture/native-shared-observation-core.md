@@ -15,6 +15,7 @@ covers:
   - sdks/native/native/src/metrics/**
   - sdks/native/native/src/spans/**
   - sdks/native/native/src/otlp_encode.rs
+  - sdks/native/native/src/waiting_spans.rs
   - sdks/native/native/ruby-ext/**
   - sdks/native/ruby/**
   - crates/struct-observation-codec/src/**
@@ -112,9 +113,21 @@ Verified by: [node_core.rs](../../sdks/native/native/observation-wasm/tests/node
 The native OTLP fast path must produce the same requests as the Python encoder, including redacted
 attributes. This path exports ordinary spans and logs independently of compact Observation delivery.
 
-See the test `test_both_paths_send_the_same_request`.
+Python's batch processor owns each queue entry. The compiled module watches at most 1,000
+entries through weak references. When a span with no local parent ends, encode up to 100
+earlier spans from that thread, keeping their resource and instrumentation scope for grouping
+at upload. Pack only when the queue holds the sole reference to the readable span. Leave shared,
+unfinished or unsupported spans for the worker. Python's collector can follow references from
+each entry and the checked resource and scope cache, so cycles can be collected after eviction
+or upload. If native grouping fails, OpenTelemetry groups the batch once. Struct replaces
+marked placeholders in that request without calling the application's grouping methods again.
 
-Verified by: [test_native_otlp_export.py](../../sdks/python/tests/test_native_otlp_export.py)
+See `test_waiting_spans_go_out_as_the_same_bytes`, `test_fallback_groups_custom_resources_only_once`
+and `test_a_processor_cannot_leave_a_cycle_after_the_queue_drops_a_span`.
+
+Verified by: [test_otlp_encode.py](../../sdks/native/tests/test_otlp_encode.py)
+
+Verified by: [test_waiting_spans.py](../../sdks/python/tests/test_waiting_spans.py)
 
 ## NATIVE-CORE-11 — Keep Ruby reads passive
 

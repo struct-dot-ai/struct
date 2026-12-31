@@ -195,7 +195,8 @@ jobs:
             tests/test_observation_init_native.py::test_a_faulted_native_event_is_refused_and_counted_never_sent_another_way \
             tests/test_observation_init_native.py::test_every_fork_moves_the_generation_even_with_no_owner_alive \
             tests/test_observation_tick_native.py::test_layouts_are_prepared_in_batches_the_registry_could_take \
-            tests/test_observation_rust_delivery.py tests/test_native_otlp_export.py tests/test_export_retry.py
+            tests/test_observation_rust_delivery.py tests/test_native_otlp_export.py tests/test_export_retry.py \
+            tests/test_waiting_spans.py
       - name: Check native policy, trace context and OTLP encoding with real libraries
         env:
           STRUCT_SDK_NATIVE_REQUIRE_OTEL: '1'

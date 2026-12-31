@@ -4,8 +4,12 @@ Needs the compiled module, `opentelemetry-sdk` and `opentelemetry-exporter-otlp-
 
 from __future__ import annotations
 
+import copy
+import gc
 import logging
 import os
+import threading
+import weakref
 from collections.abc import Mapping
 from typing import Any
 
@@ -42,7 +46,13 @@ from opentelemetry.sdk._logs.export import (
     SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import Event, ReadableSpan, SpanLimits, TracerProvider
+from opentelemetry.sdk.trace import (
+    Event,
+    ReadableSpan,
+    SpanLimits,
+    SpanProcessor,
+    TracerProvider,
+)
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
@@ -1173,3 +1183,227 @@ def test_keys_with_a_lone_surrogate_refuse_the_batch() -> None:
         )
         with pytest.raises(ValueError, match="key needs"):
             native.encode_otlp_spans([span])
+
+
+class Queue(SpanProcessor):
+    """Keep a snapshot of each prior span for comparison, not a second owner of that span."""
+
+    def __init__(self, redact: tuple[str, ...] | None = None) -> None:
+        self.waiting, self.redact = native.WaitingSpans(), redact
+        self.spans: list[Any] = []
+        self.entries: list[Any] = []
+
+    def on_end(self, span: ReadableSpan) -> None:
+        if self.spans:
+            self.spans[-1] = copy.copy(self.spans[-1])
+        self.spans.append(span)
+        self.entries.append(self.waiting.add(span, redact=self.redact))
+
+    def encoded(self) -> list[str]:
+        """The names of the spans that are bytes by now."""
+        entries = zip(self.spans, self.entries, strict=True)
+        return [span.name for span, entry in entries if entry.span is None]
+
+
+def queue_tracer(queue: Queue, resource: Resource | None = None, **scope: Any) -> Any:
+    provider = TracerProvider(
+        resource=resource or Resource.create({"service.name": "api"})
+    )
+    provider.add_span_processor(queue)
+    return provider.get_tracer(scope.pop("name", "app"), **scope)
+
+
+def serve(t: Any, name: str, trace_id: int, *steps: str) -> Any:
+    """A request from another process, and its steps. Returns its span."""
+    caller = SpanContext(trace_id, 0xB, is_remote=True, trace_flags=TraceFlags(1))
+    parent = trace_api.set_span_in_context(trace_api.NonRecordingSpan(caller))
+    with t.start_as_current_span(name, context=parent, kind=SpanKind.SERVER) as span:
+        span.set_attributes({"http.method": "GET", "user.token": "t", "n": trace_id})
+        for step in steps:
+            with t.start_as_current_span(step, links=[Link(caller, {"l": 1})]) as child:
+                child.set_attributes({"tags": ("a", "b"), "db.password": "p"})
+                child.add_event("priced", {"amount": 2.5, "card.token": "c"})
+                child.set_status(StatusCode.ERROR, "boom")
+    return span
+
+
+@pytest.mark.parametrize("redact", [None, ("*password*", "*.token")])
+def test_waiting_spans_go_out_as_the_same_bytes(
+    redact: tuple[str, ...] | None,
+) -> None:
+    """An upload of spans that were encoded while they waited, next to one that still is a span,
+    has the bytes of an upload of the spans: the same order, groups, identity and redaction."""
+    queue = Queue(redact)
+    first = queue_tracer(queue, name="one", instrumenting_library_version="1.0")
+    second = queue_tracer(
+        queue,
+        Resource({"service.name": "b", "tags": ("x", "y")}, "https://r"),
+        name="two",
+        schema_url="https://s",
+        attributes={"scope.a": 1},
+    )
+    for i in range(1, 7):
+        serve(first if i % 3 else second, f"GET /{i}", i, "query", "render")
+    assert len(queue.encoded()) == len(queue.spans) - 1 == 17
+    assert queue.entries[-1].span is queue.spans[-1]
+    for identity in (None, IDENTITY):
+        options = {"extra_resource_attributes": identity, "redact": redact}
+        sent = native.encode_otlp_spans(queue.entries, **options)
+        assert sent == native.encode_otlp_spans(queue.spans, **options)
+        assert (b"[REDACTED]" in sent) is bool(redact)
+    if redact is None:
+        expected = encode_spans(queue.spans).SerializeToString()
+        assert native.encode_otlp_spans(queue.entries) == expected
+
+
+def test_a_request_encodes_the_spans_that_finished_before_it() -> None:
+    """Not its own span, which a span processor after Struct's can still change."""
+    queue = Queue()
+    t = queue_tracer(queue)
+    request = serve(t, "request", 1, "query", "render")
+    assert queue.encoded() == ["query", "render"]
+    t.start_span("late", context=trace_api.set_span_in_context(request)).end()
+    assert queue.encoded() == ["query", "render"]
+    with t.start_as_current_span("job"), t.start_as_current_span("step"):
+        pass
+    assert queue.encoded() == ["query", "render", "request", "late", "step"]
+
+
+def test_a_request_leaves_spans_on_other_threads_even_in_its_trace() -> None:
+    """They can still be on their way through the app's span processors there."""
+    queue = Queue()
+    t = queue_tracer(queue)
+
+    def in_thread(name: str, context: Any = None) -> None:
+        thread = threading.Thread(target=lambda: t.start_span(name, context).end())
+        thread.start()
+        thread.join()
+
+    with t.start_as_current_span("request") as span:
+        in_thread("step", trace_api.set_span_in_context(span))
+        in_thread("other request")
+    assert queue.encoded() == []
+    serve(t, "next", 1)
+    assert queue.encoded() == ["request"]
+
+
+def test_a_change_made_after_a_span_was_queued_goes_out() -> None:
+    class Scrubs(SpanProcessor):
+        def on_end(self, span: ReadableSpan) -> None:
+            span._attributes = {"scrubbed": True}
+
+    queue = Queue()
+    provider = TracerProvider()
+    provider.add_span_processor(queue)
+    provider.add_span_processor(Scrubs())
+    for i in range(1, 4):
+        serve(provider.get_tracer("app"), "GET /", i, "query")
+    assert len(queue.encoded()) == 5
+    sent = ExportTraceServiceRequest.FromString(native.encode_otlp_spans(queue.entries))
+    [scope] = sent.resource_spans[0].scope_spans
+    assert [[a.key for a in span.attributes] for span in scope.spans] == [
+        ["scrubbed"]
+    ] * 6
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        {"attributes": {"m": {1, 2}}},
+        {"context": SpanContext(-1, 2, False)},
+        {"end_time": None},
+        {"end_time": 0},
+        {"resource": Resource({"\ud800": "v"})},
+    ],
+    ids=["value", "id", "no-end", "zero-end", "resource-key"],
+)
+def test_a_span_an_upload_could_not_send_encoded_stays_a_span(
+    refused: dict[str, Any],
+) -> None:
+    fields = {
+        "context": SpanContext(1, 2, False),
+        "parent": SpanContext(1, 3, False),
+        "resource": Resource({"service.name": "api"}),
+        "end_time": 7,
+    }
+    waiting = native.WaitingSpans()
+    span = ReadableSpan("refused", **{**fields, **refused})
+    original = weakref.ref(span)
+    entries = [waiting.add(span), waiting.add(ReadableSpan("sound", **fields))]
+    del span
+    waiting.add(ReadableSpan("request", context=SpanContext(1, 3, False), end_time=8))
+    assert original() is not None and entries[0].span is original()
+    assert entries[1].span is None
+
+
+def test_a_redaction_pattern_only_python_can_match_leaves_every_span_a_span() -> None:
+    queue = Queue(("[z-a!]pi_key",))
+    serve(queue_tracer(queue), "GET /", 1, "query")
+    assert queue.encoded() == []
+
+
+def test_a_span_another_processor_still_holds_stays_editable() -> None:
+    waiting = native.WaitingSpans()
+    fields = {
+        "context": SpanContext(1, 2, False),
+        "resource": Resource({"service.name": "api"}),
+        "end_time": 7,
+    }
+    held = ReadableSpan("held", **fields)
+    first = waiting.add(held)
+    second = waiting.add(ReadableSpan("free", **fields))
+    waiting.add(ReadableSpan("next", **fields))
+    assert first.span is held and second.span is None
+
+
+def test_the_collector_sees_waiting_references_and_an_encoded_span_is_gone() -> None:
+    waiting = native.WaitingSpans()
+    resource = Resource({"service.name": "api"})
+
+    def end(parent: SpanContext | None) -> tuple[Any, Any]:
+        span = ReadableSpan(
+            "x",
+            context=SpanContext(1, 2, False),
+            parent=parent,
+            resource=resource,
+            end_time=7,
+        )
+        return waiting.add(span), weakref.ref(span)
+
+    step, step_span = end(SpanContext(1, 3, False))
+    dropped, dropped_span = end(SpanContext(1, 3, False))
+    assert gc.is_tracked(step) and step.span is step_span()
+    assert any(ref is step_span() for ref in gc.get_referents(step))
+    del dropped  # as a full queue drops its oldest entry
+    assert dropped_span() is None
+    request, request_span = end(None)
+    assert step.span is None and step_span() is None
+    assert any(ref is resource for ref in gc.get_referents(step))
+    assert any(ref is resource for ref in gc.get_referents(waiting))
+    assert request.span is request_span()
+    del request
+    assert request_span() is None
+
+
+def test_the_collector_can_release_a_cycle_through_the_checked_resource() -> None:
+    waiting = native.WaitingSpans()
+    resource = Resource({"service.name": "api"})
+    original = weakref.ref(resource)
+    fields = {"context": SpanContext(1, 2, False), "resource": resource, "end_time": 7}
+    step = waiting.add(ReadableSpan("step", **fields))
+    waiting.add(ReadableSpan("next", **fields))
+    assert step.span is None
+    vars(resource)["cycle"] = (step, waiting)
+    del resource, fields, waiting, step
+    gc.collect()
+    assert original() is None
+
+
+def test_a_request_encodes_at_most_one_upload_of_the_newest_spans() -> None:
+    queue = Queue()
+    t = queue_tracer(queue)
+    serve(t, "GET /", 1, *(f"query {i}" for i in range(1_005)))
+    # Of the newest 1,000, the first 100. The rest wait for the next request, or go as they are.
+    assert queue.encoded() == [f"query {i}" for i in range(5, 105)]
+    serve(t, "GET /", 2)
+    assert len(queue.encoded()) == 200

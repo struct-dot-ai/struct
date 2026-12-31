@@ -1039,15 +1039,20 @@ class _RedactedLogData(_RedactedView):
 # pure fallback wheel is installed (Python 3.10 and 3.11, platforms without a compiled wheel) or
 # the module failed to load. Resolved on the first export, never at import.
 _native_encoders: Optional[tuple[Callable[..., bytes], ...]] = None
+# Its ``WaitingSpans``, resolved with them. None too with a module older than the class.
+_native_waiting_spans: Optional[Callable[[], Any]] = None
+_native_entry: Any = ()
 
 
 def _native_otlp_encoders() -> tuple[Callable[..., bytes], ...]:
-    global _native_encoders
+    global _native_encoders, _native_waiting_spans, _native_entry
     if _native_encoders is None:
         try:
-            from struct_sdk_native._native import encode_otlp_logs, encode_otlp_spans
+            from struct_sdk_native import _native
 
-            _native_encoders = (encode_otlp_spans, encode_otlp_logs)
+            _native_waiting_spans = getattr(_native, "WaitingSpans", None)
+            _native_entry = getattr(_native, "WaitingSpan", ())
+            _native_encoders = (_native.encode_otlp_spans, _native.encode_otlp_logs)
         except BaseException as error:
             # PyO3 raises a Rust panic as PanicException, which is not an Exception.
             if not isinstance(error, Exception) and type(error).__name__ != "PanicException":
@@ -1146,18 +1151,71 @@ def _span_views(spans: Any) -> Any:
     return spans
 
 
+def _restore_span(message: Any, data: bytes) -> None:
+    """Restore a packed span, including any stronger redaction set since it was packed."""
+    message.ParseFromString(data)
+    if _redact_patterns:
+        for holder in (message, *message.events):
+            for attr in holder.attributes:
+                if any(fnmatch.fnmatchcase(attr.key.lower(), p) for p in _redact_patterns):
+                    attr.value.string_value = _REDACTED
+
+
+def _encode_refused(batch: Any) -> bytes:
+    """Let OpenTelemetry group the batch and encode the remaining spans. A placeholder keeps
+    each encoded span in its original position, even when the native encoder failed outright."""
+    spans = []
+    packed: dict[str, bytes] = {}
+    prefix = ""
+    for item in batch:
+        if not isinstance(item, _native_entry):
+            spans.append(item)
+        elif (span := item.span) is not None:
+            spans.append(span)
+        else:
+            resource, scope, data = item.encoded
+            if not prefix:
+                prefix = f"{uuid.uuid4().hex}:"
+            marker = f"{prefix}{len(packed)}"
+            packed[marker] = data
+            spans.append(ReadableSpan(
+                marker, context=trace.INVALID_SPAN_CONTEXT, resource=resource, instrumentation_scope=scope
+            ))
+    request = _encode_spans(_span_views(spans))  # type: ignore[misc]  # ty: ignore[call-non-callable]
+    if packed:
+        for resource_group in request.resource_spans:
+            for scope_group in resource_group.scope_spans:
+                for message in scope_group.spans:
+                    if message.name.startswith(prefix):
+                        _restore_span(message, packed.pop(message.name))
+        if packed:
+            raise ValueError("OpenTelemetry omitted a packed span")
+    return request.SerializePartialToString()
+
+
 class _StructSpanExporter(_InStructExportScope, _NativeEncodedExport, OTLPSpanExporter):
     _FAILURE = SpanExportResult.FAILURE
     _SUCCESS = SpanExportResult.SUCCESS
 
+    # Makes the queue's entries (``_StructBatchSpanProcessor``). Set once a batch has gone out
+    # natively encoded: from then on the queue may hold what only that encoder can send, and
+    # making an entry imports nothing in the app's call.
+    waiting_spans: Any = None
+
     def export(self, spans: Any, *args: Any, **kwargs: Any) -> Any:
         encoders = _native_otlp_encoders()
         if encoders and not args and not kwargs and self._sends_encoded():
-            return self._export_encoded(
-                len(spans),
-                lambda: _native_encode(encoders[0], spans),
-                lambda: _encode_spans(_span_views(spans)).SerializePartialToString(),  # ty: ignore[call-non-callable]
-            )
+
+            def native() -> Optional[bytes]:
+                data = _native_encode(encoders[0], spans)
+                if data is not None and self.waiting_spans is None and _native_waiting_spans is not None:
+                    try:
+                        self.waiting_spans = _native_waiting_spans()
+                    except Exception:
+                        _contain_logged(lambda: _suppressed("export.waiting_spans"), site="export.waiting_spans.report")
+                return data
+
+            return self._export_encoded(len(spans), native, lambda: _encode_refused(spans))
         return super().export(_span_views(spans), *args, **kwargs)
 
 
@@ -1218,13 +1276,27 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
     """Queues inside the export scope, so a full queue is reported at DEBUG
     like Struct's other export faults; host processors are unaffected. This
     runs for every span the host ends, so it sets the scope's context variable
-    directly instead of through ``_struct_export_scope``'s context manager."""
+    directly instead of through ``_struct_export_scope``'s context manager.
+
+    With the compiled module, a span waits in the queue as one of its entries. When a
+    request ends, the entries of the spans that finished before it become their encoded
+    bytes, here on the app's thread. As objects they would pile up between uploads, and
+    Python would check every object in the app more often, stopping it each time."""
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
         token = _in_struct_export.set(True)
         try:
-            super().on_end(span)
+            waiting_spans = getattr(self.span_exporter, "waiting_spans", None)
+            if waiting_spans is None or not (span.context and span.context.trace_flags.sampled):
+                super().on_end(span)
+                return
+            entry: Any = span
+            try:
+                entry = waiting_spans.add(span, redact=_redact_patterns or None)
+            except Exception:
+                _contain_logged(lambda: _suppressed("export.waiting_span"), site="export.waiting_span.report")
+            self._batch_processor.emit(entry)
         finally:
             _in_struct_export.reset(token)
 
