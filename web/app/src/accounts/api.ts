@@ -1,3 +1,4 @@
+import { queryOptions } from '@tanstack/react-query';
 import { ApiError, apiRequest, sendRequest } from '../api';
 
 /** A person with an account, as `GET /api/members` lists them. */
@@ -89,6 +90,15 @@ export const memberReads = {
       ({ invitations }) => invitations
     ),
 };
+
+/** Everyone with an account, under the one key the pages that show them share. */
+export function membersQuery(csrf: string) {
+  return queryOptions({
+    queryKey: ['members'],
+    queryFn: ({ signal }) => memberReads.members(csrf, signal),
+    staleTime: 30_000,
+  });
+}
 
 export function invite(csrf: string, email: string, role: Member['role'], signal?: AbortSignal) {
   return apiRequest<Link>(csrf, '/members/invitations', {
