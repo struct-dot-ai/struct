@@ -540,10 +540,13 @@ Verified by: [lazy-instrumentation.test.ts](../../sdks/node/test/lazy-instrument
 
 Anthropic's package, OpenTelemetry's OpenAI instrumentation and an application's own code can
 record model calls too. When Struct records the same call, send Struct both records, each when it ends.
-Normally only Struct's keeps the labels that count a call: the operation, provider, models and
-`gen_ai.usage.*`. It also gets the tokens and the model that only the other one has by then, and the
-kind of a failure that the application couldn't see, but not its text (SDK-TS-28). Other exporters get
-every record unchanged.
+Normally only Struct's keeps the operation, provider, models and supported token counts. Under
+`gen_ai.usage.` those counts are `input_tokens`, `output_tokens`, `cache_read.input_tokens`,
+`cache_creation.input_tokens` (also called `cache_write.input_tokens`) and `reasoning.output_tokens`.
+Leave other attributes, including `gen_ai.usage.cost` and other custom numbers, on the record that
+reported them. Don't calculate prices. Struct's record also gets the tokens and the model that only
+the other one has by then, and the kind of a failure that the application couldn't see, but not its
+text (SDK-TS-28). Other exporters get every record unchanged.
 
 The other record repeats Struct's when it started during the call, or was open right around it, and
 names the same model. Leave it as it is when Struct doesn't record the call, when the workspace that
@@ -558,7 +561,8 @@ has let go of it, or at shutdown. The application's own span processors may hide
 send only what it counts by and its times. If one of them holds Struct's record back until the other has
 counted, Struct's goes without the labels.
 
-See the tests `counts once: %s`, `keeps the other record as it is when %s`,
+See the tests `counts once: %s`, `keeps prices on the app's record when it ends %s`,
+`keeps the other record as it is when %s`,
 `keeps Anthropic's only record of a listener request to the same model` and
 `counts once and sends nothing that the app hides, when its own processor %s`.
 

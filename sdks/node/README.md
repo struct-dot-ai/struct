@@ -222,7 +222,9 @@ alongside your setup.
 (`0.134.0` or later) and OpenTelemetry's OpenAI instrumentation make their own spans for calls
 that Struct records. So can your own code, with `gen_ai.operation.name` and the same model on a span
 right around the call. Normally only Struct's counts, so you can keep them all. The other stays in the
-trace without its operation, provider, models and `gen_ai.usage.*`. Other exporters get it unchanged.
+trace without its operation, provider, models and token counts (input, output, cache and reasoning).
+Prices such as `gen_ai.usage.cost` and other custom fields stay on the span that reported them.
+The SDK doesn't calculate prices. Other exporters get each span unchanged.
 
 It still counts if Struct doesn't record a call, such as `chat.completions`. If there's another span
 between your own span and the call, both can count.
