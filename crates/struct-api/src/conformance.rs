@@ -744,6 +744,16 @@ fn has_form(form: &str, value: &Value) -> bool {
     }
 }
 
+/// The parts of a matcher's pointer. JSON pointer escapes: `~1` is `/` and `~0` is `~`, decoded in
+/// that order. `*` is every item.
+fn pointer_parts(pointer: &str) -> Vec<String> {
+    pointer
+        .split('/')
+        .skip(1)
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
+        .collect()
+}
+
 /// Replace the values at `pointer` (with `*` for every item of a list) with `<form>`, after
 /// checking each has the form. Returns what did not.
 fn apply_matcher(value: &mut Value, pointer: &str, form: &str) -> Vec<String> {
@@ -775,16 +785,34 @@ fn apply_matcher(value: &mut Value, pointer: &str, form: &str) -> Vec<String> {
             (key, _) => problems.push(format!("{at}/{key}: is missing")),
         }
     }
-    // JSON pointer escapes: `~1` is `/` and `~0` is `~`, decoded in that order. `*` is every item.
-    let parts: Vec<String> = pointer
-        .split('/')
-        .skip(1)
-        .map(|part| part.replace("~1", "/").replace("~0", "~"))
-        .collect();
+    let parts = pointer_parts(pointer);
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     let mut problems = Vec::new();
     walk(value, &parts, String::new(), form, &mut problems);
     problems
+}
+
+/// Put back what `recorded` holds at a matcher's place, where masking changed it in `masked`.
+fn keep_placeholder(masked: &mut Value, recorded: &Value, parts: &[String]) {
+    let Some((first, rest)) = parts.split_first() else {
+        *masked = recorded.clone();
+        return;
+    };
+    match (masked, recorded) {
+        (Value::Array(items), Value::Array(from)) => {
+            for (index, (item, from)) in items.iter_mut().zip(from).enumerate() {
+                if first == "*" || first.parse() == Ok(index) {
+                    keep_placeholder(item, from, rest);
+                }
+            }
+        }
+        (Value::Object(object), Value::Object(from)) => {
+            if let (Some(item), Some(from)) = (object.get_mut(first), from.get(first)) {
+                keep_placeholder(item, from, rest);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Where two JSON values first differ.
@@ -819,6 +847,8 @@ fn first_difference(expected: &Value, actual: &Value, at: &str) -> Option<String
     }
 }
 
+/// A place where this server knowingly answers otherwise than the recording of a case: the text the
+/// recording holds in strings of the answer's body, and the text this server gives there instead.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownDifference {
     /// The case's route and name.
@@ -830,7 +860,48 @@ pub struct KnownDifference {
     pub here: &'static str,
 }
 
+/// Every known difference: none today.
 pub const KNOWN_DIFFERENCES: &[KnownDifference] = &[];
+
+/// What a recorded case expects once the differences this server makes on purpose are applied,
+/// and the known differences its recording no longer holds. A recorded 422 is compared after
+/// [`crate::validation::mask_secrets_in_body`]: this server never repeats a secret, where the
+/// recording may. A place with a matcher keeps its placeholder, since the matcher has already
+/// checked and hidden the answer's value there. A case named in `known` is compared with this
+/// server's text in place of the recorded one, and exactly as recorded everywhere else. A written
+/// case is compared as written.
+fn intended(case: &Case, expected: &Value, known: &[KnownDifference]) -> (Value, Vec<String>) {
+    let mut expected = expected.clone();
+    let mut problems = Vec::new();
+    if case.source != "recorded" {
+        return (expected, problems);
+    }
+    if case.response.status == 422 {
+        let recorded = expected.clone();
+        crate::validation::mask_secrets_in_body(&mut expected);
+        for pointer in case.matchers.keys() {
+            keep_placeholder(&mut expected, &recorded, &pointer_parts(pointer));
+        }
+    }
+    let known = known
+        .iter()
+        .filter(|known| known.route == case.route && known.case == case.name);
+    for known in known {
+        for pointer in known.at {
+            match expected.pointer_mut(pointer) {
+                Some(Value::String(text)) if text.contains(known.recorded) => {
+                    *text = text.replacen(known.recorded, known.here, 1);
+                }
+                other => problems.push(format!(
+                    "known difference at {pointer}: the recording holds {}, without {:?}",
+                    other.map_or_else(|| "nothing".to_string(), |value| value.to_string()),
+                    known.recorded
+                )),
+            }
+        }
+    }
+    (expected, problems)
+}
 
 /// Every way `answer` departs from what the case expects. Empty when it conforms.
 pub fn compare(case: &Case, answer: &Answer) -> Vec<String> {
@@ -856,7 +927,9 @@ pub fn compare(case: &Case, answer: &Answer) -> Vec<String> {
                 for (pointer, form) in &case.matchers {
                     problems.extend(apply_matcher(&mut actual, pointer, form));
                 }
-                if let Some(difference) = first_difference(expected, &actual, "") {
+                let (expected, unapplied) = intended(case, expected, KNOWN_DIFFERENCES);
+                problems.extend(unapplied);
+                if let Some(difference) = first_difference(&expected, &actual, "") {
                     problems.push(format!("body {difference}"));
                 }
             }
@@ -968,6 +1041,28 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_known_difference_replaces_its_recorded_text_and_must_still_be_recorded() {
+        let case: Case = serde_json::from_value(json!({"name": "refuses", "route": "GET /api/x",
+            "source": "recorded", "credential": "none", "request": {"method": "GET", "path": "/api/x"},
+            "response": {"status": 409, "json": {"detail": {"message": "Old words, kept."}}}}))
+        .unwrap();
+        let expected = case.response.json.clone().unwrap();
+        let known = |recorded| KnownDifference {
+            route: "GET /api/x",
+            case: "refuses",
+            at: &["/detail/message"],
+            recorded,
+            here: "New words",
+        };
+        let (applied, problems) = intended(&case, &expected, &[known("Old words")]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(applied, json!({"detail": {"message": "New words, kept."}}));
+        let (unchanged, problems) = intended(&case, &expected, &[known("Gone words")]);
+        assert_eq!(unchanged, expected);
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]
