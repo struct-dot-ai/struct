@@ -438,6 +438,16 @@ await struct.agent({ name: "orchestrator", sessionId: conversationId }, async ()
 });
 ```
 
+##### Stop a stream when the visitor leaves
+
+If a visitor leaves in the middle of a streamed answer, leave the loop that reads
+it, or give `stream()` a `signal` that aborts when the connection closes. The span
+then ends right away, and the model stops writing an answer nobody reads.
+
+Starting in `0.5.7`, the span also ends if your code only stops reading. It ends at
+its last piece, but Struct gets it once Node has cleared the stream from memory.
+That can take minutes, or longer in an app with little traffic.
+
 #### Vercel AI SDK
 
 ```ts

@@ -34,6 +34,7 @@ import {
   firstFailureLogged,
   type InternalLogger,
 } from "../../src/core.js";
+import { patchCallbacksCopy } from "../../src/integrations/langchain.js";
 import { StructCallbackHandler } from "../../src/integrations/langchain-callback.js";
 import { ThrowingSpan, makeThrowingTracer } from "../helpers/fault-helpers.js";
 
@@ -764,3 +765,30 @@ describe("StructCallbackHandler — healthy path", () => {
   });
 });
 
+// ─── LangChain's own object for each run ─────────────────────────────────────
+
+describe("LangChain's own object for each run — telemetry fault isolation", () => {
+  it("the app gets it even if Struct can't watch it", async () => {
+    const run = Object.defineProperty({ runId: "run" }, "handlers", { get() { throw new Error("unreadable"); } });
+    class CallbackManager {
+      static configure() {}
+      async handleChainStart() {
+        return run;
+      }
+    }
+    expect(patchCallbacksCopy(buildSdk().sdk, { CallbackManager })).toBe(true);
+    expect(await new CallbackManager().handleChainStart()).toBe(run);
+  });
+
+  it("Struct's handler is still added if the functions that make it can't be replaced", () => {
+    class CallbackManager {
+      static configure(handlers?: unknown[]) {
+        return handlers;
+      }
+      async handleChainStart() {}
+    }
+    Object.freeze(CallbackManager.prototype);
+    expect(patchCallbacksCopy(buildSdk().sdk, { CallbackManager })).toBe(true);
+    expect(CallbackManager.configure()).toEqual([expect.any(StructCallbackHandler)]);
+  });
+});

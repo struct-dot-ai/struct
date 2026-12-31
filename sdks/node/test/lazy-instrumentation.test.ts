@@ -2683,6 +2683,7 @@ describe("lazy AI-library auto-instrumentation (real child processes)", () => {
     const withoutStruct = await outcome("without Struct");
 
     expect(withoutStruct.config).toBe("from the hook");
+    expect(withoutStruct.ms).toBe(1000);
     expect(await outcome("with Struct")).toEqual(withoutStruct);
   }, 30_000);
 

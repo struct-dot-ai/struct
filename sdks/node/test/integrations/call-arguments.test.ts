@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runWithContext } from "../../src/context.js";
 import { StructSDK } from "../../src/core.js";
 import * as anthropic from "../../src/integrations/anthropic.js";
-import { patchStreamCopy } from "../../src/integrations/langchain.js";
+import { patchCallbacksCopy, patchStreamCopy } from "../../src/integrations/langchain.js";
 import * as openai from "../../src/integrations/openai.js";
 
 type Method = (this: unknown, ...args: any[]) => unknown;
@@ -89,3 +89,25 @@ it("LangChain's fromAsyncGenerator() passes on every argument", () => {
 
   expect(received).toStrictEqual([[generator, "one more"], [generator]]);
 });
+
+it.each(["handleLLMStart", "handleChatModelStart", "handleChainStart", "handleToolStart", "handleRetrieverStart"])(
+  "LangChain's %s() passes on every argument",
+  async (name) => {
+    const received: unknown[][] = [];
+    const run = { runId: "run", handlers: [] };
+    class CallbackManager {
+      static configure() {}
+      [name](...args: unknown[]) {
+        received.push([this, ...args]);
+        return Promise.resolve(run);
+      }
+    }
+    patchCallbacksCopy(sdk, { CallbackManager });
+    const callbacks = new CallbackManager();
+
+    expect(await callbacks[name]!("chain", "input", "one more")).toBe(run);
+    expect(await callbacks[name]!("chain")).toBe(run);
+
+    expect(received).toStrictEqual([[callbacks, "chain", "input", "one more"], [callbacks, "chain"]]);
+  }
+);
