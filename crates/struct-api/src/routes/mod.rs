@@ -40,6 +40,7 @@ mod telemetry_query;
 pub mod monitor_evaluations;
 
 use crate::dashboards::routes::handlers as dashboards;
+pub use monitors_history::metric_labels;
 
 pub(crate) use monitors_condition::goldens as condition_goldens;
 pub(crate) use monitors_condition::{card_summary, resolve_no_data_behavior};

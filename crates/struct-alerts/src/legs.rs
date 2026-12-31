@@ -205,10 +205,10 @@ pub fn is_slo_burn(doc: &Monitor) -> bool {
 /// - A threshold leg reads as its own monitor would ([`wording::condition_wording`] on the document
 ///   with that leg as its detect, the leg's value as `current` and the facts' `operands`). An SLO
 ///   leg's parts are the bad and total counts its burn formula divides (`41 bad of 1,860`).
-/// - Another leg names its metric (the catalog's display name, else the metric's name, its unit
-///   when the leg's own is unknown) or its query or formula: an anomaly's value against its usual
-///   range (`usual 0.1–0.3`, from the facts' `low` and `high`), a forecast's line and when it
-///   crosses it (the facts' `crossing_at`), an outlier's value in the catch-all sentence.
+/// - Another leg names its metric (the catalog's display name, else the metric's name) or its query
+///   or formula: an anomaly's value against its usual range (`usual 0.1–0.3`, from the facts' `low`
+///   and `high`), a forecast's line and when it crosses it (the facts' `crossing_at`), an outlier's
+///   value in the catch-all sentence.
 ///
 /// `None` for a detect that is not `all` or `any`, and where Python raises or the parser gives no
 /// answer.
@@ -217,14 +217,14 @@ pub fn legs_of(doc: &Monitor, input: &LegsInput<'_>, parser: &dyn Parser) -> Opt
         return None;
     };
     let slo = is_slo_burn(doc);
-    let no_metric_units = BTreeMap::new();
+    let metric_units = units::metric_units(doc, input.metric_display);
     let mut legs = Vec::with_capacity(compound.conditions.len());
     for (place, leaf) in compound.conditions.iter().enumerate() {
         let facts = leaf_facts(input.facts, place)?;
         let value = field(facts, "value").and_then(number);
         let met = field(facts, "fires").is_some_and(Json::truthy);
         let on = leaf.on();
-        let mut unit = units::output_unit(doc, on, &no_metric_units);
+        let unit = units::output_unit(doc, on, &metric_units);
         let window_text = query_window(doc, on);
         let index = i64::try_from(place).ok()?;
         if let Leaf::Threshold(threshold) = leaf {
@@ -282,16 +282,9 @@ pub fn legs_of(doc: &Monitor, input: &LegsInput<'_>, parser: &dyn Parser) -> Opt
             .and_then(|query| query.metric.as_ref());
         let name = match metric {
             Some(metric) => {
-                let label = input.metric_display.label(&metric.metric);
-                if unit.as_deref().is_none_or(str::is_empty) {
-                    if let Some(label_unit) = label
-                        .and_then(|label| label.unit.as_deref())
-                        .filter(|label_unit| !label_unit.is_empty())
-                    {
-                        unit = Some(label_unit.to_string());
-                    }
-                }
-                let shown_name = label
+                let shown_name = input
+                    .metric_display
+                    .label(&metric.metric)
                     .and_then(|label| label.display_name.as_deref())
                     .filter(|display_name| !display_name.is_empty())
                     .unwrap_or(&metric.metric);

@@ -20,7 +20,10 @@
 //!   click signed by that app within five minutes mutes the card in its channel (a worse reminder
 //!   then edits it and replies nothing) and Unmute lifts it; a click signed otherwise, by another
 //!   destination's app or on another message changes nothing, and with no signing secret held the
-//!   route is not there.
+//!   route is not there;
+//! - a metric's card shows its values in the unit the metric was sent with, for its whole life, and
+//!   a value sent with the unit `1` as a percentage only for a metric named as a fraction; a metric
+//!   catalog that fails or is slow leaves the alert on time with the plain values.
 //!
 //! Ignored by default. It needs a PostgreSQL 16 whose role may create databases, as
 //! `tests/sender_pg.rs` does:
@@ -775,6 +778,467 @@ async fn open_in_struct_links_to_the_web_address_when_there_is_one() {
         !shows_action(&requests[0].1, "struct_alert_mute"),
         "{requests:#?}"
     );
+}
+
+/// The installation's metric catalog as a fake: its metrics were sent in `unit`. It answers after
+/// `takes`, or fails when `fails`, and counts its reads.
+#[derive(Default)]
+struct Catalog {
+    unit: &'static str,
+    takes: Duration,
+    fails: bool,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl struct_evaluator::delivery::units::MetricUnits for Catalog {
+    fn read(
+        &self,
+        condition: &struct_evaluator::delivery::units::Monitor,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<struct_evaluator::delivery::units::MetricDisplay, String>,
+                > + Send,
+        >,
+    > {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let metric = &condition.queries[0].metric.as_ref().unwrap().metric;
+        let mut display = struct_evaluator::delivery::units::MetricDisplay::default();
+        let unit = struct_ql::units::standard_unit(Some(self.unit), Some(metric));
+        let unit = struct_ql::units::metric_unit(unit, metric);
+        let label = struct_alerts::seams::MetricLabel::from_catalog(None, unit.as_deref(), None);
+        display
+            .labels
+            .extend(label.map(|label| (metric.clone(), label)));
+        let (takes, fails) = (self.takes, self.fails);
+        Box::pin(async move {
+            tokio::time::sleep(takes).await;
+            if fails {
+                return Err("ClickHouse is away".to_string());
+            }
+            Ok(display)
+        })
+    }
+}
+
+/// The gauge `metric` over `limit`, whose monitor names no unit.
+fn gauge(metric: &str, limit: f64) -> Value {
+    json!({
+        "condition": {
+            "cadence": "1m",
+            "detect": {"kind": "threshold", "on": "A", "op": ">", "value": limit},
+            "kind": "monitor",
+            "queries": [{"name": "A", "signal": "metrics",
+                "metric": {"metric": metric, "time": "latest", "space": "max"}}],
+            "window": "5m"
+        },
+        "preset": null
+    })
+}
+
+/// [`gauge`], over a limit of 6.02 GB.
+fn memory() -> Value {
+    gauge("memory.usage", 6_459_228_160.0)
+}
+
+/// [`gauge`], read as the time reducer `time` reads it.
+fn read_as(metric: &str, time: &str, limit: f64) -> Value {
+    let mut source = gauge(metric, limit);
+    source["condition"]["queries"][0]["metric"]["time"] = json!(time);
+    source
+}
+
+/// A catalog whose metrics were sent in bytes, and which answers after `takes` or `fails`.
+fn bytes(takes: Duration, fails: bool) -> Arc<Catalog> {
+    Arc::new(Catalog {
+        unit: "By",
+        takes,
+        fails,
+        ..Catalog::default()
+    })
+}
+
+/// The parts of a card's small line: the text that names the limit or the usual range.
+fn small_line(body: &Value) -> Option<Vec<String>> {
+    match body {
+        Value::String(text) if text.contains("limit ") || text.contains("normal now ") => {
+            Some(text.split(" \u{b7} ").map(str::to_string).collect())
+        }
+        Value::Object(fields) => fields.values().find_map(small_line),
+        Value::Array(items) => items.iter().find_map(small_line),
+        _ => None,
+    }
+}
+
+/// The last request that shows the card, which must say `sentence` and have `part` on its small line.
+fn assert_card_says(slack: &Slack, sentence: &str, part: &str) {
+    let requests = slack.requests();
+    let shown = requests
+        .iter()
+        .rev()
+        .find_map(|(_, body)| Some((body, small_line(body)?)));
+    let (body, line) = shown.expect("a card");
+    assert!(
+        body.to_string().contains(&format!("*{sentence}*")),
+        "{sentence}: {body}"
+    );
+    assert!(line.iter().any(|each| each == part), "{part}: {line:?}");
+}
+
+/// The firing's facts at its next check.
+async fn next_check(pool: &PgPool, facts: Value) {
+    unnamed(
+        "UPDATE struct.monitor_firings SET evaluation_details = \
+         evaluation_details || jsonb_build_object('facts', $1::jsonb) WHERE id = 'f_1'",
+    )
+    .bind(facts)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Firing `id` ends.
+async fn recovers(pool: &PgPool, id: &str) {
+    unnamed("UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// What the evaluator wrote about a check of a [`gauge`] at `current`.
+fn gauge_facts(current: f64) -> Value {
+    let mut facts = facts(current);
+    facts["operands"] = json!({"A": current});
+    facts
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_metrics_card_shows_the_unit_the_metric_was_sent_with_for_its_whole_life() {
+    const MB: f64 = 1_048_576.0;
+    // The metric, the unit it was sent with, how the query reads it, the limit, and how the limit
+    // and the values the alert pages, worsens and closes at are shown. A value sent with `1` is a
+    // percentage only for a metric named as a fraction.
+    let plain = ["100", "340", "410", "12"];
+    let sizes = ["1 MB", "3.4 MB", "4.1 MB", "123 KB"];
+    let rates = ["1 MB/s", "3.4 MB/s", "4.1 MB/s", "123 KB/s"];
+    let percent = ["40%", "136%", "164%", "4.8%"];
+    let cases = [
+        ("net.bytes", "By", "latest", MB, sizes),
+        ("net.bytes", "By", "rate", MB, rates),
+        ("net.bytes", "By", "count", 100.0, plain),
+        ("queue.depth", "1", "latest", 100.0, plain),
+        ("system.cpu.utilization", "1", "latest", 0.4, percent),
+    ];
+    for (metric, unit, time, limit, shown) in cases {
+        let [opened, worse, closed] = [3.4, 4.1, 0.12].map(|times| times * limit);
+        let [limit_part, opened_at, worse_at, closed_at] = shown;
+        let limit_part = &format!("limit {limit_part}");
+        let [opened_at, worse_at] = &[opened_at, worse_at].map(|v| format!("{metric} is at {v}"));
+        let pool = database().await;
+        let source = read_as(metric, time, limit);
+        let details_at = |value: f64| json!({"facts": gauge_facts(value)});
+        seed(&pool, source.clone(), json!([]), details_at(opened)).await;
+        let receiver = |channel: &str| {
+            json!({"type": "slack", "repeat_interval_seconds": 600, "config":
+                {"channel": channel, "bot_token": TOKEN, "signing_secret": "secret-one"}})
+        };
+        unnamed("UPDATE struct.monitors SET delivery_configs = $1 WHERE id = 'm_1'")
+            .bind(json!([receiver(CHANNEL), receiver("C0OTHER")]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let slack = Slack::start("cards_units").await;
+        let catalog = Arc::new(Catalog {
+            unit,
+            ..Catalog::default()
+        });
+        let sender = || {
+            slack
+                .sender(&pool, Duration::from_secs(10), None)
+                .with_units_from(catalog.clone())
+        };
+        let reads = || catalog.reads.load(std::sync::atomic::Ordering::SeqCst);
+
+        // The page posts a card in each channel, worded from one read of the catalog.
+        let page = deliver(&pool, &sender(), "DISPATCH_FIRING").await;
+        assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+        assert_eq!(slack.requests().len(), 2, "{:#?}", slack.requests());
+        assert_card_says(&slack, opened_at, limit_part);
+        assert_eq!(reads(), 1);
+
+        // A click's edit, a reminder's reply and edits, and the all-clear's keep it.
+        let stored = details(&pool).await;
+        let payload = click_payload(
+            card(&stored)["channel_id"].as_str().unwrap(),
+            card(&stored)["ts"].as_str().unwrap(),
+            "struct_alert_mute",
+            r#"{"f":"f_1","m":"4h"}"#,
+        );
+        let clicks = struct_evaluator::delivery::clicks::CardClicks::new(Arc::new(sender()));
+        let now = Utc::now().timestamp();
+        let (_, click) = signed(&clicks, &payload, "secret-one", now, now as f64).await;
+        assert_eq!(clicks.click(&click.unwrap()).await, "muted");
+        assert_eq!(slack.requests().len(), 3);
+        assert_card_says(&slack, opened_at, limit_part);
+        reminder_due_for(&pool, &[CHANNEL, "C0OTHER"]).await;
+        next_check(&pool, gauge_facts(worse)).await;
+        let repeat = deliver(&pool, &sender(), "DISPATCH_REPEAT").await;
+        assert!(matches!(repeat, Ok(SendOutcome::Delivered)), "{repeat:?}");
+        assert_card_says(&slack, worse_at, limit_part);
+        let replied = slack.requests().into_iter().find_map(|(_, body)| {
+            body["thread_ts"].as_str()?;
+            Some(body["text"].as_str()?.to_string())
+        });
+        let (_, now) = replied.as_deref().unwrap().split_once("now ").unwrap();
+        assert!(worse_at.ends_with(&format!(" {now}")), "{replied:?}");
+        let mut facts = gauge_facts(worse);
+        facts["current"] = json!(closed);
+        next_check(&pool, facts).await;
+        recovers(&pool, "f_1").await;
+        let clear = deliver(&pool, &sender(), "DISPATCH_RESOLVED").await;
+        assert!(matches!(clear, Ok(SendOutcome::Delivered)), "{clear:?}");
+        assert_card_says(&slack, worse_at, limit_part);
+        assert_card_says(&slack, worse_at, &format!("now {closed_at}"));
+        assert_eq!(reads(), 4);
+
+        // The monitor form's preview of the page says the same.
+        let (headline, byline) = previewed(&source, opened, &catalog).await;
+        assert_eq!(&headline, opened_at);
+        assert!(
+            byline.split(" \u{b7} ").any(|part| part == limit_part),
+            "{byline}"
+        );
+    }
+}
+
+/// The headline and the small line of the monitor form's card for `source` at `value`.
+async fn previewed(source: &Value, value: f64, catalog: &Catalog) -> (String, String) {
+    use struct_alerts::preview::{render_card_preview, PreviewInput, PreviewSample};
+    use struct_evaluator::delivery::units::MetricUnits;
+    let parser = struct_ql::TextParser::new();
+    let stored = struct_alerts::shared::MonitorSource {
+        source_type: "condition".into(),
+        source_config: struct_ql::json::Json::parse(&source.to_string()).unwrap(),
+    };
+    let condition = struct_alerts::shared::condition_of(&stored, &parser);
+    let condition = condition.flatten().unwrap();
+    let sample = PreviewSample {
+        value: Some(value),
+        ..PreviewSample::default()
+    };
+    let input = PreviewInput {
+        name: "checkout-api 5xx rate",
+        severity: "critical",
+        sample: &sample,
+        window_seconds: None,
+        metric_display: &catalog.read(&condition).await.unwrap(),
+        extra_nouns: &Default::default(),
+    };
+    let card = render_card_preview(&condition, &input, &parser).unwrap();
+    (card.headline, card.byline)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_catalog_that_fails_or_is_slow_leaves_the_alert_on_time_with_plain_values() {
+    let long = Duration::from_secs(3600);
+    // What the catalog does, how long the delivery's lease has left, and the seconds the catalog
+    // may hold the card: a card needs 15 seconds and the ledger 5, so 21 leave one to spare.
+    let cases = [
+        ("fails", Duration::ZERO, true, 60, 0.0),
+        ("never answers", long, false, 60, 2.0),
+        ("never answers, with little time left", long, false, 21, 0.5),
+    ];
+    for (what, takes, fails, lease, held) in cases {
+        let pool = database().await;
+        let details = json!({"facts": gauge_facts(8_074_035_200.0)});
+        seed(&pool, memory(), json!([]), details).await;
+        let slack = Slack::start("cards_no_units").await;
+        let sender = slack
+            .sender(&pool, Duration::from_secs(10), None)
+            .with_units_from(bytes(takes, fails));
+        let row = leased(&pool, "DISPATCH_FIRING").await;
+        let started = std::time::Instant::now();
+        let until = Utc::now() + chrono::TimeDelta::milliseconds(lease * 1000 + 200);
+        let page = sender.send(String::new(), row, until).await;
+        let took = started.elapsed().as_secs_f64();
+        assert!((held..held + 1.5).contains(&took), "{what}: {took}");
+        assert!(
+            matches!(page, Ok(SendOutcome::Delivered)),
+            "{what}: {page:?}"
+        );
+        let posts = slack.requests();
+        assert_eq!(posts.len(), 1, "{what}: {posts:#?}");
+        let text = posts[0].1["text"].as_str().unwrap();
+        assert!(
+            text.ends_with("memory.usage is at 8,074,035,200"),
+            "{what}: {text}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_click_without_the_catalog_is_answered_first_kept_and_edits_the_card_with_plain_values() {
+    let long = Duration::from_secs(3600);
+    for (what, takes, fails, held) in [
+        ("fails", Duration::ZERO, true, 0.0),
+        ("never answers", long, false, 2.0),
+    ] {
+        let pool = database().await;
+        let at = |bytes: f64| json!({"facts": gauge_facts(bytes)});
+        seed(&pool, memory(), json!([]), at(8_074_035_200.0)).await;
+        unnamed("UPDATE struct.monitors SET delivery_configs = $1 WHERE id = 'm_1'")
+            .bind(json!([{"type": "slack", "repeat_interval_seconds": 600,
+                 "config": {"channel": CHANNEL, "bot_token": TOKEN, "signing_secret": "secret-one"}}]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let slack = Slack::start("cards_units_click").await;
+        let sender = |catalog| {
+            slack
+                .sender(&pool, Duration::from_secs(10), None)
+                .with_units_from(catalog)
+        };
+        let page = deliver(
+            &pool,
+            &sender(bytes(Duration::ZERO, false)),
+            "DISPATCH_FIRING",
+        )
+        .await;
+        assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+        assert_card_says(&slack, "memory.usage is at 7.52 GB", "limit 6.02 GB");
+        let stored = details(&pool).await;
+        let away = bytes(takes, fails);
+        let clicks =
+            struct_evaluator::delivery::clicks::CardClicks::new(Arc::new(sender(away.clone())));
+        let reads = || away.reads.load(std::sync::atomic::Ordering::SeqCst);
+        for (action, value, outcome) in [
+            ("struct_alert_mute", r#"{"f":"f_1","m":"4h"}"#, "muted"),
+            ("struct_alert_unmute", r#"{"f":"f_1"}"#, "unmuted"),
+        ] {
+            let payload = click_payload(
+                card(&stored)["channel_id"].as_str().unwrap(),
+                card(&stored)["ts"].as_str().unwrap(),
+                action,
+                value,
+            );
+            let (before, edits) = (reads(), slack.requests().len());
+            let now = Utc::now().timestamp();
+            let (answer, click) = signed(&clicks, &payload, "secret-one", now, now as f64).await;
+            assert_eq!((answer.status, reads()), (200, before), "{what}: {action}");
+            let started = std::time::Instant::now();
+            assert_eq!(clicks.click(&click.unwrap()).await, outcome, "{what}");
+            let took = started.elapsed().as_secs_f64();
+            assert!((held..held + 1.5).contains(&took), "{what}: {took}");
+            let muted = card(&details(&pool).await)["mute"].is_object();
+            assert_eq!(muted, outcome == "muted", "{what}");
+            // The sentence keeps the value it was written with; the rest is plain.
+            assert_eq!(slack.requests().len(), edits + 1, "{what}");
+            assert_card_says(&slack, "memory.usage is at 7.52 GB", "limit 6,459,228,160");
+        }
+        reminder_due_for(&pool, &[CHANNEL]).await;
+        next_check(&pool, gauge_facts(9_000_000_000.0)).await;
+        let repeat = deliver(
+            &pool,
+            &sender(bytes(Duration::ZERO, false)),
+            "DISPATCH_REPEAT",
+        )
+        .await;
+        assert!(matches!(repeat, Ok(SendOutcome::Delivered)), "{repeat:?}");
+        assert_card_says(&slack, "memory.usage is at 8.38 GB", "limit 6.02 GB");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_metrics_groups_share_one_card_in_its_unit_while_the_catalog_comes_and_goes() {
+    let pool = database().await;
+    let mut source = gauge("net.bytes", 5.0);
+    source["condition"]["queries"][0]["groupBy"] = json!(["http.route"]);
+    let details = json!({"facts": facts(5.8)});
+    seed(&pool, source, json!(["http.route"]), details).await;
+    route_firing(&pool, "f_1", "/cart", 3, 5.8).await;
+    let slack = Slack::start("cards_units_groups").await;
+    let (page, clear) = ("DISPATCH_FIRING", "DISPATCH_RESOLVED");
+    let (one, two) = ("net.bytes is at 5.8 B", "2 routes are over the limit");
+    // Each delivery, whether the catalog can be read then, and what the card says after it.
+    let steps = [
+        ("f_1", page, true, one, "limit 5 B"),
+        ("f_2", page, false, two, "limit 5 per route"),
+        ("f_1", clear, true, two, "limit 5 B per route"),
+        ("f_2", clear, true, two, "limit 5 B per route"),
+    ];
+    for (firing, action, readable, sentence, limit) in steps {
+        if action == clear {
+            recovers(&pool, firing).await;
+        } else if firing == "f_2" {
+            route_firing(&pool, firing, "/pay", 1, 7.1).await;
+        }
+        let sender = slack
+            .sender(&pool, Duration::from_secs(10), None)
+            .with_units_from(bytes(Duration::ZERO, !readable));
+        let row = leased_for(&pool, firing, action).await;
+        let sent = sender
+            .send(String::new(), row.clone(), row.lease_until)
+            .await;
+        assert!(matches!(sent, Ok(SendOutcome::Delivered)), "{sent:?}");
+        assert_card_says(&slack, sentence, limit);
+    }
+    let requests = slack.requests();
+    let anchor = details_of(&pool, "f_1").await;
+    let ts = card(&anchor)["ts"].as_str().unwrap();
+    assert!(on_the_card(&requests[1..], ts), "{requests:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_metrics_anomaly_shows_its_value_and_band_in_its_unit_while_the_catalog_comes_and_goes() {
+    for (time, per) in [("latest", ""), ("rate", "/s")] {
+        let pool = database().await;
+        let mut source = read_as("net.bytes", time, 0.0);
+        source["condition"]["detect"] = json!({"kind": "anomaly", "on": "A", "direction": "both"});
+        let at = |value: f64| {
+            let mut facts = anomaly_facts();
+            let mb = |number: f64| json!(number * 104_857_600.0);
+            facts["current"] = mb(value);
+            facts["leaves"][0]["value"] = mb(value);
+            for edge in ["center", "low", "high"] {
+                facts["leaves"][0][edge] = mb(facts["leaves"][0][edge].as_f64().unwrap());
+            }
+            facts
+        };
+        seed(&pool, source, json!([]), json!({"facts": at(61.5)})).await;
+        let slack = Slack::start("cards_units_anomaly").await;
+        let sender = |readable: bool| {
+            slack
+                .sender(&pool, Duration::from_secs(10), None)
+                .with_units_from(bytes(Duration::ZERO, !readable))
+        };
+        let sentence = format!("net.bytes is at 6.01 GB{per}, about 34% above normal");
+        let normal = format!("normal now 3.71 GB{per}\u{2013}5.27 GB{per}");
+
+        let page = deliver(&pool, &sender(true), "DISPATCH_FIRING").await;
+        assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+        assert_card_says(&slack, &sentence, &normal);
+        reminder_due_for(&pool, &[CHANNEL]).await;
+        next_check(&pool, at(61.5)).await;
+        let repeat = deliver(&pool, &sender(false), "DISPATCH_REPEAT").await;
+        assert!(matches!(repeat, Ok(SendOutcome::Delivered)), "{repeat:?}");
+        let plain = "normal now 3,984,588,800\u{2013}5,662,310,400";
+        assert_card_says(&slack, &sentence, plain);
+        next_check(&pool, at(45.0)).await;
+        recovers(&pool, "f_1").await;
+        let clear = deliver(&pool, &sender(true), "DISPATCH_RESOLVED").await;
+        assert!(matches!(clear, Ok(SendOutcome::Delivered)), "{clear:?}");
+        assert_card_says(&slack, &sentence, &normal);
+        assert_card_says(&slack, &sentence, &format!("now 4.39 GB{per}"));
+        let (requests, stored) = (slack.requests(), details(&pool).await);
+        let ts = card(&stored)["ts"].as_str().unwrap();
+        assert!(on_the_card(&requests[1..], ts), "{requests:#?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

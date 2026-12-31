@@ -259,7 +259,8 @@ pub async fn start(
             let series =
                 evaluator::chart_series(api_app, config, keys.clone(), postgres.pool.as_ref());
             let sources = struct_evaluator::CardSources {
-                series,
+                units: series.clone().map(|api| api as _),
+                series: series.map(|api| api as _),
                 template_names,
             };
             Some(evaluator::start(

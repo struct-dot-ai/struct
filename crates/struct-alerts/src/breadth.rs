@@ -425,7 +425,8 @@ pub fn breadth_view(
             stored.as_ref()
         }
     };
-    let unit = detect_on(&doc.detect).and_then(|on| units::output_unit(&doc, on, &BTreeMap::new()));
+    let metric_units = units::metric_units(&doc, &base.metric_display);
+    let unit = detect_on(&doc.detect).and_then(|on| units::output_unit(&doc, on, &metric_units));
     let input = BreadthInput {
         facts,
         fallback_value: firing.query_value,

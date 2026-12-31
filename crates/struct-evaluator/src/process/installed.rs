@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use struct_monitor_evaluator::postgres::InstalledControl;
 
 use crate::delivery::cards::{ChartSeries, Charts};
+use crate::delivery::units::MetricUnits;
 
 include!("shared.rs");
 
@@ -30,6 +31,8 @@ pub struct CardSources {
     /// The display name of each template the installation offers, by its id: a template
     /// monitor's card is worded with it.
     pub template_names: BTreeMap<String, String>,
+    /// Where a card reads the units of its metrics; with none, it shows its values without one.
+    pub units: Option<Arc<dyn MetricUnits>>,
 }
 
 /// [`build`], with the alert card reading `sources`: its chart read from `sources.series` and drawn
@@ -44,6 +47,7 @@ pub async fn build_with(
     let CardSources {
         series,
         template_names,
+        units,
     } = sources;
     let (config, scope) = configured_scope(settings);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
@@ -146,6 +150,9 @@ pub async fn build_with(
         .with_template_names(template_names);
     if let Some(series) = &series {
         sender = sender.with_series(series.clone());
+    }
+    if let Some(units) = units {
+        sender = sender.with_units_from(units);
     }
     match series {
         Some(series) => match struct_alerts_png::Font::load(&settings.slack_chart_font) {

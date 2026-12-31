@@ -23,6 +23,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use struct_alerts::cards::{self as machine, CardEvent, Change};
@@ -245,6 +246,7 @@ impl CardClicks {
             }
         };
         let facts = self.sender.card_facts(&read.card, until).await;
+        let facts = self.sender.with_units(facts, Duration::MAX).await;
         let setting = Setting {
             now,
             site: self.sender.web_url.as_deref().unwrap_or(""),

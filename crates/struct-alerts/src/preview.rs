@@ -141,7 +141,7 @@ pub fn lint_presentation(
             return Some(warnings);
         }
     };
-    let metric_units = metric_units(doc, metric_display);
+    let metric_units = units::metric_units(doc, metric_display);
     let default_on = match &doc.detect {
         Detect::Compound(compound) => compound.conditions.first()?.on(),
         Detect::Threshold(leaf) => &leaf.on,
@@ -228,21 +228,6 @@ fn expects_live_slot(doc: &Monitor, parser: &dyn Parser) -> Option<bool> {
         }
     }
     Some(true)
-}
-
-/// `_metric_units`: the unit the catalog gives each metric the queries read, when it gives one.
-fn metric_units(doc: &Monitor, metric_display: &MetricDisplay) -> BTreeMap<String, String> {
-    let mut units = BTreeMap::new();
-    for metric in doc.queries.iter().filter_map(|query| query.metric.as_ref()) {
-        let unit = metric_display
-            .label(&metric.metric)
-            .and_then(|label| label.unit.as_deref())
-            .filter(|unit| !unit.is_empty());
-        if let Some(unit) = unit {
-            units.insert(metric.metric.clone(), unit.to_string());
-        }
-    }
-    units
 }
 
 /// `suggest_presentation`: a presentation block for `doc` that passes every check a new monitor's
@@ -1169,7 +1154,7 @@ pub fn preview_card_view(
         .into_iter()
         .map(|(key, value)| (key, Json::Str(value)))
         .collect();
-    let metric_units = metric_units(doc, input.metric_display);
+    let metric_units = units::metric_units(doc, input.metric_display);
     let unit_of = |name: &str| units::output_unit(doc, name, &metric_units);
     let measured_operands = sample.operands.is_some();
     let measured = sample.value.is_some() || measured_operands || sample.leaves.is_some();

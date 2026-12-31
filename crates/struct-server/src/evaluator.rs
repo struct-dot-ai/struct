@@ -24,6 +24,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use struct_evaluator::delivery::cards::ChartSeries;
+use struct_evaluator::delivery::units::{MetricDisplay, MetricUnits, Monitor};
 
 use struct_monitor_evaluator::app::{Readiness as OwnReadiness, EXIT_STARTUP_REFUSED};
 use struct_monitor_evaluator::event::Event;
@@ -97,14 +98,15 @@ pub fn settings(config: &Config) -> Result<struct_evaluator::Settings, StartErro
     Ok(settings)
 }
 
-/// The alert card's chart series, read with `app` (the API's, when this process serves it) or with
-/// the API's stores built for the evaluator; `None`, said once, when they can't be.
+/// The alert card's chart series and its metrics' units, read with `app` (the API's, when this
+/// process serves it) or with the API's stores built for the evaluator; `None`, said once, when they
+/// can't be.
 pub fn chart_series(
     app: Option<struct_api::App>,
     config: &Config,
     keys: Arc<dyn struct_api::store::KeyStore>,
     pool: Option<&sqlx::PgPool>,
-) -> Option<Arc<dyn ChartSeries>> {
+) -> Option<Arc<ApiSeries>> {
     let app = match app {
         Some(app) => app,
         None => {
@@ -137,8 +139,18 @@ pub fn template_names(app: Option<&struct_api::App>) -> BTreeMap<String, String>
     }
 }
 
-/// The API's monitor chart, as the alert card reads it.
-struct ApiSeries(struct_api::App);
+/// The API's monitor chart and metric catalog, as the alert card reads them.
+pub struct ApiSeries(struct_api::App);
+
+impl MetricUnits for ApiSeries {
+    fn read(
+        &self,
+        condition: &Monitor,
+    ) -> Pin<Box<dyn Future<Output = Result<MetricDisplay, String>> + Send + 'static>> {
+        let (app, condition) = (self.0.clone(), condition.clone());
+        Box::pin(async move { struct_api::routes::metric_labels(&app, &condition).await })
+    }
+}
 
 impl ChartSeries for ApiSeries {
     fn read(

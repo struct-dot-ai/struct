@@ -1191,12 +1191,7 @@ async fn card_labels(
     doc: &Monitor,
     request_deadline: tokio::time::Instant,
 ) -> MetricDisplay {
-    let mut metrics: Vec<String> = Vec::new();
-    for metric in doc.queries.iter().filter_map(|query| query.metric.as_ref()) {
-        if !metric.metric.is_empty() && !metrics.contains(&metric.metric) {
-            metrics.push(metric.metric.clone());
-        }
-    }
+    let metrics = metrics_read(doc);
     let budget = card_catalog_budget(request_deadline);
     let Some(telemetry) = telemetry.filter(|_| !metrics.is_empty() && !budget.is_zero()) else {
         return no_metric_display();
@@ -1223,16 +1218,44 @@ async fn card_labels(
     }
 }
 
+/// The metrics `doc`'s queries read, each once.
+fn metrics_read(doc: &Monitor) -> Vec<String> {
+    let mut metrics: Vec<String> = Vec::new();
+    for metric in doc.queries.iter().filter_map(|query| query.metric.as_ref()) {
+        if !metric.metric.is_empty() && !metrics.contains(&metric.metric) {
+            metrics.push(metric.metric.clone());
+        }
+    }
+    metrics
+}
+
+/// What the installation's metric catalog says of the metrics `doc`'s queries read, for the alert
+/// card Struct sends: what the preview's card is worded with ([`card_labels`]), or why the catalog
+/// couldn't be read. How long it may take is the caller's to say.
+pub async fn metric_labels(app: &App, doc: &Monitor) -> Result<MetricDisplay, String> {
+    let metrics = metrics_read(doc);
+    let Some(telemetry) = app.telemetry().filter(|_| !metrics.is_empty()) else {
+        return Ok(no_metric_display());
+    };
+    room::advisory(catalog::listed_metrics(telemetry, &metrics))
+        .await
+        .map(catalog_labels)
+        .map_err(|error| catalog_failure(&error))
+}
+
 /// The labels the hosted lookup makes of the metrics its listing holds (`metric_display` and the
 /// card's `_label`): each metric's instrument unit in the condition language's spelling
 /// ([`standard_unit`], which reads an unspecified unit from a conventional suffix of the metric's
-/// name, such as `_seconds`), with its description, without its surrounding whitespace, beside it.
+/// name, such as `_seconds`; a `1` only for a metric named as a fraction,
+/// [`struct_ql::units::metric_unit`]), with its description, without its surrounding whitespace,
+/// beside it.
 /// A metric left without a unit gets no label: an instrument's description is a sentence, not
 /// words for one.
 fn catalog_labels(listed: Vec<CatalogMetric>) -> MetricDisplay {
     let mut display = no_metric_display();
     for metric in listed {
         let unit = standard_unit(Some(&metric.unit), Some(&metric.name));
+        let unit = struct_ql::units::metric_unit(unit, &metric.name);
         let description = Some(strip(&metric.description)).filter(|text| !text.is_empty());
         if let Some(label) = MetricLabel::from_catalog(None, unit.as_deref(), description) {
             display.labels.insert(metric.name, label);
@@ -2335,6 +2358,43 @@ mod tests {
         );
     }
 
+    /// A value sent with the unit `1` is a percentage only for a metric named as a fraction: a count
+    /// sent with it, a limit and a reading of it keep their plain numbers.
+    #[test]
+    fn a_count_sent_with_the_unit_1_keeps_its_plain_number_and_a_fraction_is_a_percentage() {
+        let cases = [
+            ("queue.depth", "1", 100.0, 340.0, "340", "100"),
+            ("jobs_total", "1", 100.0, 340.0, "340", "100"),
+            ("ratio.failures", "1", 100.0, 340.0, "340", "100"),
+            ("queue.depth", "Count", 100.0, 340.0, "340", "100"),
+            ("system.cpu.utilization", "1", 0.9, 0.93, "93%", "90%"),
+            (
+                "k8s.pod.cpu_limit_utilization",
+                "1",
+                0.9,
+                1.5,
+                "150%",
+                "90%",
+            ),
+            ("Cache.Hit.Ratio", " 1 ", 0.9, 0.93, "93%", "90%"),
+            ("cache_hit_ratio", "", 0.9, 0.93, "93%", "90%"),
+            ("system.cpu.utilization", "", 0.9, 0.93, "0.93", "0.9"),
+            ("system.cpu.utilization", "%", 90.0, 93.0, "93%", "90%"),
+        ];
+        for (metric, unit, limit, value, shown, shown_limit) in cases {
+            let sample = PreviewSample {
+                value: Some(value),
+                ..PreviewSample::default()
+            };
+            let card = card_source(gauge(metric, limit), None, None)
+                .card(&sample, &catalog_labels(vec![listed(metric, unit, "")]))
+                .unwrap();
+            assert_eq!(card.headline, format!("{metric} is at {shown}"), "{unit:?}");
+            let limit = format!(" \u{b7} limit {shown_limit} \u{b7} ");
+            assert!(card.byline.contains(&limit), "{metric}: {}", card.byline);
+        }
+    }
+
     /// A reader whose every read takes `delay` and then fails, and counts its reads, in the scope
     /// of an in-memory reader.
     struct Slow {
@@ -2413,6 +2473,36 @@ mod tests {
             no_metric_display()
         );
         assert!(!memory.asked().is_empty());
+    }
+
+    /// The card Struct sends asks the same: nothing for a document without a metric query or an
+    /// installation without telemetry, and a listing that can't be read says why.
+    #[tokio::test]
+    async fn the_sent_card_s_labels_are_read_for_a_metric_query_and_a_failed_read_says_why() {
+        let app = || {
+            App::new(crate::AppParts {
+                store: Arc::new(crate::store::MemoryStore::new()),
+                clock: Arc::new(crate::time::FixedClock::new(at(0))),
+                signing_secret: crate::auth::signing::SigningSecret {
+                    key_id: "k1".into(),
+                    secret: [7; 32],
+                },
+                verify_only: Vec::new(),
+                config: crate::ApiConfig::default(),
+            })
+        };
+        let slow = Slow::new(std::time::Duration::ZERO);
+        let reading = app().with_telemetry(Telemetry::new(slow.clone()));
+        let bytes = decoded(gauge("memory.usage", 1.0));
+        assert_eq!(metric_labels(&app(), &bytes).await, Ok(no_metric_display()));
+        assert_eq!(
+            metric_labels(&reading, &decoded(burst())).await,
+            Ok(no_metric_display())
+        );
+        assert_eq!(slow.reads(), 0);
+        let why = metric_labels(&reading, &bytes).await.unwrap_err();
+        assert!(!why.is_empty());
+        assert!(slow.reads() > 0);
     }
 
     /// The catalog has the hosted 2 seconds at most, and never the answer's own 2 seconds at the

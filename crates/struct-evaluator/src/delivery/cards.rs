@@ -48,7 +48,8 @@
 //!   service draws a card it doesn't offer mutes on. Without a web address
 //!   (`STRUCT_WEB_URL`), Open in Struct is taken out too, since it would link nowhere; an actions
 //!   block left with no button is left out.
-//! - **No metric or model catalog, no time zone.** The card names a metric by its own name, says
+//! - **No model catalog, no time zone.** The card shows a metric's value in the unit it was sent
+//!   with ([`super::units`]), and names the metric by its own name. It says
 //!   nothing of a deprecated model, and reads times as UTC, as the hosted card does when its
 //!   catalogs have nothing to say.
 
@@ -1467,9 +1468,13 @@ impl NativeSender {
     /// check that edits a card is not a delivery and never fails one.
     pub(super) async fn card_sends(&self, jobs: Jobs<'_>) -> Vec<Sent> {
         let per_send = self.notifier.limits().per_send;
-        let Some(facts) = jobs.facts else {
+        let idle = jobs.sends.is_empty() && jobs.refreshes.is_empty();
+        let Some(facts) = jobs.facts.filter(|_| !idle) else {
             return Vec::new();
         };
+        // At most half the time to spare, so that a slow catalog never leaves too little to send in.
+        let spare = jobs.deadline.saturating_duration_since(Instant::now() + per_send);
+        let facts = &self.with_units(facts.clone(), spare / 2).await;
         let operate = |receiver: &Receiver, start: CardEvent| {
             let token = match &receiver.destination {
                 Destination::Slack(slack) => slack.token.clone(),

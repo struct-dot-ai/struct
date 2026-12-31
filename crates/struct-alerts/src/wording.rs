@@ -401,20 +401,7 @@ pub fn fill_presentation_text(template: &str, slots: &Slots<'_>) -> Option<Optio
     if let Some(current) = slots.current {
         values.insert(slots.on.to_string(), Some(current));
     }
-    let mut metric_units: BTreeMap<String, String> = BTreeMap::new();
-    for query in &slots.doc.queries {
-        let Some(metric) = &query.metric else {
-            continue;
-        };
-        let unit = slots
-            .metric_display
-            .label(&metric.metric)
-            .and_then(|label| label.unit.as_deref())
-            .filter(|unit| !unit.is_empty());
-        if let Some(unit) = unit {
-            metric_units.insert(metric.metric.clone(), unit.to_string());
-        }
-    }
+    let metric_units = units::metric_units(slots.doc, slots.metric_display);
     let unit_of = |name: &str| -> Option<String> {
         if name == VALUE_SLOT || name == slots.on {
             return slots.shown_unit.map(str::to_string);
@@ -534,7 +521,8 @@ pub fn analyze_ratio<'d>(
 /// document, the firing's facts and what the card says around the sentence.
 ///
 /// - The value named is the facts' `current`, else [`WordingInput::fallback_value`], written in
-///   [`WordingInput::unit`], else in the unit the metric catalog gives the compared query's metric.
+///   [`WordingInput::unit`], else a metric query's in the unit the metric catalog gives the metric,
+///   per second for a rate ([`units::output_unit`]).
 /// - The limit and the window go to the small line. The window is the compared query's own, else
 ///   (for a formula) the one window its unshifted queries share, else the monitor's, else
 ///   [`WordingInput::window_seconds`]. A count of log lines that isn't shifted (and isn't about new
@@ -558,13 +546,12 @@ pub fn condition_wording(
     let on = detect.on.as_str();
     let query = doc.queries.iter().find(|query| query.name == on);
     let formula = doc.formulas.iter().find(|formula| formula.name == on);
-    let label_unit = query
-        .and_then(|query| query.metric.as_ref())
-        .and_then(|metric| input.metric_display.label(&metric.metric))
-        .and_then(|label| label.unit.clone());
     let shown_unit = match input.unit.filter(|unit| !unit.is_empty()) {
         Some(unit) => Some(unit.to_string()),
-        None => label_unit,
+        None if query.is_some_and(|query| query.metric.is_some()) => {
+            units::output_unit(doc, on, &units::metric_units(doc, input.metric_display))
+        }
+        None => None,
     };
     let value = format::with_unit(current, shown_unit.as_deref())?;
     let limit = limit_text(
