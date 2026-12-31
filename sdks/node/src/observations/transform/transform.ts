@@ -412,6 +412,9 @@ function transformUnsafe(
         ordered.push({ seq: ret.seq, apply: () => recordReturn(edits, source, ret.node, own.result) });
       }
     }
+    for (const { node, seq } of info.finalizers) {
+      ordered.push({ seq, apply: () => restoreReturn(edits, node, own) });
+    }
   }
   ordered.sort((a, b) => a.seq - b.seq);
   for (const edit of ordered) edit.apply();
@@ -485,6 +488,11 @@ interface ReturnInfo {
   seq: number;
 }
 
+interface Finalizer {
+  node: t.BlockStatement;
+  seq: number;
+}
+
 interface FunctionInfo {
   node: FunctionNode;
   seq: number;
@@ -502,6 +510,8 @@ interface FunctionInfo {
    * or a `catch` swallows what closing a `for...of` iterator throws.
    */
   cancellableReturn: boolean;
+  /** The `finally` blocks with a return that a `catch` in the same block can cancel. */
+  finalizers: Set<Finalizer>;
   /** The function body directly calls or references an NFT-traced Node API. */
   fileTracing: boolean;
 }
@@ -837,9 +847,9 @@ class Walker {
   private seq = 0;
   /**
    * Inside the current function: 'P' for the block or catch of a `try` that has a
-   * `finally`, 'F' for a `finally` block, 'C' for a `try` with only a catch, outermost first.
+   * `finally`, the `finally` block itself, 'C' for a `try` with only a catch, outermost first.
    */
-  private tries: ('P' | 'F' | 'C')[] = [];
+  private tries: ('P' | Finalizer | 'C')[] = [];
   /** Nearest enclosing named FunctionInfo, preserved across unnamed callbacks. */
   private tracingOwner: FunctionInfo | null = null;
 
@@ -1199,20 +1209,21 @@ class Walker {
         this.visit(node.handler, path, null, owner, ignored);
         this.tries.pop();
         if (node.finalizer) {
-          this.tries.push('F');
+          this.tries.push({ node: node.finalizer, seq: this.seq++ });
           this.visit(node.finalizer, path, null, owner, ignored);
           this.tries.pop();
         }
         return;
       }
       case 'ReturnStatement':
-        // A return inside a `finally` that a nested `finally` can cancel would leave
-        // the candidate at its value while an outer return resumes: refuse those.
+        // A return inside a `finally` that is cancelled there would leave the candidate at its
+        // value while an outer return resumes. Refuse those a nested `finally` can cancel. For
+        // those only a `catch` can, the `finally` restores the candidate.
         if (owner) {
-          const finallyAt = this.tries.indexOf('F');
-          if (finallyAt !== -1 && this.tries.indexOf('P', finallyAt + 1) !== -1) {
-            owner.finallyReturn = true;
-          }
+          const finalizer = this.tries.find((entry) => typeof entry === 'object');
+          const inside = finalizer ? this.tries.slice(this.tries.indexOf(finalizer) + 1) : [];
+          if (inside.includes('P')) owner.finallyReturn = true;
+          else if (finalizer && inside.includes('C')) owner.finalizers.add(finalizer);
           if (this.tries.length > 0) owner.cancellableReturn = true;
         }
         if (owner) owner.returns.push({ node, seq: this.seq++ });
@@ -1318,6 +1329,7 @@ class Walker {
         container,
         finallyReturn: false,
         cancellableReturn: false,
+        finalizers: new Set(),
         fileTracing: this.scopeTable?.exhausted ?? false,
       };
       if (info.fileTracing) this.hasFileTracing = true;
@@ -1992,4 +2004,18 @@ function recordReturn(
     const closed = source[node.end! - 1] === ';';
     edits.appendRight(node.start! + 'return'.length, ` ${result}=void 0${closed ? '' : ';'}`);
   }
+}
+
+/**
+ * When a `finally` block runs to its end, the return it interrupted goes on, so the candidate is
+ * again what it was at the block's start. The error's name is free there: only the guard's own
+ * `catch` uses it, outside the body.
+ */
+function restoreReturn(
+  edits: MagicString,
+  block: t.BlockStatement,
+  { result, error: interrupted }: CallLocals
+): void {
+  edits.appendRight(block.start! + 1, `let ${interrupted}=${result};`);
+  edits.prependLeft(block.end! - 1, `;${result}=${interrupted}`);
 }

@@ -650,6 +650,10 @@ export function continueCancels() { for (let i = 0; i < 2; i++) { try { return '
 export function labeledBreak() { outer: for (;;) { for (;;) { try { return 'stale'; } finally { break outer; } } } }
 export function bareReturnAfterCancel() { for (;;) { try { return 'stale'; } finally { break; } } return; }
 export function closeThrows() { try { for (const x of { [Symbol.iterator]: () => ({ next: () => ({ done: false, value: 'stale' }), return() { throw new Error('close'); } }) }) return x; } catch {} }
+const closing = { [Symbol.iterator]: () => ({ next: () => ({ done: false, value: 'stale' }), return() { throw new Error('close'); } }) };
+export function closeThrowsInFinally() { try { return 'outer'; } finally { try { for (const x of closing) return x; } catch {} } }
+export function closeThrowsThenBreaks() { try { return 'outer'; } finally { done: try { void 0; } finally { try { for (const x of closing) return x; } catch {} break done; } } }
+export function closesInFinally() { try { return 'outer'; } finally { try { for (const x of ['inner']) return x; } catch {} } }
 export function early(a: boolean) { if (a) return 'early'; return 'late'; }
 export function fallThrough() { const x = 1; void x; }
 export function throwsValue() { throw 'a string'; }
@@ -662,6 +666,7 @@ export async function asyncValue() { return 1; }
 export async function asyncThrowBefore() { throw new Error('before'); }
 export async function asyncThrowAfter() { await null; throw new Error('after'); }
 export async function asyncFinallyOverride() { try { await null; return 'first'; } finally { return 'second'; } }
+export async function asyncCloseThrowsInFinally() { try { await null; return 'outer'; } finally { try { for await (const x of closing) return x; } catch {} } }
 export async function asyncBreakCancels() { for (;;) { try { await null; return 'stale'; } finally { break; } } return 'after'; }
 const shared = Promise.resolve('p');
 export async function asyncReturnsPromise() { return shared; }
@@ -680,6 +685,9 @@ describe('exactly one ending per call', () => {
     ['labeledBreak', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
     ['bareReturnAfterCancel', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
     ['closeThrows', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
+    ['closeThrowsInFinally', [], { ok: true, value: 'outer' }, { kind: 0, value: 'outer' }],
+    ['closeThrowsThenBreaks', [], { ok: true, value: 'outer' }, { kind: 0, value: 'outer' }],
+    ['closesInFinally', [], { ok: true, value: 'inner' }, { kind: 0, value: 'inner' }],
     ['early', [true], { ok: true, value: 'early' }, { kind: 0, value: 'early' }],
     ['early', [false], { ok: true, value: 'late' }, { kind: 0, value: 'late' }],
     ['fallThrough', [], { ok: true, value: undefined }, { kind: 0, value: undefined }],
@@ -872,6 +880,7 @@ describe('exactly one ending per call', () => {
   it.each([
     ['asyncValue', { ok: true, value: 1 }, 0, 1],
     ['asyncFinallyOverride', { ok: true, value: 'second' }, 0, 'second'],
+    ['asyncCloseThrowsInFinally', { ok: true, value: 'outer' }, 0, 'outer'],
     ['asyncBreakCancels', { ok: true, value: 'after' }, 0, 'after'],
     ['asyncExprArrow', { ok: true, value: 5 }, 0, 5],
   ] as const)('async %s', async (name, outcome, kind, value) => {
