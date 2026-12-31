@@ -7,6 +7,9 @@ it('opens the shared CLI setup from an empty list without copying the key or sen
   const requests = stubServer(({ url }) => {
     if (url === '/api/monitors/') return json(200, { monitors: [] });
     if (url.startsWith('/api/monitors/firings?')) return json(200, { firings: [], hasMore: false });
+    if (url.startsWith('/api/telemetry/services')) {
+      return json(200, { since: '2026-12-22T09:00:00Z', services: [], truncated: false });
+    }
     if (url === '/api/telemetry/query') return json(200, { ok: true, result: { rows: [] } });
     return json(404, {});
   });

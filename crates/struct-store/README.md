@@ -17,7 +17,7 @@ They need PostgreSQL 13 or newer and no extensions; the tests run on PostgreSQL 
 | `0004_monitor_evaluator_jobs.sql` | `monitor_evaluator_jobs`, with the cleanup job's row |
 | `0005_keys.sql` | `keys` (the administrator key, API keys and ingest keys, stored as SHA-256 hashes), `observation_read_grants` and `ingest_key_signing_secrets` |
 | `0006_settings.sql` | `settings` (retained unused from the removed Observations switch until a follow-up migration drops it) |
-| `0007_observation_scope_archive_state.sql` | Archive fields on `observation_scopes`. They exist for reads and can be set by whatever manages scopes around the server; this server has no archive action. A publication into an archived scope reopens it, as the hosted API does |
+| `0007_observation_scope_archive_state.sql` | Archive fields on `observation_scopes`: `PUT /observations/scopes/{scope_id}/archive` sets them, and a publication into an archived scope reopens it, as in the hosted API |
 | `0041_dashboards.sql` | `dashboards`, `dashboard_versions` and `dashboard_home` (the installation's home dashboard) |
 | `0042_slos.sql` | `slos`, the service level objectives and their burn alert monitor IDs |
 | `0043_synthetic_monitors.sql` | `synthetic_monitors`, the scheduled checks and their last results |

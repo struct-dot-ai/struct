@@ -18,9 +18,14 @@ import { SERVICES_DEFAULT_RANGE, serviceLink } from './serviceLinks';
 import { useServices } from './source';
 import type { ReactNode } from 'react';
 
+function useNoSignals(): undefined {
+  return undefined;
+}
+
 export function ServicesList({ setup }: { setup?: ReactNode }) {
   const {
     useInventory,
+    useSignals = useNoSignals,
     useRead,
     useMonitors,
     RangeChart,
@@ -32,11 +37,18 @@ export function ServicesList({ setup }: { setup?: ReactNode }) {
   const tableDocument = useMemo(() => servicesTableDocument(time.window), [time.window]);
   const table = useRead(tableDocument);
   const inventory = useInventory();
+  const signals = useSignals(time);
   const monitors = useMonitors();
 
   const rows = useMemo(
-    () => serviceRows(inventory.names, readTable(table.data?.result), monitors.byService),
-    [table.data, inventory.names, monitors.byService]
+    () =>
+      serviceRows(
+        inventory.names,
+        readTable(table.data?.result),
+        monitors.byService,
+        signals?.byService
+      ),
+    [table.data, inventory.names, monitors.byService, signals?.byService]
   );
 
   const tileNames = useMemo(() => attentionNames(rows), [rows]);
@@ -58,9 +70,13 @@ export function ServicesList({ setup }: { setup?: ReactNode }) {
 
   const { shown, attention, healthy } = arrangeRows(rows, search);
 
-  const pending = table.isPending || inventory.read.isPending || monitors.isPending;
+  const pending =
+    table.isPending ||
+    inventory.read.isPending ||
+    monitors.isPending ||
+    (signals?.read.isPending ?? false);
   // Explore's words fit only a telemetry read; the monitors list says what its server said, or nothing.
-  const readFailure = table.error ?? inventory.read.error;
+  const readFailure = table.error ?? inventory.read.error ?? signals?.read.error;
   const failure = readFailure ?? monitors.error;
 
   let body;
@@ -73,6 +89,9 @@ export function ServicesList({ setup }: { setup?: ReactNode }) {
         onRetry={() => {
           void table.refetch();
           void inventory.read.refetch();
+          if (signals && !signals.sharesInventory) {
+            void signals.read.refetch();
+          }
           void monitors.refetch();
           retrySparks();
         }}
@@ -122,6 +141,8 @@ export function ServicesList({ setup }: { setup?: ReactNode }) {
         onRetrySparks={retrySparks}
         trafficTruncated={isTruncated(table.data?.result)}
         inventoryTruncated={inventory.truncated}
+        signalsWindow={signals?.window}
+        signalsTruncated={signals?.truncated}
       />
     );
   }

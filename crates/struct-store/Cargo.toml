@@ -34,10 +34,11 @@ band-training = ["dep:struct-ql", "dep:chrono", "dep:serde_json", "sqlx/chrono",
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "signal", "test-util"] }
 # tests/observations.rs publishes one draft from several tasks at once, and reads packages back;
-# the example logs.
+# the example logs, and tests/observations.rs reads the audit records it wrote.
 futures-util = "0.3"
 flate2 = "1"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "json"] }
 # tests/observation_reads_stores.rs: the Observation routes that read telemetry over this crate's
 # PostgreSQL and a ClickHouse migrated by struct-telemetry's runner, read through Struct QL.
 struct-ql = { path = "../struct-ql" }

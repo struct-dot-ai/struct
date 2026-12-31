@@ -51,7 +51,7 @@ test('route every projected operation to the correct Cloud origin', () => {
     'POST /dashboards/{dashboard_id}/restore',
   ]);
   const routes = new Set(OBSERVABILITY_ROUTES.map(key));
-  assert.equal(routes.size, 88);
+  assert.equal(routes.size, 92);
   assert.equal(routes.size, OBSERVABILITY_ROUTES.length);
   if (!process.env.STRUCT_CLI_CONTRACTS) {
     assert.equal(cloud.length, 193);
@@ -107,6 +107,9 @@ test('sign-in, /me, MCP and the later operations stay on the API server', () => 
     ['GET', '/me'],
     ['POST', '/oauth/token'],
     ['GET', '/tenant/me'],
+    ['GET', '/explore/saved-queries/q1'],
+    ['PATCH', '/explore/saved-queries'],
+    ['DELETE', '/explore/saved-queries/q1/extra'],
     ['GET', '/telemetry/usage'],
     ['GET', '/notification-groups/phone-numbers'],
     ['GET', '/notification-groups/pagerduty-services'],
@@ -194,6 +197,10 @@ test('each call reaches its server with the login and the CLI’s version', asyn
   await axios.post('/telemetry/query', { queries: [] }, options());
   await axios.get('/dashboards', options());
   await axios.post('/dashboards/d1/restore', {}, options());
+  await axios.get('/explore/saved-queries?signal=logs', options());
+  await axios.post('/explore/saved-queries', {}, options());
+  await axios.patch('/explore/saved-queries/q1', {}, options());
+  await axios.delete('/explore/saved-queries/q1', options());
   await axios.post('/slos/preview', {}, options());
   await axios.get('/slos/panel', options());
   await axios.get('/telemetry/usage', options());
@@ -209,6 +216,10 @@ test('each call reaches its server with the login and the CLI’s version', asyn
       'obs POST /api/telemetry/query',
       'obs GET /api/dashboards',
       'obs POST /api/dashboards/d1/restore',
+      'obs GET /api/explore/saved-queries?signal=logs',
+      'obs POST /api/explore/saved-queries',
+      'obs PATCH /api/explore/saved-queries/q1',
+      'obs DELETE /api/explore/saved-queries/q1',
       'obs POST /api/slos/preview',
       'obs GET /api/slos/panel',
       'api GET /api/telemetry/usage',

@@ -1,3 +1,4 @@
+import { compactNumber } from '../../format';
 import type { MonitorThreshold, MonitorTimeseriesBucket, MonitorTimeseriesResult } from '../models';
 
 export const TILE_WINDOW_SECONDS = 6 * 60 * 60;
@@ -131,12 +132,11 @@ export function tileLine(result: MonitorTimeseriesResult, windowEnd: number): Ti
   return { now, points, top, bottom, limit, shades };
 }
 
-const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
 const plain = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 3 });
 
 /** A number in few characters: 0.42, 3.8, 212, 1,500, 3.1M. */
 export function formatNumber(value: number): string {
-  return Math.abs(value) >= 10_000 ? compact.format(value) : plain.format(value);
+  return Math.abs(value) >= 10_000 ? compactNumber.format(value) : plain.format(value);
 }
 
 /** "3.8 /s", "0.42%", "212 ms": a value with the unit the server names. */

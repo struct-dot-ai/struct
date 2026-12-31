@@ -826,6 +826,39 @@ pub fn create_draft(body: Option<&Value>) -> Result<CreateDraftRequest, ApiError
     }
 }
 
+/// The body of `PUT /observations/scopes/{scope_id}/archive`: the scope as the caller saw it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveScopeRequest {
+    pub expected_head_revision: i64,
+    pub expected_archive_version: i64,
+}
+
+/// Its problems go after the path's, as the hosted API lists them. A number past what a scope can
+/// hold is valid there and matches no scope, so it reads as the largest one.
+pub fn archive_scope(issues: &mut Issues, body: Option<&Value>) -> ArchiveScopeRequest {
+    let root = Path::body();
+    let object = match body {
+        Some(Value::Object(object)) => object,
+        Some(other) => {
+            model_type(issues, &root, other);
+            return ArchiveScopeRequest::default();
+        }
+        None => {
+            issues.missing(&root, Value::Null);
+            return ArchiveScopeRequest::default();
+        }
+    };
+    let mut number = |alias: &str, name: &str| {
+        required(issues, &root, object, alias, name)
+            .and_then(|(place, value)| lax_int(issues, &place, value, Some(0), None))
+            .unwrap_or(i64::MAX)
+    };
+    ArchiveScopeRequest {
+        expected_head_revision: number("expectedHeadRevision", "expected_head_revision"),
+        expected_archive_version: number("expectedArchiveVersion", "expected_archive_version"),
+    }
+}
+
 /// The body of `POST /observations/validate`: `{"document": <text>}`.
 pub fn validate_document(body: Option<&Value>) -> Result<String, ApiError> {
     let object = body_object(body)?;
