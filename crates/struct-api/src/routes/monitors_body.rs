@@ -1341,46 +1341,15 @@ pub(crate) fn aware_datetime_query(
     name: &str,
     values: &HashMap<String, String>,
 ) -> Option<DateTime<Utc>> {
-    let raw = values.get(name)?;
-    let at = Path::query(name);
-    let value = Value::String(raw.clone());
-    let parsed = v::datetime(issues, &at, &value)?;
-    if !has_offset(raw) {
-        issues.push(
-            "timezone_aware",
-            &at,
-            "Input should have timezone info",
-            value,
-            None,
-        );
-        return None;
-    }
-    Some(parsed)
-}
-
-/// Whether time text names its offset (`Z` or `±hh:mm`), or is Unix time, which is UTC.
-fn has_offset(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed
-        .trim_start_matches('-')
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b == b'.')
-    {
-        return true;
-    }
-    if trimmed.ends_with(['Z', 'z']) {
-        return true;
-    }
-    // An offset after the time part: the last `+` or `-` past the date's own dashes.
-    trimmed
-        .get(10..)
-        .is_some_and(|time| time.contains('+') || time.contains('-'))
+    let value = Value::String(values.get(name)?.clone());
+    v::aware_datetime(issues, &Path::query(name), &value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::receivers::ServerReceivers;
+    use crate::validation::has_offset;
 
     fn problems(error: ApiError) -> Value {
         error.body()["detail"].clone()

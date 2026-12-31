@@ -696,6 +696,57 @@ async fn an_ingest_key_made_here_reads_configuration_for_its_pairs_only() {
 }
 
 #[tokio::test]
+async fn a_time_outside_the_years_1_to_9999_is_refused_in_a_body_and_a_query() {
+    let server = server().await;
+    let after = "dates after 9999 are not supported as unix timestamps";
+    let before = "dates before 0000 are not supported as unix timestamps";
+    let year_0 = "year 0 is out of range";
+    for (value, reason) in [
+        (json!(1_766_200_000_000_000_i64), after),
+        (json!(-62_135_596_801_000_i64), year_0),
+        (json!(-1e14), before),
+        (json!("0000-01-01"), year_0),
+    ] {
+        let body = json!({"name": "k", "scopes": ["telemetry:read"], "expiresAt": value});
+        let refused = server
+            .manage("POST", "/api/api-keys/", Some(body), 422)
+            .await;
+        assert_eq!(
+            refused,
+            json!({"detail": [{"type": "datetime_parsing", "loc": ["body", "expiresAt"], "input": value,
+                "msg": format!("Input should be a valid datetime, {reason}"), "ctx": {"error": reason}}]})
+        );
+    }
+    let kept = server.manage("GET", "/api/api-keys/", None, 200).await;
+    assert_eq!(kept["pagination"]["total_items"], 0);
+
+    for (since, kind, msg, reason) in [
+        (
+            "1766200000000000.5",
+            "datetime_from_date_parsing",
+            "Input should be a valid datetime or date, dates after 9999 are not supported as unix timestamps",
+            Some(after),
+        ),
+        (
+            "0000-12-31T23:30:00-01:00",
+            "datetime_parsing",
+            "Input should be a valid datetime, year 0 is out of range",
+            Some(year_0),
+        ),
+        ("0000-01-01", "timezone_aware", "Input should have timezone info", None),
+    ] {
+        let path = format!("/api/monitors/firings?since={since}");
+        let mut expected =
+            json!({"type": kind, "loc": ["query", "since"], "input": since, "msg": msg});
+        if let Some(reason) = reason {
+            expected["ctx"] = json!({"error": reason});
+        }
+        let refused = server.manage("GET", &path, None, 422).await;
+        assert_eq!(refused, json!({"detail": [expected]}));
+    }
+}
+
+#[tokio::test]
 async fn a_key_stops_signing_in_when_it_expires() {
     let server = server().await;
     let created = send(

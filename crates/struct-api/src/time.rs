@@ -7,8 +7,11 @@
 
 use std::sync::Mutex;
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, TimeZone, Utc,
+};
 use serde::Serializer;
+use serde_json::Number;
 
 /// Where the server reads the time. Tests use [`FixedClock`].
 pub trait Clock: Send + Sync + 'static {
@@ -98,17 +101,48 @@ pub fn parse_datetime_text(text: &str) -> Result<DateTime<Utc>, &'static str> {
             return whole;
         }
         if let Some(at) = text.parse::<f64>().ok().and_then(datetime_from_number) {
-            return Ok(at);
+            return in_years_held(at);
         }
     }
-    if let Some(at) = parse_datetime(text.as_bytes()) {
-        return Ok(at);
+    let at = match parse_datetime(text.as_bytes()) {
+        Some(at) => at,
+        None => {
+            let date = parse_date_prefix(text.as_bytes())?;
+            if text.len() > 10 {
+                return Err("unexpected extra characters at the end of the input");
+            }
+            Utc.from_utc_datetime(&date.and_time(NaiveTime::MIN))
+        }
+    };
+    // The year as written counts, whatever year its offset makes it in UTC.
+    if text.starts_with("0000") {
+        return Err(IN_YEAR_0);
     }
-    let date = parse_date_prefix(text.as_bytes())?;
-    if text.len() > 10 {
-        return Err("unexpected extra characters at the end of the input");
+    Ok(at)
+}
+
+/// Unix time in the years 1 to 9999, which Python's `datetime` holds, or the hosted API's refusal.
+fn in_years_held(at: DateTime<Utc>) -> Result<DateTime<Utc>, &'static str> {
+    match at.year() {
+        1..=9999 => Ok(at),
+        0 => Err(IN_YEAR_0),
+        ..0 => Err(BEFORE_YEAR_0),
+        _ => Err(AFTER_YEAR_9999),
     }
-    Ok(Utc.from_utc_datetime(&date.and_time(NaiveTime::MIN)))
+}
+
+/// A JSON number given for a datetime, or why the hosted API refuses it: a whole number of
+/// milliseconds exactly, any other number as [`datetime_from_number`] reads it.
+pub fn unix_time(number: &Number) -> Result<DateTime<Utc>, &'static str> {
+    if let Some(whole) = number.as_i64().and_then(whole_milliseconds) {
+        return whole;
+    }
+    let number = number.as_f64().unwrap_or(f64::INFINITY);
+    match datetime_from_number(number) {
+        Some(at) => in_years_held(at),
+        None if number < 0.0 => Err(BEFORE_YEAR_0),
+        None => Err(AFTER_YEAR_9999),
+    }
 }
 
 /// The hosted API's refusal of whole-number Unix time before the year 0.
@@ -132,7 +166,11 @@ fn whole_unix_time(text: &str) -> Option<Result<DateTime<Utc>, &'static str>> {
         return None;
     }
     let magnitude: i64 = digits.parse().ok()?;
-    let millis = if negative { -magnitude } else { magnitude };
+    whole_milliseconds(if negative { -magnitude } else { magnitude })
+}
+
+/// A whole number large enough to be milliseconds, read exactly or refused; None for seconds.
+fn whole_milliseconds(millis: i64) -> Option<Result<DateTime<Utc>, &'static str>> {
     if millis.unsigned_abs() <= 20_000_000_000 {
         return None;
     }
@@ -262,6 +300,8 @@ fn parse_datetime(bytes: &[u8]) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn at(text: &str) -> DateTime<Utc> {
@@ -392,5 +432,57 @@ mod tests {
         // Past a signed 64-bit number the digits are read as a date, as the hosted API reads them.
         let past = parse_datetime_text("9223372036854775808").unwrap_err();
         assert_ne!(past, AFTER_YEAR_9999);
+    }
+
+    #[test]
+    fn a_time_outside_the_years_1_to_9999_is_refused() {
+        // Unix time in microseconds, which reads as milliseconds of the year 57938.
+        for (number, expected) in [
+            (json!(1_766_200_000_000_000_i64), Err(AFTER_YEAR_9999)),
+            (json!(1_766_200_000_000_000.5), Err(AFTER_YEAR_9999)),
+            (json!(253_402_300_800_000_i64), Err(AFTER_YEAR_9999)),
+            (
+                json!(253_402_300_799_999_i64),
+                Ok(at("9999-12-31T23:59:59.999Z")),
+            ),
+            (json!(u64::MAX), Err(AFTER_YEAR_9999)),
+            (json!(f64::MAX), Err(AFTER_YEAR_9999)),
+            (
+                json!(-62_135_596_800_000_i64),
+                Ok(at("0001-01-01T00:00:00Z")),
+            ),
+            (json!(-62_135_596_800_001_i64), Err(IN_YEAR_0)),
+            (json!(-62_135_596_800_000.5), Err(IN_YEAR_0)),
+            (json!(-62_167_219_200_000_i64), Err(IN_YEAR_0)),
+            (json!(-62_167_219_200_001_i64), Err(BEFORE_YEAR_0)),
+            (json!(-1e14), Err(BEFORE_YEAR_0)),
+            (json!(f64::MIN), Err(BEFORE_YEAR_0)),
+            (json!(1_766_200_000), Ok(at("2025-12-20T03:06:40Z"))),
+            (
+                json!(1_766_200_000_000.5),
+                Ok(at("2025-12-20T03:06:40.0005Z")),
+            ),
+        ] {
+            let number = number.as_number().unwrap();
+            assert_eq!(unix_time(number), expected, "{number}");
+        }
+        for (text, expected) in [
+            ("0000-01-01", Err(IN_YEAR_0)),
+            ("0000-12-31T23:30:00-01:00", Err(IN_YEAR_0)),
+            ("0000-02-30", Err("day value is outside expected range")),
+            ("1766200000000000.5", Err(AFTER_YEAR_9999)),
+            ("-62135596801000.5", Err(IN_YEAR_0)),
+            // Written in those years, though in UTC it is before or past them.
+            (
+                "0001-01-01T00:30:00+01:00",
+                Ok(at("0001-01-01T00:30:00Z") - Duration::hours(1)),
+            ),
+            (
+                "9999-12-31T23:30:00-01:00",
+                Ok(at("9999-12-31T23:30:00Z") + Duration::hours(1)),
+            ),
+        ] {
+            assert_eq!(parse_datetime_text(text), expected, "{text}");
+        }
     }
 }

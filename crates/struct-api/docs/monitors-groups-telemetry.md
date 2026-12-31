@@ -42,6 +42,23 @@ group and telemetry endpoints in `contract/endpoints.json`.
   body of a body-level problem included), it reads `********`, header names kept. The same holds for
   the config fields the server's receivers name as secrets (`Receivers::secret_fields`), on monitors
   and groups for both create and update requests.
+- **Times.** A time in a body or a query parameter is a written date and time, or Unix time as a
+  number or number text: seconds, or milliseconds past 2e10 in either direction. Unix time must be
+  in the years 1 to 9999 in UTC. A written time is judged by the year as written: `0000` is refused,
+  and `0001-01-01T00:30:00+01:00` and `9999-12-31T23:30:00-01:00` are taken, though in UTC they are in
+  the years 0 and 10000. A refused time is a `422` at its field, with the reason in `msg` and
+  `ctx.error`:
+
+  | Reason | Refused | `type` |
+  |---|---|---|
+  | `year 0 is out of range` | Unix time in the year 0, and text written in the year `0000` | `datetime_parsing` |
+  | `dates before 0000 are not supported as unix timestamps` | Unix time before the year 0 | `datetime_parsing` for a number, `datetime_from_date_parsing` for text |
+  | `dates after 9999 are not supported as unix timestamps` | Unix time after the year 9999 | As for the year before 0 |
+
+  Where a time must name its offset, such as `since` and `until` of the firings lists, text without
+  one is refused for that (`timezone_aware`) whatever its year. The Observation and dashboard routes
+  answer the same `type` and `msg`, without `input` and `ctx`. The times in a query document's `range` are read by
+  [the query's own checks](#telemetry) instead.
 
 ## Monitors
 

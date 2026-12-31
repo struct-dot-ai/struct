@@ -460,43 +460,9 @@ pub fn required<'a>(
 
 /// A datetime field: ISO 8601 text or Unix seconds. Text without an offset is UTC.
 pub fn datetime(issues: &mut Issues, at: &Path, value: &Value) -> Option<DateTime<Utc>> {
-    match value {
-        Value::String(text) => match time::parse_datetime_text(text) {
-            Ok(at_time) => Some(at_time),
-            Err(reason) if reason == time::IN_YEAR_0 => {
-                issues.push(
-                    "datetime_parsing",
-                    at,
-                    format!("Input should be a valid datetime, {reason}"),
-                    value.clone(),
-                    Some(json!({ "error": reason })),
-                );
-                None
-            }
-            Err(reason) => {
-                issues.push(
-                    "datetime_from_date_parsing",
-                    at,
-                    format!("Input should be a valid datetime or date, {reason}"),
-                    value.clone(),
-                    Some(json!({ "error": reason })),
-                );
-                None
-            }
-        },
-        Value::Number(number) => match number.as_f64().and_then(time::datetime_from_number) {
-            Some(at_time) => Some(at_time),
-            None => {
-                issues.push(
-                    "datetime_parsing",
-                    at,
-                    "Input should be a valid datetime",
-                    value.clone(),
-                    None,
-                );
-                None
-            }
-        },
+    let read = match value {
+        Value::String(text) => time::parse_datetime_text(text),
+        Value::Number(number) => time::unix_time(number),
         other => {
             issues.push(
                 "datetime_type",
@@ -505,9 +471,64 @@ pub fn datetime(issues: &mut Issues, at: &Path, value: &Value) -> Option<DateTim
                 other.clone(),
                 None,
             );
-            None
+            return None;
+        }
+    };
+    let reason = match read {
+        Ok(at_time) => return Some(at_time),
+        Err(reason) => reason,
+    };
+    let (kind, expected) = if value.is_number() || reason == time::IN_YEAR_0 {
+        ("datetime_parsing", "datetime")
+    } else {
+        ("datetime_from_date_parsing", "datetime or date")
+    };
+    issues.push(
+        kind,
+        at,
+        format!("Input should be a valid {expected}, {reason}"),
+        value.clone(),
+        Some(json!({ "error": reason })),
+    );
+    None
+}
+
+/// A datetime field that must name its offset. Text without one is refused for that whatever its
+/// year, as the hosted API checks the offset before the year.
+pub fn aware_datetime(issues: &mut Issues, at: &Path, value: &Value) -> Option<DateTime<Utc>> {
+    if let Value::String(text) = value {
+        let read = time::parse_datetime_text(text);
+        if matches!(read, Ok(_) | Err(time::IN_YEAR_0)) && !has_offset(text) {
+            issues.push(
+                "timezone_aware",
+                at,
+                "Input should have timezone info",
+                value.clone(),
+                None,
+            );
+            return None;
         }
     }
+    datetime(issues, at, value)
+}
+
+/// Whether time text names its offset (`Z` or `±hh:mm`), or is Unix time, which is UTC.
+pub(crate) fn has_offset(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed
+        .trim_start_matches('-')
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return true;
+    }
+    if trimmed.ends_with(['Z', 'z']) {
+        return true;
+    }
+    // An offset after the time part: the last `+` or `-` past the date's own dashes.
+    trimmed
+        .get(10..)
+        .is_some_and(|time| time.contains('+') || time.contains('-'))
 }
 
 /// A list field with an upper length limit. Over the limit, its items are not checked. A lower
@@ -1123,6 +1144,64 @@ mod tests {
                     "input": {}, "ctx": {"error": reason}}]}),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_time_no_datetime_holds_is_refused_as_the_hosted_api_refuses_it() {
+        let after = "dates after 9999 are not supported as unix timestamps";
+        let before = "dates before 0000 are not supported as unix timestamps";
+        for (value, reason) in [
+            // Unix time in microseconds.
+            (json!(1_766_200_000_000_000_i64), after),
+            (json!(1e20), after),
+            (json!(-1e14), before),
+            (json!(-62_135_596_801_000_i64), "year 0 is out of range"),
+            (json!("0000-01-01T00:00:00Z"), "year 0 is out of range"),
+        ] {
+            let mut issues = Issues::new();
+            assert_eq!(datetime(&mut issues, &Path::body(), &value), None);
+            assert_eq!(
+                ApiError::validation(issues.into_vec()).body(),
+                json!({ "detail": [{
+                    "type": "datetime_parsing", "loc": ["body"], "input": value,
+                    "msg": format!("Input should be a valid datetime, {reason}"),
+                    "ctx": { "error": reason },
+                }] })
+            );
+        }
+    }
+
+    #[test]
+    fn a_time_that_needs_its_offset_is_asked_for_it_before_its_year_is_checked() {
+        let refused = |value: Value| {
+            let mut issues = Issues::new();
+            let read = aware_datetime(&mut issues, &Path::body(), &value);
+            assert_eq!(read, None, "{value}");
+            let body = ApiError::validation(issues.into_vec()).body();
+            assert_eq!(body["detail"].as_array().unwrap().len(), 1, "{value}");
+            body["detail"][0].clone()
+        };
+        for text in ["0000-01-01", "0000-01-01T00:00:00", "2027-01-01T00:00:00"] {
+            assert_eq!(
+                refused(json!(text)),
+                json!({"type": "timezone_aware", "loc": ["body"], "input": text,
+                    "msg": "Input should have timezone info"})
+            );
+        }
+        for (value, kind) in [
+            (json!("0000-01-01T00:00:00Z"), "datetime_parsing"),
+            (json!("-62135596801000"), "datetime_parsing"),
+            (json!(-62_135_596_801_000_i64), "datetime_parsing"),
+            (json!("0000-02-30"), "datetime_from_date_parsing"),
+            (json!(true), "datetime_type"),
+        ] {
+            assert_eq!(refused(value.clone())["type"], kind, "{value}");
+        }
+        for value in [json!("2027-01-01T00:00:00+02:00"), json!(1_830_000_000)] {
+            let mut issues = Issues::new();
+            assert!(aware_datetime(&mut issues, &Path::body(), &value).is_some());
+            assert!(issues.is_empty(), "{value}");
         }
     }
 

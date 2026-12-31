@@ -416,53 +416,16 @@ pub fn pydantic_text(instant: DateTime<Utc>, zone: FixedOffset) -> String {
     text
 }
 
+/// A time that names its offset, and the text the hosted API writes for it.
 fn aware_datetime(
     issues: &mut Issues,
     at: &Path,
     value: &Value,
 ) -> Option<(DateTime<Utc>, String)> {
-    let text = match value {
-        Value::String(text) => text.clone(),
-        Value::Number(number) => number.to_string(),
-        _ => {
-            issues.push(
-                "datetime_type",
-                at,
-                "Input should be a valid datetime",
-                value.clone(),
-                None,
-            );
-            return None;
-        }
-    };
-    match parse_aware_datetime(&text) {
-        Ok(found) => Some(found),
-        Err(AwareError::Naive) => {
-            issues.push(
-                "timezone_aware",
-                at,
-                "Input should have timezone info",
-                value.clone(),
-                None,
-            );
-            None
-        }
-        Err(AwareError::Unparsable(reason)) => {
-            let (kind, message) = if value.is_number() {
-                (
-                    "datetime_parsing",
-                    "Input should be a valid datetime".to_owned(),
-                )
-            } else {
-                (
-                    "datetime_from_date_parsing",
-                    format!("Input should be a valid datetime or date, {reason}"),
-                )
-            };
-            issues.push(kind, at, message, value.clone(), None);
-            None
-        }
-    }
+    let instant = v::aware_datetime(issues, at, value)?;
+    let offset = value.as_str().and_then(offset_seconds).unwrap_or(0);
+    let zone = FixedOffset::east_opt(offset).unwrap_or_else(|| Utc.fix());
+    Some((instant, pydantic_text(instant, zone)))
 }
 
 /// `{"expiresAt", "expiresAfterSeconds"}` with exactly one given.
@@ -986,6 +949,60 @@ mod tests {
                 {"type": "missing", "loc": ["body", "dependencies", 1, "observationId"], "msg": "Field required"},
                 {"type": "int_type", "loc": ["body", "dependencies", 1, "baselineRevision"], "msg": "Input should be a valid integer"}])
         );
+    }
+
+    #[test]
+    fn an_expiry_outside_the_years_1_to_9999_is_refused_as_the_hosted_api_refuses_it() {
+        let year_0 = "Input should be a valid datetime, year 0 is out of range";
+        let after =
+            "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps";
+        let naive = "Input should have timezone info";
+        for (value, kind, msg) in [
+            (json!("0000-01-01T00:00:00Z"), "datetime_parsing", year_0),
+            (json!(-62_135_596_801_000_i64), "datetime_parsing", year_0),
+            (json!(1_766_200_000_000_000_i64), "datetime_parsing", after),
+            (json!("0000-01-01"), "timezone_aware", naive),
+        ] {
+            let completion = json!({"expiresAt": value});
+            assert_eq!(
+                problems(with("completion", completion.clone())),
+                json!([{"type": kind, "loc": ["body", "completion", "expiresAt"], "msg": msg}])
+            );
+            assert_eq!(
+                problems(with(
+                    "operations",
+                    json!([{"kind": "setOverlayExpiry", "completion": completion}])
+                )),
+                json!([{"type": kind, "msg": msg, "loc":
+                    ["body", "operations", 0, "setOverlayExpiry", "completion", "expiresAt"]}])
+            );
+        }
+    }
+
+    #[test]
+    fn an_expiry_keeps_its_instant_and_the_offset_it_was_written_in() {
+        for (value, written) in [
+            (
+                json!("0001-01-01T00:30:00+01:00"),
+                "0001-01-01T00:30:00+01:00",
+            ),
+            (
+                json!("9999-12-31T23:30:00-01:00"),
+                "9999-12-31T23:30:00-01:00",
+            ),
+            (
+                json!(253_402_300_799_999_i64),
+                "9999-12-31T23:59:59.999000Z",
+            ),
+            (json!("1830000000"), "2027-12-28T13:20:00Z"),
+            (json!(1_830_000_000_000.5), "2027-12-28T13:20:00.000500Z"),
+        ] {
+            let body = with("completion", json!({"expiresAt": value}));
+            let draft = create_draft(Some(&body)).unwrap();
+            let (instant, text) = draft.completion.unwrap().expires_at.unwrap();
+            assert_eq!(text, written);
+            assert_eq!(parse_aware_datetime(written), Ok((instant, text)));
+        }
     }
 
     #[test]
