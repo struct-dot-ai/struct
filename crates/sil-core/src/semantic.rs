@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::diagnostics::{excerpt, Code, Diagnostic};
 use crate::json::{Object, Value};
 use crate::read::{parse_read, Read, Step};
-use crate::runtime::{is_go_identifier, Runtime};
+use crate::runtime::{go_completion, is_go_identifier, Runtime, GO_COMPLETION_ATTRIBUTE};
 use crate::schema::Path;
 
 /// The largest definition, measured as compact JSON so whitespace and key order don't count.
@@ -404,96 +404,144 @@ fn go_support(root: &Object, target: Option<&Object>, path: &Path, problems: &mu
             },
         );
     }
-    let point = root
-        .get("at")
-        .and_then(object)
-        .and_then(|at| at.get("event"))
-        .and_then(text);
-    if point != Some("enter") {
+    let phase = phase_of(root, None, false);
+    let completion = go_completion(phase.event);
+    if phase.event != "enter" && completion.is_none() {
         problems.report(Code::UnsupportedOnRuntime, &Path::Key(path, "at"), || {
-            "Go Observations support only a single function-entry point.".into()
+            "Go Observations support entry, successful return, or designated error return.".into()
         });
         return;
     }
     let capture_path = Path::Key(path, "capture");
-    let captures = root.get("capture").and_then(object);
-    if let Some(captures) = captures {
-        if captures.len() > 2 {
+    if completion.is_some() && phase.local.map(Object::len) != Some(1) {
+        problems.report(Code::UnsupportedOnRuntime, &capture_path, || {
+            "A Go completion needs exactly one scalar result.".into()
+        });
+    }
+    if let Some(captures) = phase.local {
+        if completion.is_none() && captures.len() > 2 {
             problems.report(Code::UnsupportedOnRuntime, &capture_path, || {
                 "A Go entry can capture at most two arguments.".into()
             });
         }
         for (alias, capture) in captures.iter().take(2) {
-            let valid = object(capture).is_some_and(|capture| {
-                let kind = capture.get("type").and_then(text);
-                let read = capture
-                    .get("read")
-                    .and_then(text)
-                    .and_then(|value| parse_read(value).ok());
-                matches!(
-                    read.as_ref().map(|read| (read.root, read.steps.as_slice())),
-                    Some(("args", [Step::Key(name)])) if is_go_identifier(name)
-                ) && matches!(kind, Some("bool" | "int"))
-            });
-            if !valid {
+            if !go_scalar(capture, phase.event) {
                 problems.report(
                     Code::UnsupportedOnRuntime,
                     &Path::Key(&capture_path, alias),
                     || {
-                        "Go can read only a named boolean or signed integer argument at entry."
-                            .into()
+                        if completion.is_some() {
+                            "Read one Go int, float, bool or string from result or a literal result tuple index."
+                        } else {
+                            "Go can read only a named int, float, bool or string argument at entry."
+                        }.into()
                     },
                 );
             }
         }
     }
     if let Some(when) = root.get("when") {
-        if !go_equality(when, captures) {
+        if !go_condition(when, &phase) {
             problems.report(Code::UnsupportedOnRuntime, &Path::Key(path, "when"), || {
-                "Go supports one equality between a captured field and a literal of its exact type.".into()
+                "Compare a Go capture to a literal of its exact type. Only numbers support ordering. String literals may use at most 4096 bytes.".into()
             });
         }
     }
     let valid_output = root.get("emit").and_then(object).is_some_and(|emit| {
         emit.len() == 1
-            && (emit.get("event").and_then(object).is_some_and(|event| {
-                event
-                    .get("attributes")
-                    .and_then(object)
-                    .is_none_or(|attrs| {
-                        attrs.len() <= 2
-                            && attrs
-                                .iter()
-                                .all(|(_, value)| field_reference(value).is_some())
-                    })
-            }) || matches!(items(emit.get("metrics")), [counter] if go_preview_counter(counter)))
+            && (emit
+                .get("event")
+                .and_then(object)
+                .is_some_and(|event| go_event(event, completion))
+                || matches!(items(emit.get("metrics")), [counter] if go_preview_counter(counter)))
     });
     if !valid_output {
         problems.report(Code::UnsupportedOnRuntime, &Path::Key(path, "emit"), || {
-            "Go supports one event with at most two captured attributes, or its server-generated preview counter.".into()
+            if completion.is_some() {
+                "A Go completion emits one captured event attribute with its matching completion label, or a server-generated preview counter."
+            } else {
+                "Go supports one event with at most two captured attributes, or its server-generated preview counter."
+            }.into()
         });
     }
 }
 
-fn go_equality(when: &Value, captures: Option<&Object>) -> bool {
-    let Some(when) = object(when) else {
+fn go_scalar(capture: &Value, event: &str) -> bool {
+    let Some(capture) = object(capture) else {
         return false;
     };
-    let [left, right] = items(when.get("eq")) else {
+    if !matches!(
+        capture.get("type").and_then(text),
+        Some("int" | "float" | "bool" | "string")
+    ) {
+        return false;
+    }
+    let Some(read) = capture
+        .get("read")
+        .and_then(text)
+        .and_then(|s| parse_read(s).ok())
+    else {
         return false;
     };
-    let matches = |field: &Value, literal: &Value| {
-        let kind = field_reference(field)
-            .and_then(|alias| captures?.get(alias))
-            .and_then(object)
-            .and_then(|capture| capture.get("type"))
-            .and_then(text);
-        matches!(
-            (kind, literal),
-            (Some("bool"), Value::Bool(_)) | (Some("int"), Value::Int(_))
-        )
+    match (event, read.root, read.steps.as_slice()) {
+        ("enter", "args", [Step::Key(name)]) => is_go_identifier(name),
+        ("return" | "unwind", "result", []) => true,
+        ("return" | "unwind", "result", [Step::Key(index)]) => {
+            index.parse::<u32>().is_ok_and(|n| n.to_string() == *index)
+        }
+        _ => false,
+    }
+}
+
+fn go_event(event: &Object, completion: Option<&str>) -> bool {
+    let attributes = event.get("attributes").and_then(object);
+    let Some(label) = completion else {
+        return attributes.is_none_or(|attrs| {
+            attrs.len() <= 2
+                && attrs
+                    .iter()
+                    .all(|(_, value)| field_reference(value).is_some())
+        });
     };
-    matches(left, right) || matches(right, left)
+    let Some(attrs) = attributes else {
+        return false;
+    };
+    let explicit = attrs.get(GO_COMPLETION_ATTRIBUTE);
+    items(event.get("requires")).is_empty()
+        && attrs.len() == 1 + usize::from(explicit.is_some())
+        && explicit.is_none_or(|value| text(value) == Some(label))
+        && attrs
+            .iter()
+            .any(|(_, value)| field_reference(value).is_some())
+}
+
+fn go_condition(when: &Value, phase: &Phase) -> bool {
+    let Some((op, value)) = object(when).and_then(|node| node.iter().next()) else {
+        return false;
+    };
+    let ordering = match op {
+        "and" | "or" => {
+            return items(Some(value))
+                .iter()
+                .all(|inner| go_condition(inner, phase))
+        }
+        "not" => return go_condition(value, phase),
+        "gt" | "ge" | "lt" | "le" => true,
+        "eq" | "ne" => false,
+        _ => return false,
+    };
+    let [left, right] = items(Some(value)) else {
+        return false;
+    };
+    let compatible = |field: &Value, literal: &Value| {
+        let Some(kind) = field_reference(field).and_then(|alias| phase.declared_type(alias)) else {
+            return false;
+        };
+        literal_fits(literal, kind)
+            && (!ordering || matches!(kind, "int" | "float"))
+            && !matches!(literal, Value::String(s) if s.len() > 4096)
+    };
+    compatible(left, right) || compatible(right, left)
 }
 
 fn go_preview_counter(value: &Value) -> bool {
@@ -1136,7 +1184,10 @@ impl DefinitionCheck<'_, '_> {
                         .to_owned()
                 });
             }
-            "result" if phase.event != "return" => {
+            "result"
+                if phase.event != "return"
+                    && !(self.runtime == Runtime::Go && phase.event == "unwind") =>
+            {
                 self.problems
                     .report(Code::ResultUnavailableInPhase, path, || {
                         format!("result only exists at return, not at {}", phase.event)

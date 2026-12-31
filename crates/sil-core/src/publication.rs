@@ -2,6 +2,8 @@
 //! compact conflict index runs inside it. No ID is created and no stored artifact is rewritten.
 
 use crate::json::{Object, Value};
+use crate::normalize::go_completion_attributes;
+use crate::runtime::GO_COMPLETION_ATTRIBUTE;
 use crate::schema::Path;
 use crate::semantic::{ConflictSignatures, DocumentIndex, Problems};
 use crate::{
@@ -114,6 +116,15 @@ fn validate_stored_definition(artifact: &Value) -> Result<CompiledDefinition, Ve
         .ok_or_else(|| invalid("stored artifact has no definition"))?;
     let mut authored = normalized.clone();
     restore_definition(&mut authored)?;
+    if let Value::Object(root) = &mut authored {
+        if let Some((attributes, label)) = go_completion_attributes(root, runtime) {
+            omit_default(
+                attributes,
+                GO_COMPLETION_ATTRIBUTE,
+                &Value::String(label.to_owned()),
+            );
+        }
+    }
     let compiled = compile_definition(&authored, runtime)?;
     if compiled.definition() != Some(normalized)
         || text(root.get("content_digest")) != Some(compiled.content_digest.as_str())

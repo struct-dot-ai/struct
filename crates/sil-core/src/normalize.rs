@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::diagnostics::{Code, Diagnostic};
 use crate::json::{Object, Value};
 use crate::read::parse_read;
-use crate::runtime::Runtime;
+use crate::runtime::{go_completion, Runtime, GO_COMPLETION_ATTRIBUTE};
 
 /// The language version every definition in this crate belongs to.
 pub const LANGUAGE_VERSION: &str = "0.1.0";
@@ -83,7 +83,7 @@ pub struct DefinitionArtifact {
 
 impl CompiledDefinition {
     pub(crate) fn from_authored(definition: &Value, runtime: Runtime) -> Result<Self, Diagnostic> {
-        let body = normalize_body(definition)?;
+        let body = normalize_body(definition, runtime)?;
         let requirements = requirements(&body);
         let output_paths = output_paths(&body);
         let mut normalized = Object::default();
@@ -281,13 +281,16 @@ fn each_object(
 
 /// Normalize a definition that passed the semantic stage. A read that doesn't parse is reported
 /// rather than assumed away, though the semantic stage has already refused it.
-fn normalize_body(definition: &Value) -> Result<Value, Diagnostic> {
+fn normalize_body(definition: &Value, runtime: Runtime) -> Result<Value, Diagnostic> {
     let mut value = definition.clone();
     let Value::Object(root) = &mut value else {
         return Ok(value);
     };
     if root.get("at").is_some() {
         normalize_phase(root)?;
+        if let Some((attributes, label)) = go_completion_attributes(root, runtime) {
+            attributes.insert(GO_COMPLETION_ATTRIBUTE, Value::String(label.to_owned()));
+        }
     } else {
         if let Some(Value::Object(start)) = root.get_mut("start") {
             normalize_phase(start)?;
@@ -299,6 +302,24 @@ fn normalize_body(definition: &Value) -> Result<Value, Diagnostic> {
         each_object(root.get_mut("on"), normalize_phase)?;
     }
     Ok(value)
+}
+
+pub(crate) fn go_completion_attributes(
+    root: &mut Object,
+    runtime: Runtime,
+) -> Option<(&mut Object, &'static str)> {
+    if runtime != Runtime::Go {
+        return None;
+    }
+    let label = go_completion(event_of(root)?)?;
+    let mut current = root;
+    for key in ["emit", "event", "attributes"] {
+        let Value::Object(next) = current.get_mut(key)? else {
+            return None;
+        };
+        current = next;
+    }
+    Some((current, label))
 }
 
 fn normalize_phase(phase: &mut Object) -> Result<(), Diagnostic> {

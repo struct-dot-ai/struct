@@ -74,6 +74,16 @@ impl Runtime {
     }
 }
 
+pub(crate) const GO_COMPLETION_ATTRIBUTE: &str = "observation.go.completion";
+
+pub(crate) fn go_completion(event: &str) -> Option<&'static str> {
+    match event {
+        "return" => Some("return"),
+        "unwind" => Some("error_return"),
+        _ => None,
+    }
+}
+
 fn is_go_package(name: &str) -> bool {
     let Some((host, path)) = name.split_once('/') else {
         return false;

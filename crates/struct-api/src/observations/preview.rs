@@ -1749,6 +1749,88 @@ mod tests {
         builder.finish()
     }
 
+    fn check_go_preview(definition: &str, outputs: &[&str], calls: bool) {
+        use super::super::compiler::{compile, prepare};
+
+        let source = format!(
+            r#"{{"version":"0.1.0","runtime":"go","observations":[{{
+                "id":"sample","description":"Sample","versions":[{{"definition":{definition}}}]
+            }}]}}"#
+        );
+        let document = compile(source.as_bytes()).unwrap();
+        let version = &document.observations[0].versions[0];
+        assert_eq!(version.output_paths, outputs);
+        let go = prepare(&version.artifact_json).unwrap().go.unwrap();
+        assert!(!go.counting);
+        assert!(go.entry.is_none());
+        let artifacts =
+            HashMap::from([(version.definition_id.clone(), version.artifact_json.clone())]);
+        let (copy, _, slots) = built(
+            &[one_change("sample", &[&version.definition_id])],
+            &artifacts,
+        );
+        assert_eq!(slots, outputs.len() + usize::from(calls));
+        let [(runtime, body)] = copy.documents.as_slice() else {
+            panic!("one Go document");
+        };
+        assert_eq!(runtime, "go");
+        let preview = compile(body.as_bytes()).unwrap();
+        assert_eq!(preview.observations.len(), 1 + usize::from(calls));
+        for observation in &preview.observations {
+            let artifact = &observation.versions[0].artifact_json;
+            assert!(prepare(artifact).unwrap().go.unwrap().counting);
+            assert!(!artifact.contains("observation.go.completion"));
+        }
+        let source: serde_json::Value = serde_json::from_str(definition).unwrap();
+        let copy: serde_json::Value = serde_json::from_str(body).unwrap();
+        let matched = &copy["observations"][0]["versions"][0]["definition"];
+        assert_eq!(matched["at"], source["at"]);
+        assert_eq!(matched["when"], source["when"]);
+        for (index, output) in outputs.iter().enumerate() {
+            let point = if index == 0 {
+                matched
+            } else {
+                &matched["on"][0]
+            };
+            assert_eq!(
+                point["emit"]["metrics"][0]["attributes"][OUTPUT_ATTRIBUTE],
+                *output
+            );
+        }
+        if calls {
+            let call = &copy["observations"][1]["versions"][0]["definition"];
+            assert_eq!(call["at"], source["at"]);
+            assert!(call.get("when").is_none());
+        }
+    }
+
+    #[test]
+    fn go_previews_keep_the_point_and_distinguish_calls_from_matches() {
+        for (event, kind, read, condition) in [
+            (
+                "enter",
+                "string",
+                "args['kind']",
+                r#"{"ne":[{"field":"v"},"test"]}"#,
+            ),
+            ("enter", "int", "args['n']", r#"{"gt":[{"field":"v"},0]}"#),
+            ("return", "float", "result", r#"{"ge":[{"field":"v"},0.0]}"#),
+            (
+                "unwind",
+                "bool",
+                "result['0']",
+                r#"{"eq":[{"field":"v"},false]}"#,
+            ),
+        ] {
+            let definition = format!(
+                r#"{{"target":{{"module":"example.org/sensors","symbol":"Sample"}},
+                "at":{{"event":"{event}"}},"capture":{{"v":{{"type":"{kind}","read":"{read}"}}}},
+                "when":{condition},"emit":{{"event":{{"name":"reading","attributes":{{"reading":{{"field":"v"}}}}}}}}}}"#
+            );
+            check_go_preview(&definition, &["/emit/event"], true);
+        }
+    }
+
     #[test]
     fn a_call_counter_keeps_the_hook_and_its_captures_without_conditions_or_rules() {
         let point = parse(
