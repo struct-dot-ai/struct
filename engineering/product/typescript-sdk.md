@@ -540,7 +540,15 @@ names the same model. Leave it as it is when Struct doesn't record the call, whe
 gets it doesn't get Struct's, and when Struct can't tell, such as with another record in between.
 A request in a stream listener is separate even if it names the same model.
 
+Take the higher count for each token category on repeated reports of a response. Add counts only
+for distinct nonempty `gen_ai.response.id` values. Compare that total with reports without an ID,
+taking the higher count, not their sum. This can miss retries whose answers have no distinct IDs.
+See `takes the higher counts for repeated reports: %s`.
+
 If Struct's record has no tokens and the answer is still coming, count the other record instead.
+For example, leave `.asResponse()` unread and let a matching enclosing record report usage later.
+An earlier flush can show a span without a counted call. Closing one destination sends its pending
+record and releases it there without closing the others.
 After a failure the other record may never end, so Struct's counts immediately, even without tokens.
 Never hold a record back. A call can go uncounted if the application is killed between the ends of its
 two records. A record that has to count and whose end Struct doesn't get goes out once the application

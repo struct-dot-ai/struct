@@ -225,6 +225,8 @@ right around the call. Normally only Struct's counts, so you can keep them all. 
 trace without its operation, provider, models and token counts (input, output, cache and reasoning).
 Prices such as `gen_ai.usage.cost` and other custom fields stay on the span that reported them.
 The SDK doesn't calculate prices. Other exporters get each span unchanged.
+For repeated reports Struct takes the higher count of each kind of token. It adds counts for distinct
+response IDs. Retries without distinct IDs can therefore look like one answer and show fewer tokens.
 
 It still counts if Struct doesn't record a call, such as `chat.completions`. If there's another span
 between your own span and the call, both can count.
@@ -766,7 +768,7 @@ This SDK emits exactly three kinds of value, all alongside span
 | --- | --- | --- |
 | exception class name (e.g. `TypeError`, `APIConnectionError`) | the instrumented call threw | We failed to execute the request. Also records an OTel exception event. |
 | `tool_error` | an `execute_tool` span whose result signalled failure **in band** — Anthropic `tool_result` blocks with `is_error: true`, MCP `CallToolResult.isError`, or a LangChain `ToolMessage` with `status: "error"` | The tool ran and reported a failure back to the model (bad arguments, a domain "no"), so the model can self-correct. No exception object exists, so no class name is available. |
-| the error name of `@anthropic-ai/sdk` (e.g. `api_error`) | a `chat` span whose streamed answer failed in a way that only the package saw, for example because the server cut it short | Your app may have seen no error, so there may be no class name. |
+| `error.type` from another matching model span (e.g. `api_error`), or `_OTHER` if absent | the other span reports failure despite an HTTP success, for example when the server cuts a stream short | Your app may have seen no error, so there may be no class name. |
 
 `tool_error` groups tool failures under one stable value. For example,
 an MCP tool can return `isError: true` without raising an exception.

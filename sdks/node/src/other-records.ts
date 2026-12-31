@@ -49,17 +49,17 @@ type Counts = Record<string, number>;
 /** One of Struct's span processors, with the endpoint and the key that say whose data it sends. */
 interface Sender {
   workspace: string;
-  closed: boolean;
-  onEnd(span: ReadableSpan): void;
+  onEnd?: (span: ReadableSpan) => void;
 }
 
 /** A record of a model call: Struct's own, or another library's that may repeat it. */
 interface CallRecord {
   own: boolean;
+  enclosing?: boolean;
   call?: ModelCall;
   /** Those that get the record when it ends. */
   senders: Sender[];
-  /** Weak, so that a record the app has dropped can go. Not set for one that was open around the call. */
+  /** Weak, so that a record the app has dropped can go. */
   span?: WeakRef<ReadableSpan>;
 }
 
@@ -78,7 +78,7 @@ export interface ModelCall {
   model: string;
   /** The records that started for it and are still open. */
   open?: Set<CallRecord>;
-  /** The tokens of the other libraries' records that have ended, by library, and what else the last one says. */
+  /** The tokens reported for each response. The empty key holds counts with no response ID. */
   tokens?: Map<string, Counts>;
   answer?: { endTime: HrTime; model?: AttributeValue; failure?: AttributeValue; cutShort: boolean };
   /** By workspace. */
@@ -108,26 +108,30 @@ export function countCallsOnce<P extends SpanProcessor>(processor: P, target: St
   };
   const sender: Sender = {
     workspace: `${target.endpoint} ${target.ingestKey}`,
-    closed: false,
     onEnd: (span) => {
-      if (sender.closed) return;
+      if (!sender.onEnd) return;
       let record: CallRecord | undefined;
       safe(() => (record = ended(span)), "model_calls.end", logger);
       send(span, record);
     },
   };
   processor.onStart = (span, parentContext) => {
-    safe(() => started(span, sender), "model_calls.start", logger);
+    if (sender.onEnd) safe(() => started(span, sender), "model_calls.start", logger);
     onStart(span, parentContext);
   };
-  processor.onEnd = sender.onEnd;
+  processor.onEnd = sender.onEnd!;
   processor.shutdown = () => {
     const sendDue = () => {
-      for (const { record, copy } of state().due.values())
-        if (record.senders.includes(sender)) safe(() => send(endNow(copy, record), record), "model_calls.send_due", logger);
+      for (const [context, { record, copy }] of state().due) {
+        if (!record.senders.includes(sender)) continue;
+        record.senders = record.senders.filter((other) => other !== sender);
+        if (!record.senders.length) forget(context);
+        safe(() => send(endNow(copy, record), record), "model_calls.send_due", logger);
+      }
     };
-    if (!sender.closed) safe(sendDue, "model_calls.shutdown", logger);
-    sender.closed = true;
+    if (sender.onEnd) safe(sendDue, "model_calls.shutdown", logger);
+    sender.onEnd = undefined;
+    sender.workspace = "";
     return shutdown();
   };
   return processor;
@@ -141,8 +145,8 @@ function started(span: Span | ReadableSpan, sender: Sender): void {
     const own = isStructs(span);
     const store = getStore();
     const call = own || store?.suppressGenAi === false ? undefined : store?.modelCall;
-    if (!own && !call) return;
-    record = { own, call, senders: [], span: new WeakRef(span as ReadableSpan) };
+    record = { own, call, enclosing: !own && !call, senders: [] };
+    if (own || call) record.span = new WeakRef(span as ReadableSpan);
     state().records.set(span.spanContext(), record);
     if (call) (call.open ??= new Set()).add(record);
   }
@@ -156,31 +160,37 @@ function started(span: Span | ReadableSpan, sender: Sender): void {
 export function recordingCall(span: Span, model: string): ModelCall | undefined {
   const record = recordOf(span);
   if (!record) return undefined;
-  const call: ModelCall = { model, open: new Set([record]) };
+  const call = { model, open: new Set([record]) };
   record.call = call;
   // Another library's record may be open around the call.
   const around = trace.getSpan(otelContext.active());
   const known = around && recordOf(around);
-  if (around && !known?.own && !known?.span) state().records.set(around.spanContext(), { own: false, call, senders: [] });
+  if (around && known?.enclosing && !state().due.has(around.spanContext()) &&
+      known.senders.some((other) => record.senders.some((ours) => ours.workspace === other.workspace))) {
+    known.call?.open?.delete(known);
+    known.call = call;
+    known.span = new WeakRef(around as Span & ReadableSpan);
+    call.open.add(known);
+  } else if (around && !known) state().records.set(around.spanContext(), { own: false, enclosing: true, call, senders: [] });
   return call;
 }
 
 /** Whether another library's record of `call` is still open. */
 export const isOpenElsewhere = (call: ModelCall | undefined): boolean =>
-  [...(call?.open ?? [])].some((record) => !record.own);
+  [...(call?.open ?? [])].some((record) => !record.own && !record.enclosing);
 
 /** Notes what `span` says about its call: once, although each of Struct's processors gets it. */
 function ended(span: ReadableSpan): CallRecord | undefined {
   const record = recordOf(span);
-  if (!record?.call) return undefined;
+  if (!record) return undefined;
+  record.senders = [];
   const { call } = record;
-  state().due.delete(span.spanContext());
+  if (!call) return undefined;
+  forget(span.spanContext());
   if (!call.open?.delete(record) || record.own || !isSameCall(span, call)) return record;
   const tokens = (call.tokens ??= new Map());
-  const library = span.instrumentationScope.name;
-  const sums: Counts = { ...tokens.get(library) };
-  for (const [key, count] of Object.entries(countsOf(span))) sums[key] = (sums[key] ?? 0) + count;
-  tokens.set(library, sums);
+  const id = responseId(span);
+  tokens.set(id, higher(countsOf(span), tokens.get(id)));
   call.answer = {
     endTime: span.endTime,
     model: span.attributes[GEN_AI.RESPONSE_MODEL] ?? call.answer?.model,
@@ -199,13 +209,13 @@ function asSent(span: ReadableSpan, record: CallRecord | undefined, workspace: s
   const before = sent.get(workspace);
   // An app's own processor may have kept the end of a record from Struct.
   const willGet = ({ span: other, senders }: CallRecord) =>
-    other?.deref()?.ended === false && senders.some((sender) => !sender.closed && sender.workspace === workspace);
+    other?.deref()?.ended === false && senders.some((sender) => sender.onEnd && sender.workspace === workspace);
   const stillOpen = (own: boolean) => [...(call.open ?? [])].filter((other) => other.own === own && willGet(other));
 
   if (record.own) {
     if (before?.byOther) return withoutLabels(span);
-    const counts = atLeast(countsOf(span), call);
-    const mayFollow = !failureOf(span) && !call.answer && !hasTokens(counts);
+    const counts = atLeast(countsOf(span), call, responseId(span));
+    const mayFollow = !failureOf(span) && !call.answer?.failure && !hasTokens(counts);
     const late = mayFollow ? stillOpen(false).filter((other) => isSameCall(other.span?.deref(), call)) : [];
     late.forEach(keep);
     const now: Sent = { counts, uncounted: late.length > 0 };
@@ -240,18 +250,22 @@ function keep(record: CallRecord): void {
   const span = record.span?.deref();
   if (!span || state().due.has(span.spanContext())) return;
   const context = span.spanContext();
+  record.senders = record.senders.filter((sender) => sender.onEnd);
   const { name, kind, parentSpanContext, startTime, attributes, resource, instrumentationScope } = span;
   const status = { code: span.status.code }; // without its text, like any failure's
   const copy = { spanContext: () => context, name, kind, parentSpanContext, startTime, status, attributes, resource, instrumentationScope };
   state().due.set(context, { record, copy });
-  dropped?.register(span, context);
+  dropped?.register(span, context, context);
 }
 
 const dropped = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(sendDropped) : undefined;
+function forget(context: SpanContext): void {
+  if (state().due.delete(context)) dropped?.unregister(context);
+}
 function sendDropped(context: SpanContext): void {
   const kept = state().due.get(context);
-  state().due.delete(context); // also after a shutdown, when no sender takes it
-  const send = () => kept?.record.senders.forEach((sender) => sender.onEnd(endNow(kept.copy, kept.record)));
+  state().due.delete(context);
+  const send = () => kept?.record.senders.forEach((sender) => sender.onEnd?.(endNow(kept.copy, kept.record)));
   safe(send, "model_calls.dropped", defaultInternalLogger);
 }
 
@@ -265,12 +279,24 @@ function endNow(copy: Unended, { own, call }: CallRecord): ReadableSpan {
   return changed(span, () => attributes, answer?.failure);
 }
 
-/** The tokens of the answers that have ended, and at least `known`. Libraries can differ: the larger count stands. */
-function atLeast(known: Counts, { tokens }: ModelCall): Counts {
-  const counts = { ...known };
-  for (const sums of tokens?.values() ?? [])
-    for (const [key, sum] of Object.entries(sums)) counts[key] = Math.max(counts[key] ?? 0, sum);
+function responseId(span: ReadableSpan): string {
+  const id = span.attributes[GEN_AI.RESPONSE_ID];
+  return typeof id === "string" ? id.trim() : "";
+}
+
+function higher(counts: Counts, other?: Counts): Counts {
+  for (const [key, count] of Object.entries(other ?? {})) counts[key] = Math.max(counts[key] ?? 0, count);
   return counts;
+}
+
+function atLeast(known: Counts, { tokens }: ModelCall, id = ""): Counts {
+  if (!tokens) return known;
+  const totals = id ? higher({ ...known }, tokens.get(id)) : {};
+  for (const [response, counts] of tokens) {
+    if (!response || response === id) continue;
+    for (const [key, count] of Object.entries(counts)) totals[key] = (totals[key] ?? 0) + count;
+  }
+  return higher(higher(totals, tokens.get("")), known);
 }
 
 function countsOf({ attributes }: ReadableSpan): Counts {
