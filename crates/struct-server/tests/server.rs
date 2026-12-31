@@ -639,7 +639,7 @@ async fn an_all_native_batch_reaches_the_observation_consumer_and_clickhouse() {
     // writes each as a dead letter in ClickHouse, then acknowledges the batch.
     let deadline = Instant::now() + Duration::from_secs(10);
     let dead_letters = loop {
-        let found: Vec<(String, usize)> = statements
+        let found: Vec<(String, axum::body::Bytes)> = statements
             .0
             .lock()
             .unwrap()
@@ -656,7 +656,7 @@ async fn an_all_native_batch_reaches_the_observation_consumer_and_clickhouse() {
         !dead_letters.is_empty(),
         "no dead letter reached ClickHouse"
     );
-    assert!(dead_letters.iter().all(|(_, bytes)| *bytes > 0));
+    assert!(dead_letters.iter().all(|(_, body)| !body.is_empty()));
     // The stop waits for nothing: the batch was written.
     let started = Instant::now();
     running.stop().await;
@@ -667,16 +667,110 @@ async fn an_all_native_batch_reaches_the_observation_consumer_and_clickhouse() {
     );
 }
 
-/// One all-native batch sent to ingest with `key`.
-async fn post_batch(address: std::net::SocketAddr, key: &str, batch: Vec<u8>) -> reqwest::Response {
-    client()
-        .post(format!("http://{address}/v1/observations/batches"))
-        .header("content-type", "application/octet-stream")
-        .header("x-struct-ingest-key", key)
-        .body(batch)
-        .send()
-        .await
-        .unwrap()
+/// What ingest answered a batch: its status, and its `retry-after` if it sent one.
+struct Answer {
+    status: u16,
+    retry_after: Option<String>,
+}
+
+/// One all-native batch sent to ingest with `key`, its last `held_back` bytes only once ingest has
+/// answered and closed the connection.
+///
+/// Ingest refuses a batch before it reads the body and then closes the connection, so the rest of
+/// the body can meet a broken pipe with the refusal already here. An HTTP client may report the
+/// broken pipe and drop the answer, so this reads the connection itself while it writes. Only a
+/// whole 503 excuses a broken connection: with another answer, or none, this panics.
+async fn post_batch(
+    address: std::net::SocketAddr,
+    key: &str,
+    batch: &[u8],
+    held_back: usize,
+) -> Answer {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let head = format!(
+        "POST /v1/observations/batches HTTP/1.1\r\nhost: {address}\r\n\
+         content-type: application/octet-stream\r\nx-struct-ingest-key: {key}\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n",
+        batch.len()
+    );
+    let (first, rest) = batch.split_at(batch.len() - held_back);
+    let connection = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut reader, mut writer) = connection.into_split();
+    let (close, closed) = tokio::sync::oneshot::channel();
+    let mut answer = Vec::new();
+    let write = async {
+        writer.write_all(head.as_bytes()).await?;
+        writer.write_all(first).await?;
+        if !rest.is_empty() {
+            let _ = closed.await;
+        }
+        writer.write_all(rest).await
+    };
+    let read = async {
+        let read = reader.read_to_end(&mut answer).await;
+        let _ = close.send(());
+        read
+    };
+    let (sent, read) =
+        tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(write, read) })
+            .await
+            .expect("ingest answers and closes the connection");
+
+    let text = String::from_utf8(answer).unwrap();
+    let seen = format!("sent {sent:?}, read {read:?}: {text:?}");
+    let (head, body) = text.split_once("\r\n\r\n").expect(&seen);
+    let header = |name: &str| {
+        head.lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.to_string())
+    };
+    let status = head.split(' ').nth(1).expect(&seen).parse().expect(&seen);
+    assert_eq!(
+        header("content-length"),
+        Some(body.len().to_string()),
+        "{seen}"
+    );
+    for error in [sent.err(), read.err()].into_iter().flatten() {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+        assert!(
+            status == 503 && matches!(error.kind(), BrokenPipe | ConnectionReset),
+            "{seen}"
+        );
+    }
+    Answer {
+        status,
+        retry_after: header("retry-after"),
+    }
+}
+
+/// Every event the stand-in ClickHouse stored: its batch's sequence and its position there, in
+/// order. The fake stores publish no definition, so the consumer stores each as a dead letter.
+fn stored_events(statements: &support::Received) -> Vec<(u64, u64)> {
+    use struct_observation_codec::format2::parse_record_header;
+    use struct_observations::dead_letter_table::{COLUMNS, TABLE};
+    use struct_observations::deadletter::{decode, Kept, Reader};
+
+    let names = struct_observations::typed::names_and_types(&[], &COLUMNS).len();
+    let mut events = Vec::new();
+    for (sql, body) in statements.0.lock().unwrap().iter() {
+        if !sql.contains(TABLE) {
+            continue;
+        }
+        let mut rows = Reader(&body[names..]);
+        while !rows.is_empty() {
+            let (_timestamp, _reason) = (rows.take(8).unwrap(), rows.bytes().unwrap());
+            let _kind = rows.u8().unwrap();
+            let Kept::Record(event) = decode(rows.bytes().unwrap()).unwrap().kept else {
+                panic!("a whole batch was refused");
+            };
+            let batch = parse_record_header(event.record_header).unwrap();
+            events.push((batch.sequence, event.position));
+        }
+    }
+    events.sort_unstable();
+    events
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -707,15 +801,18 @@ async fn a_consumer_that_cannot_write_fills_the_queue_to_its_bound_then_recovers
 
     // ClickHouse holds every insert, so the consumer writes nothing and ingest's queue fills: past
     // its bound a batch gets a retryable 503, and what was accepted fits within the bound.
-    let size = support::native_batch_of(200, 4000, 0).len();
+    // The consumer writes at most 1,000 dead letters a minute, so the batches that fit hold fewer.
+    const EVENTS: usize = 50;
+    let size = support::native_batch_of(EVENTS, 4000, 0).len();
     let mut accepted = 0;
     let mut refusal = None;
     for sequence in 1..=64 {
-        let answer = post_batch(address, &key, support::native_batch_of(200, 4000, sequence)).await;
-        match answer.status().as_u16() {
+        let batch = support::native_batch_of(EVENTS, 4000, sequence);
+        let answer = post_batch(address, &key, &batch, 0).await;
+        match answer.status {
             202 => accepted += 1,
             503 => {
-                refusal = Some(answer.headers().contains_key("retry-after"));
+                refusal = Some(answer.retry_after.is_some());
                 break;
             }
             other => panic!("batch {sequence}: {other}"),
@@ -731,23 +828,39 @@ async fn a_consumer_that_cannot_write_fills_the_queue_to_its_bound_then_recovers
         accepted * size <= 16 * 1024 * 1024 + size,
         "{accepted} batches of {size} bytes held"
     );
+    // A batch only half sent gets the same answer, whatever then happens to its other half.
+    let batch = support::native_batch_of(EVENTS, 4000, 100);
+    let answer = post_batch(address, &key, &batch, size / 2).await;
+    assert_eq!((answer.status, answer.retry_after.is_some()), (503, true));
 
     // Released, the consumer writes what it held and ingest takes batches again.
     hold.send(false).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let answer = post_batch(address, &key, support::native_batch_of(1, 10, 1_000)).await;
-        if answer.status().as_u16() == 202 {
+        let answer = post_batch(address, &key, &support::native_batch_of(1, 10, 1_000), 0).await;
+        if answer.status == 202 {
             break;
         }
+        assert_eq!(answer.status, 503);
         assert!(Instant::now() < deadline, "admission never recovered");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        !statements.0.lock().unwrap().is_empty(),
-        "the consumer wrote once ClickHouse answered"
-    );
+    // Every event of every accepted batch is stored once, and none of a refused batch.
+    let mut expected: Vec<(u64, u64)> = (1..=accepted as u64)
+        .flat_map(|sequence| (0..EVENTS as u64).map(move |position| (sequence, position)))
+        .collect();
+    expected.push((1_000, 0));
+    while stored_events(&statements).len() < expected.len() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     running.stop().await;
+    let stored = stored_events(&statements);
+    assert!(
+        stored == expected,
+        "{} events stored, {} accepted",
+        stored.len(),
+        expected.len()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -776,8 +889,8 @@ async fn a_stop_while_the_consumer_cannot_write_keeps_its_budget() {
     let address = running.addresses().main;
     let key = ingest_key(&running, &dir.0).await;
     for sequence in 1..=3 {
-        let answer = post_batch(address, &key, support::native_batch_of(10, 100, sequence)).await;
-        assert_eq!(answer.status().as_u16(), 202);
+        let batch = support::native_batch_of(10, 100, sequence);
+        assert_eq!(post_batch(address, &key, &batch, 0).await.status, 202);
     }
     // The consumer holds batches it cannot write; the stop still ends within its budget (the
     // binary keeps a second of it for its exit), the consumer aborted past the deadline.

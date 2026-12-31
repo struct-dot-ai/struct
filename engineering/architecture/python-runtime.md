@@ -97,6 +97,8 @@ imports decorated code, and activates the SDK in the process that does the work:
 - gunicorn `--preload`: `post_fork` calls `start()` and instruments the preloaded web app
   (for example `FlaskInstrumentor.instrument_app`), because framework instrumentors replace the
   framework class and miss an app created before activation; `worker_exit` calls `shutdown()`.
+  Uvicorn workers end on their re-raised stop signal before gunicorn runs that hook, so an app they
+  serve calls `shutdown()` when its lifespan ends.
 - Celery prefork: `worker_process_init` calls `start()`; `worker_process_shutdown` calls
   `shutdown()` before the pool process leaves through `os._exit`. Celery's
   `worker_hijack_root_logger` clears the root logger's handlers when the worker starts, which

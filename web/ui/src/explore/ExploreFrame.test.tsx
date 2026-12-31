@@ -181,6 +181,10 @@ function runQuery() {
 }
 
 beforeEach(() => {
+  // Pin Date shortly after evalTime so time-bar clamping (30-day lookback) stays deterministic
+  // while evalTime remains strictly before Date.now().
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-11-28T11:05:00Z'));
   sdk.mockReset();
   vi.mocked(listTelemetryServices).mockResolvedValue(respond({ services: [] }) as never);
   vi.mocked(describeTelemetry).mockResolvedValue(
@@ -189,6 +193,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 

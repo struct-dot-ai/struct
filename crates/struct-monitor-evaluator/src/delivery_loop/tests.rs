@@ -154,6 +154,7 @@ async fn the_fast_path_sends_a_fresh_row_at_once_and_never_twice() {
 
 #[tokio::test(start_paused = true)]
 async fn a_handed_row_is_awaited_here_until_its_first_attempt_ends() {
+    let _logging = Capture::install();
     let hold = Arc::new(crate::event::Event::new());
     let sender = FakeSender::default();
     *sender.hold.lock().unwrap() = Some(hold.clone());
@@ -205,6 +206,7 @@ async fn every_place_taken(h: &Harness) -> Vec<String> {
 
 #[tokio::test(start_paused = true)]
 async fn rows_handed_over_with_no_free_place_take_the_next_ones_ahead_of_the_polls_but_theirs() {
+    let _logging = Capture::install();
     let hold = Arc::new(crate::event::Event::new());
     let sender = FakeSender::default();
     *sender.hold.lock().unwrap() = Some(hold.clone());
@@ -264,6 +266,7 @@ async fn rows_handed_over_with_no_free_place_take_the_next_ones_ahead_of_the_pol
 
 #[tokio::test(start_paused = true)]
 async fn the_queue_of_handed_rows_is_bounded_and_shutdown_empties_it() {
+    let _logging = Capture::install();
     let hold = Arc::new(crate::event::Event::new());
     let sender = FakeSender::default();
     *sender.hold.lock().unwrap() = Some(hold.clone());
@@ -373,6 +376,7 @@ async fn a_failed_send_retries_on_stre7146s_schedule_flags_15_minutes_once_and_e
 
 #[tokio::test]
 async fn a_retry_is_polled_at_its_own_time_not_held_to_the_30_second_backstop() {
+    let _logging = Capture::install();
     let h = harness(
         t0(),
         vec![row("d_1")],
@@ -447,6 +451,7 @@ async fn a_receivers_retry_after_holds_the_next_attempt_back() {
 #[tokio::test]
 async fn a_row_the_sender_drops_is_finished_dropped_with_its_reason_and_an_all_clear_is_delivered()
 {
+    let _logging = Capture::install();
     let h = harness(
         t0(),
         vec![row("d_1")],
@@ -537,6 +542,7 @@ async fn an_uncertain_delivery_is_counted_and_a_paused_context_drops_its_row() {
 
 #[tokio::test]
 async fn a_send_refused_for_too_little_lease_renews_and_asks_again() {
+    let _logging = Capture::install();
     let h = harness(
         t0(),
         vec![row("d_1")],
@@ -560,6 +566,7 @@ async fn a_send_refused_for_too_little_lease_renews_and_asks_again() {
 #[tokio::test]
 async fn a_send_that_never_reached_the_server_is_retried_and_one_without_an_answer_is_left_to_its_lease(
 ) {
+    let _logging = Capture::install();
     let h = harness(
         t0(),
         vec![row("d_1")],
@@ -934,6 +941,7 @@ async fn a_lease_still_too_short_after_its_renewal_is_retried_not_asked_a_third_
 
 #[tokio::test]
 async fn a_send_the_server_never_saw_asks_no_mark_and_a_failed_mark_never_blocks_the_outcome() {
+    let _logging = Capture::install();
     let h = harness(
         add_seconds(t0(), 16.0 * 60.0),
         vec![delivery("d_1", DELIVERY_ACTION_FIRING, 8, t0(), false)],
@@ -992,6 +1000,7 @@ async fn a_send_the_server_never_saw_asks_no_mark_and_a_failed_mark_never_blocks
 
 #[tokio::test]
 async fn a_send_refused_shutting_down_or_unavailable_is_asked_again_then_retried() {
+    let _logging = Capture::install();
     let h = harness(
         t0(),
         vec![row("d_1")],
@@ -1046,6 +1055,7 @@ async fn a_send_refused_shutting_down_or_unavailable_is_asked_again_then_retried
 
 #[tokio::test]
 async fn a_mark_refused_shutting_down_or_unavailable_is_asked_once_more() {
+    let _logging = Capture::install();
     for refusal in [Refusal::ShuttingDown, Refusal::Unavailable] {
         let sender = FakeSender::answering(vec![retry("Slack 503", false)]);
         *sender.note_answers.lock().unwrap() =
@@ -1066,6 +1076,7 @@ async fn a_mark_refused_shutting_down_or_unavailable_is_asked_once_more() {
 
 #[tokio::test]
 async fn a_renewal_answered_after_its_attempt_ended_never_touches_the_rows_next_lease() {
+    let _logging = Capture::install();
     for renewed in [true, false] {
         let hold = Arc::new(crate::event::Event::new());
         let sender = FakeSender::answering(vec![
@@ -1126,6 +1137,7 @@ async fn a_renewal_answered_after_its_attempt_ended_never_touches_the_rows_next_
 
 #[tokio::test(start_paused = true)]
 async fn hand_over_cannot_queue_or_send_a_row_for_a_different_schema() {
+    let _logging = Capture::install();
     let h = harness(t0(), vec![row("d_late")], FakeSender::default());
     let ids = vec!["d_late".to_string()];
     for i in 0..64 {
@@ -1192,6 +1204,7 @@ impl DeliverySender for SteadyReceiver {
 
 #[tokio::test(start_paused = true)]
 async fn sustained_hand_overs_leave_room_for_due_rows_on_the_same_installation() {
+    let _logging = Capture::install();
     let clock: Arc<dyn Clock> = Arc::new(crate::clock::SystemClock::new());
     let repository = Arc::new(FakeRepository::with_clock(clock.clone()));
     let add_row = {

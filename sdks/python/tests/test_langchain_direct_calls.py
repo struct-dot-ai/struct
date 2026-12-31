@@ -117,9 +117,7 @@ class _Chat(BaseChatModel):
     def _stream(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
         yield from map(_chunk, self._ask(messages, stream=True))
 
-    async def _astream(
-        self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any
-    ) -> AsyncIterator[ChatGenerationChunk]:
+    async def _astream(self, messages: Any, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
         async for piece in await self._aask(messages, stream=True):
             yield _chunk(piece)
 
@@ -262,6 +260,10 @@ class _App:
             if span.name.startswith("chat ")
         )
 
+    def tokens(self) -> list[Any]:
+        spans = [span.attributes or {} for span in self.exporter.get_finished_spans()]
+        return [tuple(span.get(f"gen_ai.usage.{way}_tokens", 0) for way in ("input", "output")) for span in spans]
+
     def langchain(self, chat: Any = _Chat, **more: Any) -> Any:
         return chat(provider=self.provider, **more)
 
@@ -297,27 +299,36 @@ def app(caplog: pytest.LogCaptureFixture) -> Iterator[_App]:
 # --- the app's call after or during LangChain's ------------------------------
 
 
-async def _answered(app: _App, call: Any) -> None:
-    await app.langchain().ainvoke("hi")
-    await call(app)
+async def _invoke(model: Any, prompt: str, config: Any = None) -> None:
+    model.invoke(prompt, config)
 
 
-async def _answered_for_two_prompts(app: _App, call: Any) -> None:
-    await app.langchain().agenerate([[HumanMessage("a")], [HumanMessage("b")]])
-    await call(app)
+async def _stream(model: Any, prompt: str, config: Any = None) -> None:
+    list(model.stream(prompt, config))
 
 
-async def _answered_by_text_models(app: _App, call: Any) -> None:
-    # LangChain reports a text-only model's start on another task, so its request is made
-    # with the key of the call before it.
-    for model in (_Chat, _Text, _TextWithoutAsync):
-        await app.langchain(model).ainvoke("hi")
-    await call(app)
+async def _ainvoke(model: Any, prompt: str, config: Any = None) -> None:
+    await model.ainvoke(prompt, config)
 
 
-async def _streamed_to_the_end(app: _App, call: Any) -> None:
-    async for _ in app.langchain().astream("hi"):
+async def _astream(model: Any, prompt: str, config: Any = None) -> None:
+    async for _ in model.astream(prompt, config):
         pass
+
+
+async def _two_prompts(model: Any, prompt: str, config: Any = None) -> None:
+    await model.agenerate([[HumanMessage(prompt)], [HumanMessage("hi")]], callbacks=(config or {}).get("callbacks"))
+
+
+async def _two_prompts_sync(model: Any, prompt: str, config: Any = None) -> None:
+    model.generate([[HumanMessage(prompt)], [HumanMessage("hi")]], callbacks=(config or {}).get("callbacks"))
+
+
+_RUNS = [_invoke, _stream, _two_prompts_sync, _ainvoke, _astream, _two_prompts]
+
+
+async def _answered(run: Any, app: _App, call: Any) -> None:
+    await run(app.langchain(), "hi")
     await call(app)
 
 
@@ -336,13 +347,13 @@ async def _stream_left_early(app: _App, call: Any) -> None:
     await call(app)
 
 
-async def _failed(app: _App, call: Any) -> None:
+async def _failed(run: Any, app: _App, call: Any) -> None:
     with pytest.raises(openai.InternalServerError):
-        await app.langchain().ainvoke("broken")
+        await run(app.langchain(), "broken")
     await call(app)
 
 
-async def _in_the_same_graph_step(app: _App, call: Any) -> None:
+async def _in_a_graph_step(app: _App, call: Any) -> None:
     async def step(state: MessagesState) -> dict[str, Any]:
         answer = await app.langchain().ainvoke(state["messages"])
         await call(app)
@@ -355,11 +366,6 @@ async def _in_the_same_graph_step(app: _App, call: Any) -> None:
     await graph.compile().ainvoke({"messages": [HumanMessage("hi")]})
 
 
-async def _answered_sync(app: _App, call: Any) -> None:
-    app.langchain().invoke("hi")
-    await call(app)
-
-
 async def _still_streaming_sync(app: _App, call: Any) -> None:
     pieces = app.langchain().stream("hi")
     next(pieces)
@@ -367,8 +373,11 @@ async def _still_streaming_sync(app: _App, call: Any) -> None:
     list(pieces)
 
 
-async def _on_the_same_task(app: _App) -> None:
-    await app.direct()
+async def _one_of_two_streams_over(app: _App, call: Any) -> None:
+    first, last = app.langchain().stream("hi"), app.langchain().stream("hi")
+    assert next(first) and next(last) and list(first)
+    await call(app)
+    list(last)
 
 
 async def _on_a_new_task(app: _App) -> None:
@@ -379,25 +388,46 @@ async def _on_a_thread(app: _App) -> None:
     await asyncio.to_thread(app.direct_sync)
 
 
+_on_the_same_task = _App.direct
 _ENDED = [
-    _answered, _answered_for_two_prompts, _answered_by_text_models, _streamed_to_the_end, _stream_left_early,
-    _failed, _in_the_same_graph_step, _answered_sync,
+    lambda app, call: call(app), *(functools.partial(_failed, run) for run in (_invoke, _stream)),
+    *(functools.partial(_answered, run) for run in _RUNS), functools.partial(_failed, _ainvoke), _stream_left_early, _in_a_graph_step,
+]
+_OPEN = [_still_streaming, _still_streaming_sync, _one_of_two_streams_over]
+_NEXT_TO_LANGCHAINS = [
+    *itertools.product(_ENDED, [_on_the_same_task, _on_a_new_task, _on_a_thread]),
+    *itertools.product(_OPEN, [_on_the_same_task]),
 ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("langchain", "call"),
-    [
-        *itertools.product(_ENDED, [_on_the_same_task, _on_a_new_task, _on_a_thread]),
-        (_still_streaming, _on_the_same_task),
-        (_still_streaming_sync, _on_the_same_task),
-    ],
-)
+@pytest.mark.parametrize(("langchain", "call"), _NEXT_TO_LANGCHAINS)
 async def test_an_apps_own_call_is_recorded_next_to_langchains(app: _App, langchain: Any, call: Any) -> None:
     await langchain(app, call)
 
-    assert app.recorded() == {"langchain": len(app.provider.asked_for) - 1, "direct": 1}
+    assert app.recorded() == Counter(langchain=len(app.provider.asked_for) - 1, direct=1)
+
+
+async def _in_a_callback(app: _App, call: Any) -> None:
+    await app.langchain(callbacks=[_AsyncCallbacks(app, call)]).ainvoke("hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_Text, _TextWithoutAsync])
+@pytest.mark.parametrize(("langchain", "call"), [(_in_a_callback, _on_the_same_task), *_NEXT_TO_LANGCHAINS])
+async def test_an_async_text_models_tokens_are_kept(app: _App, langchain: Any, call: Any, model: Any) -> None:
+    async def text(app: _App) -> None:
+        app.exporter.clear()
+        await app.langchain(model).ainvoke("text")
+        # LangChain gives none for these models. Their request has them, but most earlier calls hide it, as they always did.
+        kept = langchain in [*_ENDED[:5], _one_of_two_streams_over]
+        assert app.recorded() == Counter(langchain=1, text=kept)
+        assert sorted(app.tokens()) == [(0, 0), (10, 5)][: 1 + kept]
+        await call(app)
+        assert app.recorded()["direct"] == 1
+
+    await langchain(app, text)
+    assert struct_langchain.get_langchain_handler()._runs == {}  # type: ignore[union-attr]
 
 
 async def _cancelled(app: _App) -> None:
@@ -426,9 +456,7 @@ async def _refused_by_a_callback(app: _App) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("langchain", [_cancelled, _stream_cancelled, _refused_by_a_callback])
-async def test_an_apps_own_call_is_recorded_after_a_call_langchain_never_answered(
-    app: _App, langchain: Callable[[_App], Awaitable[None]]
-) -> None:
+async def test_an_apps_own_call_is_recorded_after_a_call_langchain_never_answered(app: _App, langchain: Any) -> None:
     # LangChain doesn't always tell its callbacks that such a call is over.
     await langchain(app)
     await app.direct()
@@ -489,7 +517,7 @@ class _Callbacks(BaseCallbackHandler):
 
 class _AsyncCallbacks(AsyncCallbackHandler):
     def __init__(self, app: _App, call: Any = _on_the_same_task) -> None:
-        self.app, self.call = app, call
+        self.app, self.call, self.raise_error = app, call, True  # so that a check in ``call`` can fail the test
 
     async def check(self, *args: Any, **kwargs: Any) -> None:
         await self.call(self.app)
@@ -502,31 +530,8 @@ _HANDLERS: dict[str, Callable[[_App], Any]] = {
     "inline": functools.partial(_Callbacks, run_inline=True),
     "async": _AsyncCallbacks,
     "async, on new tasks": functools.partial(_AsyncCallbacks, call=_on_a_new_task),
+    "async, streams on new tasks": lambda app: _AsyncCallbacks(app, lambda app: asyncio.create_task(_still_streaming(app, _App.direct))),
 }
-
-
-async def _invoke(model: Any, prompt: str, config: Any = None) -> None:
-    model.invoke(prompt, config)
-
-
-async def _stream(model: Any, prompt: str, config: Any = None) -> None:
-    list(model.stream(prompt, config))
-
-
-async def _ainvoke(model: Any, prompt: str, config: Any = None) -> None:
-    await model.ainvoke(prompt, config)
-
-
-async def _astream(model: Any, prompt: str, config: Any = None) -> None:
-    async for _ in model.astream(prompt, config):
-        pass
-
-
-async def _two_prompts(model: Any, prompt: str, config: Any = None) -> None:
-    await model.agenerate([[HumanMessage(prompt)], [HumanMessage("hi")]], callbacks=(config or {}).get("callbacks"))
-
-
-_RUNS = [_invoke, _stream, _ainvoke, _astream, _two_prompts]
 
 
 @pytest.mark.asyncio
@@ -554,13 +559,15 @@ async def test_an_apps_own_call_from_a_callback_is_recorded(
 
 
 @pytest.mark.asyncio
-async def test_a_callback_leaves_an_enclosing_frameworks_calls_to_it(app: _App) -> None:
+@pytest.mark.parametrize("run", [_invoke, _ainvoke])
+async def test_langchain_leaves_an_enclosing_frameworks_calls_to_it(app: _App, run: Any) -> None:
     # CrewAI, for one, owns every provider call that is made during its own.
     pair = suppress_genai_token()
-    await app.langchain(callbacks=[_Callbacks(app)]).ainvoke("hi")
+    await run(app.langchain(callbacks=[_Callbacks(app)]), "hi")
+    await app.direct()
     reset_genai(pair)
 
-    assert app.provider.asked_for == ["direct", "hi", "direct"]
+    assert app.provider.asked_for == ["direct", "hi", "direct", "direct"]
     assert app.recorded() == {"langchain": 1}
 
 
@@ -597,9 +604,7 @@ async def test_a_langchain_models_request_is_recorded_once(app: _App, run: Any, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompts", [("late", "hi"), ("hi", "late")])
 @pytest.mark.parametrize("handler", _HANDLERS)
-async def test_each_prompts_request_is_recorded_once_whichever_is_answered_first(
-    app: _App, handler: str, prompts: tuple[str, str]
-) -> None:
+async def test_each_prompts_request_is_recorded_once_whichever_is_answered_first(app: _App, handler: str, prompts: Any) -> None:
     answering = asyncio.Event()
 
     class Chat(_ChatWithItsOwnThreads):
@@ -615,7 +620,7 @@ async def test_each_prompts_request_is_recorded_once_whichever_is_answered_first
 
     asked_for = app.provider.asked_for
     assert asked_for.index("hi") < asked_for.index("late")
-    assert app.recorded() == {"langchain": 2, "direct": asked_for.count("direct")}
+    assert app.recorded() == {"langchain": len(asked_for) - asked_for.count("direct"), "direct": asked_for.count("direct")}
 
 
 @pytest.mark.asyncio
@@ -644,8 +649,7 @@ async def test_a_second_request_in_a_streamed_answer_is_langchains(app: _App, ch
     asked_for = app.provider.asked_for
     assert asked_for.count("hi") == 2 and asked_for.index("direct") < 1 < len(asked_for) - 1
     assert app.recorded() == {"langchain": 1, "direct": asked_for.count("direct")}
-    tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in app.exporter.get_finished_spans()]
-    assert sum(tokens) == 10 * len(asked_for)
+    assert sum(tokens for tokens, _ in app.tokens()) == 10 * len(asked_for)
 
 
 @pytest.mark.asyncio
@@ -667,8 +671,17 @@ async def test_two_streamed_answers_at_once_are_two_calls(app: _App, how: str, c
 
     assert Counter(app.provider.asked_for) == {"hi": 4, "direct": 2}
     assert app.recorded() == {"langchain": 2, "direct": 2}
-    tokens = [span.attributes["gen_ai.usage.input_tokens"] for span in app.exporter.get_finished_spans()]
-    assert sorted(tokens) == [10, 10, 20, 20]
+    assert sorted(app.tokens()) == [(10, 5), (10, 5), (20, 10), (20, 10)]
+
+
+@pytest.mark.asyncio
+async def test_a_models_request_is_langchains_next_to_an_earlier_calls_key(app: _App) -> None:
+    app.langchain(_TextWithoutAsync).generate(["one", "two"])
+    pieces = app.langchain(_ChatThatContinues).astream("hi")
+    while await asyncio.ensure_future(anext(pieces, None)):  # each on a new task, where the model's key is missing
+        pass
+
+    assert app.recorded() == {"langchain": 3}
 
 
 def test_a_streamed_answer_can_end_where_it_did_not_start(app: _App) -> None:

@@ -323,6 +323,7 @@ async fn a_lost_lease_cancels_its_check_unless_it_is_writing() {
 
 #[tokio::test]
 async fn a_renewal_keeps_a_lease_and_a_check_that_cannot_renew_is_lost_when_its_lease_would_end() {
+    let _logging = Capture::install();
     let runner = Arc::new(IdleRunner::default());
     let h = harness(&["alpha"], runner.clone(), |_| {}).await;
     let check = claimed("m_1");
@@ -647,6 +648,7 @@ async fn claim_one_each(h: &Harness, contexts: &[&str], gap: f64) {
 
 #[tokio::test]
 async fn busy_renewals_preserve_the_deadline_and_retry_without_waiting_a_full_period() {
+    let _logging = Capture::install();
     let runner = Arc::new(IdleRunner::default());
     let h = harness(&["t_c"], runner.clone(), |_| {}).await;
     claim_one_each(&h, &["t_c"], 1.0).await;
@@ -966,6 +968,7 @@ async fn a_check_that_fails_is_counted_and_its_place_frees() {
 
 #[tokio::test]
 async fn repeated_rounds_record_heartbeats_at_most_every_five_seconds_until_failure() {
+    let _logging = Capture::install();
     let h = harness(&["t_a"], Arc::new(IdleRunner::default()), |_| {}).await;
     h.check_loop.claim_round().await;
     settle().await;
@@ -1744,6 +1747,7 @@ fn sends(journal: &Journal) -> Vec<String> {
 
 #[tokio::test(start_paused = true)]
 async fn with_every_delivery_place_taken_a_recovery_commits_only_after_its_queued_page_is_sent() {
+    let _logging = Capture::install();
     let busy = six_pages_for_four_places().await;
     let next = busy.next_claim(&busy.monitors[4], 0.0);
     let before = busy.journal.lock().unwrap().len();
@@ -1789,6 +1793,7 @@ async fn with_every_delivery_place_taken_a_recovery_commits_only_after_its_queue
 
 #[tokio::test(start_paused = true)]
 async fn with_every_delivery_place_busy_past_2_s_a_catch_up_sends_its_page_then_its_all_clear() {
+    let _logging = Capture::install();
     let busy = six_pages_for_four_places().await;
     let monitor = &busy.monitors[4];
     let next = busy.next_claim(monitor, 0.0);
@@ -2468,6 +2473,7 @@ async fn a_check_writing_past_its_local_deadline_is_not_cancelled_and_its_lease_
 
 #[tokio::test]
 async fn a_check_waiting_for_a_write_slot_is_not_writing_and_is_cancelled_at_its_deadline() {
+    let _logging = Capture::install();
     let hold = Arc::new(Event::new());
     let (first, second) = (claimed("m_first"), claimed("m_second"));
     let checks = in_memory_checks(
@@ -2506,6 +2512,7 @@ async fn a_check_waiting_for_a_write_slot_is_not_writing_and_is_cancelled_at_its
 
 #[tokio::test]
 async fn the_last_write_back_ends_the_lease_and_a_refused_one_does_not() {
+    let _logging = Capture::install();
     for taken_over in [false, true] {
         let hold = Arc::new(Event::new());
         let journal: Journal = Arc::default();

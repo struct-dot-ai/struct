@@ -241,7 +241,6 @@ answers them with `501` and the code `not_built_yet`, after it has checked the k
 | Area | Routes |
 |---|---|
 | Deployments | `GET` and `POST /api/deployments/` |
-| Archiving Observation scopes | `PUT /api/observations/scopes/{scope_id}/archive` |
 
 ## Unknown routes
 

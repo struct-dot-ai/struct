@@ -189,6 +189,23 @@ pub(crate) fn get_scope(ctx: Ctx) -> HandlerFuture {
     })
 }
 
+/// `PUT /observations/scopes/{scope_id}/archive`: hide an empty scope from the default list.
+pub(crate) fn archive_scope(ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let caller = ctx.caller()?.clone();
+        let mut issues = Issues::new();
+        id_parameter(&mut issues, "scope_id", ctx.param("scope_id"));
+        let request = request::archive_scope(&mut issues, ctx.body.as_ref());
+        if let Err(error) = issues.finish() {
+            return Ok(input_free_error(error));
+        }
+        let result = observations(&ctx)?
+            .archive_scope(&publisher(&caller), ctx.param("scope_id"), &request)
+            .await;
+        answer(StatusCode::OK, result)
+    })
+}
+
 /// `GET /observations/scopes/{scope_id}/observations`: a page of the scope's Observations.
 pub(crate) fn list_observations(ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {

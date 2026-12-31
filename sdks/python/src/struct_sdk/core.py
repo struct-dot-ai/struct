@@ -326,9 +326,10 @@ def suppress_genai_token(
     """Attach the suppression key to the current OTel context.
 
     Returns ``(token, enter_task)`` that MUST be passed to ``reset_genai()`` when
-    the suppression window ends. A window can span two framework callbacks that run
-    on DIFFERENT asyncio tasks, so the enter-task travels with the token for a
-    task-affinity-safe detach.
+    the suppression window ends. The suppression window spans TWO LangChain
+    callbacks (``on_chat_model_start`` -> ``on_llm_end``) that LangGraph can
+    schedule on DIFFERENT asyncio tasks, so the enter-task travels with the token
+    for a task-affinity-safe detach.
 
     The framework owns every provider call in the window, and its current span is the ``chat``
     span that covers them. Otherwise pass ``owner``: that span, or a function asked at each call for the

@@ -349,7 +349,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: SESSION_COOKIE_SECURE,
         default: "`on`",
-        meaning: "`off` sends the sign-in cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than localhost. Only for testing: anyone on the network can then read the cookie",
+        meaning: "`off` sends the sign-in cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than `localhost` or `127.0.0.1`. Only for testing: anyone on the network can then read the cookie",
     },
     Setting {
         name: LOG_FORMAT,

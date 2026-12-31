@@ -312,6 +312,14 @@ impl ObservationTx for MemoryTx {
             }))
     }
 
+    async fn archive_scope(&mut self, scope_id: &str, at: DateTime<Utc>) -> StoreResult<ScopeRow> {
+        let scopes = &mut self.guard.scopes;
+        if let Some(scope) = scopes.iter_mut().find(|s| s.id == scope_id) {
+            scope.archived_at = Some(at);
+        }
+        self.advance_archive_version(scope_id).await
+    }
+
     async fn reopen_scope(&mut self, scope_id: &str) -> StoreResult<()> {
         let now = self.now_value();
         let scope = self
@@ -1085,6 +1093,10 @@ impl ObservationTx for MemoryTx {
         _now: DateTime<Utc>,
     ) -> StoreResult<bool> {
         // In memory the key store is another store: the key was checked when the request started.
+        Ok(true)
+    }
+
+    async fn key_administers(&mut self, _key_id: &str, _now: DateTime<Utc>) -> StoreResult<bool> {
         Ok(true)
     }
 

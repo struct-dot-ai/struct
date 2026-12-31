@@ -48,6 +48,15 @@ function read({ url, body }: SentRequest) {
           }
     );
   }
+  if (url.startsWith('/api/telemetry/services')) {
+    const services = [
+      { serviceName: 'audit-logger', logs: { count: 42 } },
+      { serviceName: service, traces: { count: 100 } },
+      { serviceName: 'incomplete-traces', traces: { count: 18 } },
+      { serviceName: 'struct-ingest', metrics: { count: 4820 } },
+    ];
+    return json(200, { since: '2026-12-22T09:00:00Z', truncated: false, services });
+  }
   if (url !== '/api/telemetry/query') return json(404, {});
   const { document } = body as { document: { queries: { name: string; groupBy?: string[] }[] } };
   const first = document.queries[0];
@@ -153,4 +162,17 @@ it('shows a rejected catalog, retries it once for both sections and cancels the 
   await waitFor(() => expect(last?.init.signal?.aborted).toBe(true));
   expect(tries).toBe(3);
   expect(screen.getByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
+});
+
+it('includes metrics-only and logs-only services in the service switcher', async () => {
+  const sent = stubServer(accountServer(read).handler);
+  await openService();
+  expect(await screen.findByRole('heading', { name: service })).toBeInTheDocument();
+
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Switch service' }), { key: 'Enter' });
+  const menu = await screen.findByRole('menu');
+  expect(await within(menu).findByRole('menuitem', { name: 'struct-ingest' })).toBeVisible();
+  expect(within(menu).getByRole('menuitem', { name: 'audit-logger' })).toBeVisible();
+  expect(within(menu).getByRole('menuitem', { name: 'incomplete-traces' })).toBeVisible();
+  expect(sent.map(({ url }) => url)).toContain('/api/telemetry/services?since_seconds=604800');
 });

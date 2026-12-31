@@ -67,11 +67,28 @@ Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.tes
 
 ## WEB-5 — Services: the last hour, a 7-day inventory and at most 10 pages of open firings
 
-The Services list opens on the last hour unless the link names a range. It lists every service in
-the 7-day inventory, with traffic in the window, or targeted by a monitor. Open firings are read
-200 at a time until a page says `hasMore: false` or 10 pages were read; a firing read twice is kept
-once, and a state whose firing was not read says `time unknown`. A page that fails fails the list,
-and Try again reads every page again from the first.
+The Services list opens on the last hour unless the link names a range. Its 7-day inventory reads
+`GET /api/telemetry/services?since_seconds=604800`, returning up to the first 1,000 service names
+alphabetically that sent traces, logs or metrics in the last 7 days. The service switcher and
+loaded workspace search draw only from this capped 7-day inventory, so services beyond the first
+1,000 names alphabetically may be omitted there. In addition to that inventory, the Services list
+includes up to the 1,000 busiest services with trace traffic in the selected window, up to the first
+1,000 alphabetical services in the selected signal-count response, and any service targeted by a
+monitor. Each row and attention tile shows which signals the service sent and each signal's record
+count from `GET /api/telemetry/services` for the selected relative range (1 minute to 30 days),
+or for the last 7 days when the selected range is a fixed window or under 1 minute, naming the
+window covered; reselecting a stale relative window refreshes its signal counts alongside traffic.
+Because `GET /api/telemetry/services` reads from `now - since_seconds` onward—allowing trace and
+log timestamps up to 1 day ahead for clock skew and applying no upper timestamp bound to metric
+counts—and includes incomplete trace spans (`CaptureCompletion = 'incomplete'` and
+single-contribution typed spans) while trace traffic (`Requests`, `Errors`, `p95`) excludes
+incomplete spans, the Services page discloses the timestamp allowance beside the signal counts,
+and services with only incomplete spans or no traces show dashes for requests, error rate and p95.
+When a signal-count response is truncated, services retained only from traffic or monitors report
+unavailable signal counts rather than claiming no records. Open firings are read 200 at a time until a page says
+`hasMore: false` or 10 pages were read; a firing read twice is kept once, and a state whose firing
+was not read says `time unknown`. A page that fails fails the list, and Try again reads every page
+again from the first.
 
 Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.test.tsx)
 
@@ -124,14 +141,19 @@ detail; Metrics has the metric catalog, charts, breakdowns and each chart's menu
 `POST /api/telemetry/query`, `GET /api/telemetry/describe`, `GET /api/telemetry/services` and
 `POST /api/telemetry/metric-labels` as the signed-in person, and signing out cancels them. A link's
 `q` opens its document in its tab and runs it; `/explore/spans` opens the Traces tab's spans of the
-last hour. Recent runs stay in the page's memory. Saved queries are not offered. Add to dashboard
+last hour. Recent runs stay in the page's memory. The Saved menu saves the query in the field under
+a name, private or shared with the team, saves changes to the person's own open query, deletes it,
+and lists the tab's saved queries the person can see, their own and the team's
+([SAVED-QUERY-1](saved-queries.md)). It reads and writes `/api/explore/saved-queries` with the
+session's CSRF header. Add to dashboard
 adds the query that ran as a panel; opened from a dashboard, Explore links back to it, and from a
 panel it offers Update panel. A chart's Create monitor is offered to a person with the admin role
 and opens the new monitor form with the chart's condition. Monitors and Observations link into
 Explore.
 
 See [App.test.tsx](../../web/app/src/App.test.tsx) and
-[api.test.ts](../../web/app/src/explore/api.test.ts) for the app's routes and reads.
+[api.test.ts](../../web/app/src/explore/api.test.ts) for the app's routes and reads, and
+[ExplorePage.test.tsx](../../web/app/src/explore/ExplorePage.test.tsx) for the Saved menu over them.
 
 Verified by: [ExplorePage.test.tsx](../../web/ui/src/explore/ExplorePage.test.tsx)
 
@@ -211,3 +233,17 @@ silence routes. Anyone else reads SLOs, and an SLO's page says how many groups i
 instead of naming them. The new monitor form's **SLO** choice opens the SLO form.
 
 Verified by: [Slos.test.tsx](../../web/app/src/slos/Slos.test.tsx)
+
+## WEB-16 — The sign-in showcase plays once and holds its 10.5 s frame
+
+The sign-in pages' observability showcase shows from 1024 px wide. With motion allowed it plays
+from 0 to 10.5 s, then stops and holds that frame: the `events/s` dot stops pulsing and no more
+animation frames are requested. With reduced motion it shows only that 10.5 s frame. Once normal
+playback finishes, the showcase holds that frame for the rest of the mount, even if reduced motion
+is turned on and off again. Allowing motion before normal playback has finished, including after
+mounting with reduced motion, plays it from 0. Hover on the chart shows the time and rate under
+the pointer during playback, on the held frame and with reduced motion. Narrowing the window below
+1024 px unmounts the showcase and cancels its pending frame; widening it again mounts it, and it
+plays again from 0.
+
+Verified by: [auth.test.tsx](../../web/ui/src/auth/auth.test.tsx)
