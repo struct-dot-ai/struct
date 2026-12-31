@@ -5,8 +5,8 @@ description: "Connect a client and control access to tools on your installation.
 
 Struct answers the [Model Context Protocol](https://modelcontextprotocol.io) at `/mcp`, on the
 API's port (`STRUCT_PORT`). An AI agent that speaks MCP can then read your telemetry, make
-notification groups and monitors, follow their firings, and add, change and check Observations,
-with a key you give it.
+notification groups and monitors, follow their firings, make synthetic monitors, and add, change and
+check Observations, with a key you give it.
 
 Each tool call makes one request to a route of the API with the agent's key, so a tool can do
 exactly what its route does for that key, with the same checks and the same errors. An agent is
@@ -31,7 +31,8 @@ Give the agent the address and a key. Most MCP clients take a configuration like
 Use an API key with only the scopes the agent needs (see [Keys](keys.md#api-keys)), such as
 `telemetry:read` and `monitors:read` for an agent that looks into problems, and
 `observations:publish` for one that adds Observations. The administrator key works too, and is the
-only key that may manage notification groups. An ingest key is refused with `403`.
+only key that may manage notification groups, or change or run synthetic monitors. An ingest key is
+refused with `403`.
 
 ## The protocol
 
@@ -79,6 +80,9 @@ curl -s -X POST $STRUCT_URL/mcp \
 | `preview_monitor` | Check a condition before saving it, against recent telemetry | `monitors:read` |
 | `create_monitor`, `update_monitor` | Make and change monitors | `monitors:write` |
 | `delete_monitor`, `silence_monitor`, `unsilence_monitor`, `resolve_monitor_firing` | Delete, silence and unsilence monitors, and end a firing by hand | Administrator |
+| `list_synthetic_monitors`, `get_synthetic_monitor` | Read synthetic monitors and how their last runs went | `monitors:read` |
+| `create_synthetic_monitor`, `update_synthetic_monitor`, `delete_synthetic_monitor` | Make, change and delete synthetic monitors, each with its alert | Administrator |
+| `test_synthetic_monitor`, `run_synthetic_monitor` | Make one run of a definition, or of a stored synthetic monitor, now | Administrator |
 | `describe_telemetry`, `query_telemetry`, `condition_guide` | Find services, fields and metrics, run queries, and read the guide to conditions | `telemetry:read` |
 | `list_observation_scopes`, `observations_status`, `get_observation`, `observations_history` | Find a service's scope, read its revisions, publications and Observations, and who changed them | `observations:publish` |
 | `validate_observations`, `draft_observations`, `diff_observations` | Check SIL, make a draft and review what it changes | `observations:publish` |
@@ -88,6 +92,13 @@ curl -s -X POST $STRUCT_URL/mcp \
 A tool takes the fields its route takes, by the names the API's JSON uses in `snake_case`
 (`notification_group_ids`, `silenced_until`), plus the IDs in the route's path (`monitor_id`,
 `group_id`, `firing_id`). `get_monitor_firing` needs the monitor's ID as well as the firing's.
+
+The synthetic monitor tools have the names of
+[Struct Cloud's](../mcp/tools/monitors.mdx#synthetic-monitors). They take what counts as
+a pass as three arguments, `statuses`, `max_duration_ms` and `body_contains`, which the API takes
+together as `assertions`: an update that gives one of them replaces all three. Their requests go only
+where the API lets them, so an address that is not public is refused unless you allow its network
+(see [Synthetic monitors](monitors-and-alerts.md#synthetic-monitors)).
 
 The Observation tools have the names and arguments of Struct Cloud's. `draft_observations` takes
 the draft as one argument, `request`, in the JSON the route takes (`serviceName`,
@@ -112,7 +123,9 @@ just sent telemetry waits, or reads it with `query_telemetry`, which reads it at
 A Slack destination needs your Slack app's bot token (`bot_token`), a webhook may have a signing
 secret (`hmac_secret`) and an `Authorization` header (`headers`), and a PagerDuty destination needs
 its routing key (`routing_key`). An agent
-can give them as arguments to `create_notification_group` and `update_notification_group`. **A
+can give them as arguments to `create_notification_group` and `update_notification_group`. A
+synthetic monitor's `headers` can hold a key too, in `create_synthetic_monitor`,
+`update_synthetic_monitor` and `test_synthetic_monitor`. **A
 secret given as a tool argument is sent to the agent's model provider with the rest of the
 conversation, and stays in the agent's transcript.** Rotate a token, secret or key that was pasted
 into a conversation you do not control.
@@ -122,6 +135,8 @@ To keep secrets out of the conversation:
 - Make the notification group through the API, from a file (see
   [Monitors and alerts](monitors-and-alerts.md#1-make-a-notification-group)), and let the agent
   attach it to monitors by its ID (`notification_group_ids`).
+- Give a synthetic monitor its headers in the web app or through the API. An agent that changes one
+  leaves `headers` out, or sends each back as `********`, and the stored values stay.
 - When an agent changes a group, it can send the destinations back as it read them. Struct shows
   every secret as `********` (a routing key with a tag after it), and a destination sent back as
   read keeps its stored secret, so the agent can add or remove channels, or rename the group,
@@ -132,9 +147,9 @@ No answer and no error from Struct holds a secret.
 ## Logs
 
 Each tool's call is one API request, and its request log line says `"via": "mcp"`. The audit lines
-of the monitors and groups it changes say `"channel": "mcp"`, where a change through the API says
-`"api"`. The monitors and groups an agent makes are recorded as made by its key (`token:<key ID>`),
-as through the API.
+of the monitors, synthetic monitors and groups it changes say `"channel": "mcp"`, where a change
+through the API says `"api"`. The monitors and groups an agent makes are recorded as made by its key
+(`token:<key ID>`), as through the API.
 
 ## Not there yet
 

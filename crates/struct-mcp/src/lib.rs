@@ -79,8 +79,10 @@ writing a monitor's condition, read condition_guide and find names with describe
 the condition with preview_monitor. Observations tell Struct's SDKs to capture more from running \
 code without a deployment: check SIL with validate_observations, then draft_observations, review \
 with diff_observations, publish_observations, and confirm delivery with verify_observations. \
+Synthetic monitors send a request to a public endpoint on a schedule: check one with \
+test_synthetic_monitor before create_synthetic_monitor. \
 Secrets you pass in arguments (a Slack bot_token, a webhook's hmac_secret, a PagerDuty \
-routing_key) reach your model provider with the call; answers always show them as ********, and a \
+routing_key, a synthetic monitor's header value) reach your model provider with the call; answers always show them as ********, and a \
 destination sent back as read keeps its stored secrets.";
 
 /// The endpoint's settings.
@@ -526,7 +528,7 @@ fn build(
                 .cloned()
                 .ok_or_else(|| format!("{} needs {name}, an object.", definition.name))?,
         ),
-        ToolBody::Rest => {
+        ToolBody::Rest | ToolBody::Shaped(_) => {
             let used: Vec<&str> = parameters
                 .iter()
                 .copied()
@@ -537,7 +539,10 @@ fn build(
                 .filter(|(key, _)| !used.contains(&key.as_str()))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
-            Some(Value::Object(rest))
+            Some(Value::Object(match body_kind {
+                ToolBody::Shaped(shape) => shape(rest),
+                _ => rest,
+            }))
         }
     };
     let mut builder = http::Request::builder()
