@@ -25,7 +25,6 @@
  *
  */
 
-import { open as openFile } from 'node:fs/promises';
 import chalk from 'chalk';
 import {
   createConnectionConnectionsPost,
@@ -43,7 +42,8 @@ import { withPropagationRetry } from '../api/retry.js';
 import { callSetup } from '../api/setup.js';
 import { type Credential, resolveCredential } from '../auth/credentials.js';
 import { canPrompt, CliError, info, result, usageError } from '../cli/runtime.js';
-import { promptSecret } from '../cli/secrets.js';
+import { promptSecret, readSecretFile, readStdin } from '../cli/secrets.js';
+export { readAtMost, readSecretFile, readStdin, SECRET_FILE_LIMIT } from '../cli/secrets.js';
 import { onSelectedServer, selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 import { authorizeCustomMcp } from './custom-mcp-oauth.js';
@@ -175,26 +175,6 @@ export function optionValue(field: ConnectionField, typed: string): string {
   return matches.length === 1 ? matches[0] : typed;
 }
 
-/**
- * A secret piped on stdin. A terminal is refused: what is pasted there is echoed (and it waits for
- * end of input); the hidden prompt is the way to type a secret in a terminal.
- */
-export async function readStdin(
-  input: NodeJS.ReadableStream & { isTTY?: boolean } = process.stdin
-): Promise<string> {
-  if (input.isTTY) {
-    throw usageError('Pipe the secret on stdin, or omit the stdin flag to use the hidden prompt.');
-  }
-  const chunks: Buffer[] = [];
-  for await (const chunk of input) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-  }
-  // One trailing newline (from `echo` or a file) is not part of the secret.
-  return Buffer.concat(chunks)
-    .toString('utf8')
-    .replace(/\r?\n$/, '');
-}
-
 /** A value typed in a terminal: a secret hidden (nothing echoed), a choice from its options. */
 export async function prompt(field: ConnectionField): Promise<string> {
   if (field.secret) return promptSecret(field.label);
@@ -207,56 +187,6 @@ export async function prompt(field: ConnectionField): Promise<string> {
       : { type: 'input', name: 'value', message: `${field.label}:` },
   ]);
   return value;
-}
-
-/**
- * The most a value file may hold (a Google Cloud key file is about 2 KB; a kubeconfig with inline
- * certificates a few KB). Exported for tests.
- */
-export const SECRET_FILE_LIMIT = 1024 * 1024;
-
-/**
- * At most `limit + 1` bytes of a file (enough to tell it is too large), the handle closed on every
- * exit. Exported for tests.
- */
-export async function readAtMost(path: string, limit: number): Promise<Buffer> {
-  const handle = await openFile(path, 'r');
-  try {
-    const buffer = Buffer.alloc(limit + 1);
-    let filled = 0;
-    while (filled < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, null);
-      if (bytesRead === 0) break;
-      filled += bytesRead;
-    }
-    return buffer.subarray(0, filled);
-  } finally {
-    await handle.close();
-  }
-}
-
-/**
- * A value file's contents (`fileFlag`, `fileEnvVar`, `--field-file`). Errors name the flag or variable,
- * never the path or the contents (a mistyped path can be a pasted secret).
- */
-export async function readSecretFile(
-  path: string,
-  source: string,
-  read: (path: string) => Promise<Buffer> = (file) => readAtMost(file, SECRET_FILE_LIMIT)
-): Promise<string> {
-  let bytes: Buffer;
-  try {
-    bytes = await read(path);
-  } catch {
-    throw usageError(
-      `Could not read the file named by ${source}. Check the path.`,
-      'file_unreadable'
-    );
-  }
-  if (bytes.length > SECRET_FILE_LIMIT) {
-    throw usageError(`The file named by ${source} is larger than 1 MB.`, 'file_too_large');
-  }
-  return bytes.toString('utf8');
 }
 
 function camel(key: string): string {

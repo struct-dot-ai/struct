@@ -107,7 +107,11 @@ Verified by: [removal warnings](../../cli/tests/connections.test.mjs)
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
 Both modes offer doctor, telemetry, monitors, notification groups, keys, Observations, docs and
-local profile controls. Self-hosted login uses a key, or a device code the signed-in person
+local profile controls. They share the same `dashboards`, `synthetic-monitors` and
+`scrape-endpoints` actions, including writes. The selected server checks permissions.
+Cloud connection polling stays under `connections` in Cloud mode only.
+
+Self-hosted login uses a key, or a device code the signed-in person
 approves. Its command tree includes `members` and `setup admin` and excludes Cloud workspaces,
 Agent jobs, telemetry usage, deploy keys and Observation scope archiving. Reject an unavailable
 path even when the user asks for nested help. Never switch modes to satisfy a command.
@@ -118,6 +122,8 @@ See `one executable, explicit selection and offline guides for each mode` and
 Verified by: [mode selection](../../cli/tests/profiles.test.mjs)
 
 Verified by: [self-hosted commands](../../cli/tests/core.test.mjs)
+
+Verified by: [installed command requests](../../cli/tests/generated-clients.test.mjs)
 
 ## CLI-PROFILE-1 — Select a target explicitly
 

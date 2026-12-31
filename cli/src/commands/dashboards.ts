@@ -8,6 +8,7 @@
  * Every refusal keeps the server’s `code`.
  */
 
+import { type Command, Option } from 'commander';
 import {
   createDashboard,
   deleteDashboard,
@@ -15,18 +16,15 @@ import {
   listDashboards,
   restoreDashboard,
   updateDashboard,
-} from '../generated/cloud.js';
-import type {
-  DashboardDetail,
-  DashboardIssue,
-  DashboardList,
-  DashboardPanelRead,
-  DashboardSaveResult,
-  ListDashboardsParams,
-} from '../generated/cloud.js';
-import { callApi } from '../api/struct-api.js';
+} from '../observability/client.js';
+import type { DashboardIssue, DashboardPanelRead, ListDashboardsParams } from '../generated/cloud.js';
 import { ApiError, maybeSavedError, toCliError, writeMayHaveSaved } from '../api/errors.js';
-import { type Credential, resolveCredential } from '../auth/credentials.js';
+import {
+  type Credential,
+  edition,
+  type Operation,
+  resolveCredential,
+} from '../observability/edition.js';
 import { readTextInput, utf8Bytes } from '../cli/input.js';
 import {
   canPrompt,
@@ -42,6 +40,11 @@ import {
 import { integerOption } from '../cli/validation.js';
 import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
+
+type DashboardList = Awaited<ReturnType<typeof listDashboards>>['data'];
+type DashboardSummary = Awaited<ReturnType<typeof deleteDashboard>>['data'];
+type DashboardSaveResult = Awaited<ReturnType<typeof createDashboard>>['data'];
+type DashboardDetail = Awaited<ReturnType<typeof getDashboard>>['data'];
 
 export const DASHBOARD_VISIBILITIES = ['team', 'private'] as const;
 type DashboardVisibility = (typeof DASHBOARD_VISIBILITIES)[number];
@@ -116,12 +119,15 @@ function dashboardError(error: unknown): unknown {
 }
 
 async function call<T>(
-  operation: Parameters<typeof callApi<T>>[0],
+  operation: Operation<T>,
   credential?: Credential,
   timeout: number = TIMEOUTS.DEFAULT_REQUEST_MS
 ): Promise<T> {
   try {
-    return await callApi((request) => operation({ ...request, timeout }), credential);
+    return await edition().call(
+      (request) => operation({ ...request, timeout }),
+      credential ?? (await resolveCredential())
+    );
   } catch (error) {
     throw dashboardError(error);
   }
@@ -133,7 +139,7 @@ async function call<T>(
  * check (`check`); the CLI never sends the save again by itself. A dry run saves nothing.
  */
 async function save(
-  operation: Parameters<typeof callApi<DashboardSaveResult>>[0],
+  operation: Operation<DashboardSaveResult>,
   credential: Credential,
   dryRun: boolean,
   check: string
@@ -219,7 +225,7 @@ export async function dashboardsListCommand(options: DashboardsListOptions): Pro
     ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
     limit: integerOption('--limit', options.limit, 1, 100) ?? 25,
   };
-  const page: DashboardList = await call((request) => listDashboards(params, request));
+  const page = await call<DashboardList>((request) => listDashboards(params, request));
   const lines = page.dashboards.map((item) =>
     [
       item.id,
@@ -256,7 +262,7 @@ export async function dashboardsGetCommand(
 ): Promise<void> {
   const target = dashboardId(id);
   const version = integerOption('--version', options.version, 1, 1_000_000);
-  const detail: DashboardDetail = await call((request) =>
+  const detail = await call<DashboardDetail>((request) =>
     getDashboard(target, version === undefined ? undefined : { version }, request)
   );
   // Text mode: the document is the data (stdout), byte for byte with no newline added, so
@@ -395,8 +401,10 @@ export async function dashboardsDeleteCommand(
   const target = dashboardId(id);
   const expected = integerOption('--expected-version', options.expectedVersion, 1, 1_000_000);
   const credential = await resolveCredential();
-  const current = (await call((request) => getDashboard(target, undefined, request), credential))
-    .dashboard;
+  const { dashboard: current } = await call<DashboardDetail>(
+    (request) => getDashboard(target, undefined, request),
+    credential
+  );
   if (!options.yes) {
     const ok = await confirm(
       canPrompt()
@@ -406,7 +414,7 @@ export async function dashboardsDeleteCommand(
     );
     if (!ok) throw new CliError('cancelled', 'Nothing was deleted.');
   }
-  const deleted = await call(
+  const deleted = await call<DashboardSummary>(
     (request) =>
       deleteDashboard(current.id, { expectedVersion: expected ?? current.latestVersion }, request),
     credential
@@ -419,9 +427,106 @@ export async function dashboardsDeleteCommand(
 
 export async function dashboardsRestoreCommand(id: string): Promise<void> {
   const target = dashboardId(id);
-  const restored = await call((request) => restoreDashboard(target, request));
+  const restored = await call<DashboardSummary>((request) => restoreDashboard(target, request));
   result(
     restored,
     `Restored "${plainText(restored.title)}" (${restored.id}) at version ${restored.latestVersion}.\n${restored.link}`
   );
+}
+
+export function registerDashboardCommands(program: Command): void {
+  const { monitoringCommand: cmd, dashboardAccess, dashboardVisibility } = edition().text;
+  const dashboards = program
+    .command('dashboards')
+    .description(
+      'Saved dashboards: struct.dashboard/v1 documents, checked against your telemetry on every save'
+    )
+    .addHelpText(
+      'after',
+      `
+Every save checks the document and runs each panel's queries once, then reports each panel:
+has_data, empty, error, timed_out or not_run. A panel without data never blocks the save; an
+invalid document does (dashboard_invalid, with each problem at its JSON Pointer).
+${dashboardAccess}`
+    );
+  dashboards
+    .command('list')
+    .description('List dashboards you can read, most recently changed first')
+    .option('--search <words>', 'only dashboards with these words in the title or folder')
+    .option('--folder <folder>', 'only dashboards in this folder')
+    .addOption(
+      new Option('--visibility <visibility>', 'only team or private dashboards').choices(
+        DASHBOARD_VISIBILITIES
+      )
+    )
+    .option('--deleted', 'list deleted dashboards you can restore instead')
+    .option('--limit <n>', 'how many to show, 1 to 100 (default: 25)')
+    .option('--cursor <cursor>', 'continue from the nextCursor of an earlier page')
+    .action(async (options: DashboardsListOptions) => {
+      await dashboardsListCommand(options);
+    });
+  dashboards
+    .command('get')
+    .description('Print a dashboard: its JSON document on stdout, or the full answer with --json')
+    .argument('<id>', 'dashboard id or slug')
+    .option('--version <n>', 'a saved version instead of the latest')
+    .action(async (id: string, options: DashboardsGetOptions) => {
+      await dashboardsGetCommand(id, options);
+    });
+  dashboards
+    .command('create')
+    .description('Save a new dashboard from a struct.dashboard/v1 JSON file')
+    .option('--file <path>', 'the dashboard document (required; - reads stdin)')
+    .option('--dry-run', 'check the document and run its panels without saving')
+    .addHelpText(
+      'after',
+      `
+${dashboardVisibility}
+Try it first:
+  ${cmd} dashboards create --file dashboard.json --dry-run`
+    )
+    .action(async (options: DashboardsCreateOptions) => {
+      await dashboardsCreateCommand(options);
+    });
+  dashboards
+    .command('update')
+    .description('Save the whole document as a new version of a dashboard')
+    .argument('<id>', 'dashboard id or slug')
+    .option('--file <path>', 'the whole dashboard document (required; - reads stdin)')
+    .option(
+      '--expected-version <n>',
+      'the latest version you reviewed (required); refused if the dashboard changed since'
+    )
+    .option('--dry-run', 'check the document and show what would change, without saving')
+    .addHelpText(
+      'after',
+      `
+Struct saves the version only if the dashboard is still at --expected-version
+(dashboard_conflict otherwise). Take the document and version from the same answer:
+  ${cmd} dashboards get <id> --json > d.json
+  jq -j .documentText d.json > dashboard.json   # then edit dashboard.json
+  ${cmd} dashboards update <id> --file dashboard.json --expected-version "$(jq .version.version d.json)" --dry-run`
+    )
+    .action(async (id: string, options: DashboardsUpdateOptions) => {
+      await dashboardsUpdateCommand(id, options);
+    });
+  dashboards
+    .command('delete')
+    .description('Delete a dashboard; it can be restored for 30 days')
+    .argument('<id>', 'dashboard id or slug')
+    .option('--yes', 'delete without asking (required without a terminal)')
+    .option(
+      '--expected-version <n>',
+      'the latest version you reviewed; refused if the dashboard changed since (default: the latest now)'
+    )
+    .action(async (id: string, options: DashboardsDeleteOptions) => {
+      await dashboardsDeleteCommand(id, options);
+    });
+  dashboards
+    .command('restore')
+    .description('Restore a dashboard deleted in the last 30 days, with every version')
+    .argument('<id>', `dashboard id, from \`${cmd} dashboards list --deleted\``)
+    .action(async (id: string) => {
+      await dashboardsRestoreCommand(id);
+    });
 }

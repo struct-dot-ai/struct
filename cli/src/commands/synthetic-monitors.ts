@@ -1,6 +1,5 @@
 /**
- * `struct synthetic-monitors list|get|test|add|update|enable|disable|run|remove`: the GET or HEAD
- * requests Struct sends to a workspace's public endpoints on a schedule
+ * `struct synthetic-monitors`: the GET or HEAD requests Struct sends on a schedule
  * (`/api/synthetic-monitors`).
  *
  * A header value is a secret and has no value flag. Headers come from environment variables the
@@ -8,9 +7,6 @@
  * (`--headers-stdin`). Struct stores the values encrypted and reads each header back as its name
  * with a masked value; `update --keep-header Name` sends that mask back, which keeps the stored
  * value.
- *
- * Everything but `list` and `get` needs the configure permission: each makes Struct call a URL
- * the caller names.
  */
 
 import type { AxiosRequestConfig, AxiosResponse } from 'axios';
@@ -24,7 +20,7 @@ import {
   testSyntheticMonitorSyntheticMonitorsTestPost,
   updateSyntheticMonitorSyntheticMonitorsMonitorIdPatch,
   updateMonitorMonitorsMonitorIdPut,
-} from '../generated/cloud.js';
+} from '../observability/client.js';
 import type {
   SyntheticMonitor,
   SyntheticMonitorAssertions,
@@ -34,8 +30,7 @@ import type {
   SyntheticMonitorUpdate,
 } from '../generated/cloud.js';
 import { ApiError } from '../api/errors.js';
-import { callSetup } from '../api/setup.js';
-import { type Credential, resolveCredential } from '../auth/credentials.js';
+import { type Credential, edition, resolveCredential } from '../observability/edition.js';
 import {
   canPrompt,
   confirm,
@@ -46,9 +41,9 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { resourceId } from '../cli/validation.js';
-import { selectedCommand } from '../config/target.js';
+import { selectedCommand, selection } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
-import { readSecretFile, readStdin } from './connect.js';
+import { readSecretFile, readStdin } from '../cli/secrets.js';
 import { ago } from './metric-pulling.js';
 import { table } from './monitors.js';
 
@@ -66,11 +61,13 @@ const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
 
 const NOT_FOUND = {
   code: 'synthetic_monitor_not_found',
-  message: `No synthetic monitor with that id in this workspace. Run \`${selectedCommand()} synthetic-monitors list\` to see ids.`,
+  get message() {
+    return `No synthetic monitor with that id in this ${edition().text.monitoringScope}. Run \`${selectedCommand()} synthetic-monitors list\` to see ids.`;
+  },
 };
 
 /**
- * `callSetup` with this command's one credential. A validation error's entries are never
+ * The selected server with this command's one credential. A validation error's entries are never
  * printed: a request here can carry a header value, which is a secret.
  */
 async function call<T>(
@@ -79,7 +76,7 @@ async function call<T>(
   notFound?: { code: string; message: string }
 ): Promise<T> {
   try {
-    return await callSetup(operation, credential);
+    return await edition().call(operation, credential);
   } catch (error) {
     if (!(error instanceof ApiError)) throw error;
     const typed = typeof (error.detail as { code?: unknown } | null)?.code === 'string';
@@ -119,15 +116,46 @@ const OWN_REFUSALS = new Set([
   NOT_FOUND.code,
 ]);
 
+const ALERT_REFUSALS = new Map([
+  ['monitor_check_unavailable', 503],
+  ['monitor_check_failed', 400],
+  ['monitor_check_too_heavy', 400],
+  ['monitor_changed_during_check', 409],
+  ['invalid_condition', 400],
+  ['presentation_required', 400],
+]);
+
 /**
  * An update's error that came from its alert, with what that means said after it. The server
  * stores the synthetic monitor's own change and then brings its alert in step; when the alert
  * is refused it answers with the alert's own error, whose words ("nothing was changed") are true
  * of the alert only.
  */
-function fromItsAlert(error: unknown): ApiError | undefined {
+function fromItsAlert(error: unknown, enabled?: boolean | null): ApiError | undefined {
   if (!(error instanceof ApiError) || OWN_REFUSALS.has(error.code)) return undefined;
-  if (![400, 409, 429, 503].includes(error.status)) return undefined;
+  if (selection.mode === 'self-hosted') {
+    if (ALERT_REFUSALS.get(error.code) !== error.status) return undefined;
+    const saved =
+      enabled === true
+        ? 'The synthetic monitor is enabled. Scheduled requests can run.'
+        : enabled === false
+          ? 'The synthetic monitor is disabled. Scheduled requests have stopped.'
+          : 'Struct saved the synthetic monitor settings.';
+    const reason =
+      error.code === 'monitor_check_unavailable'
+        ? 'The alert check is unavailable. Try the same command again in a minute.'
+        : `Resolve the alert error, then run the same command again. Alert error: ${error.message}`;
+    return new ApiError(
+      error.code,
+      `${saved} Struct could not save its alert. ${reason}`,
+      error.status,
+      error.detail,
+      error.exitCode,
+      error.details,
+      error.retryAfterSeconds
+    );
+  }
+  if (enabled !== undefined || ![400, 409, 429, 503].includes(error.status)) return undefined;
   return new ApiError(
     error.code,
     `${error.message} That answer is from its alert: the synthetic monitor's own change is saved. ` +
@@ -478,7 +506,9 @@ export async function syntheticTestCommand(options: DefinitionOptions): Promise<
 
 /** `struct synthetic-monitors add --name … --url …`. It is not run first: `test` does that. */
 export async function syntheticAddCommand(options: DefinitionOptions): Promise<void> {
-  if (!options.name) throw usageError('Pass --name: what to call it, unique in the workspace.');
+  if (!options.name) {
+    throw usageError(`Pass --name: what to call it, unique in the ${edition().text.monitoringScope}.`);
+  }
   const body = await createRequest(options);
   const credential = await resolveCredential();
   const monitor = await call(
@@ -528,31 +558,31 @@ export async function syntheticUpdateCommand(
       `Nothing to change: pass at least one option. See \`${selectedCommand()} synthetic-monitors update --help\`.`
     );
   }
+  const monitor = await patchSynthetic(monitorId, body);
+  result(monitor, `Updated synthetic monitor ${plainText(monitor.name)}.\n${monitorText(monitor)}`);
+}
+
+async function patchSynthetic(
+  monitorId: string,
+  body: SyntheticMonitorUpdate
+): Promise<SyntheticMonitor> {
   const credential = await resolveCredential();
-  let monitor: SyntheticMonitor;
   try {
-    monitor = await call(
+    return await call(
       (request) =>
         updateSyntheticMonitorSyntheticMonitorsMonitorIdPatch(monitorId, ...asJson(body, request)),
       credential,
       NOT_FOUND
     );
   } catch (error) {
-    throw fromItsAlert(error) ?? error;
+    throw fromItsAlert(error, body.enabled) ?? error;
   }
-  result(monitor, `Updated synthetic monitor ${plainText(monitor.name)}.\n${monitorText(monitor)}`);
 }
 
 /** `struct synthetic-monitors enable|disable <id>`. */
 export async function syntheticSetEnabledCommand(id: string, enabled: boolean): Promise<void> {
   const monitorId = resourceId(id, 'synthetic monitor');
-  const credential = await resolveCredential();
-  const monitor = await call(
-    (request) =>
-      updateSyntheticMonitorSyntheticMonitorsMonitorIdPatch(monitorId, { enabled }, request),
-    credential,
-    NOT_FOUND
-  );
+  const monitor = await patchSynthetic(monitorId, { enabled });
   result(
     monitor,
     enabled
@@ -610,7 +640,10 @@ const collect = (value: string, previous: string[] = []) => [...previous, value]
 
 function definitionOptions(command: Command, { update }: { update: boolean }): Command {
   command
-    .option('--name <name>', 'what to call it, unique in the workspace (1 to 100 characters)')
+    .option(
+      '--name <name>',
+      `what to call it, unique in the ${edition().text.monitoringScope} (1 to 100 characters)`
+    )
     .option(
       '--url <url>',
       'the public http or https URL to request; it is shown to every reader, so put a secret in a header'
@@ -667,6 +700,8 @@ A header value is never a flag value. Name an environment variable for each head
 returns them.`;
 
 export function registerSyntheticMonitorCommands(program: Command): void {
+  const { monitoringCommand: cmd, monitoringScope, syntheticAccess } = edition().text;
+  const idHelp = `synthetic monitor id from \`${cmd} synthetic-monitors list\``;
   const monitors = program
     .command('synthetic-monitors')
     .description(
@@ -676,21 +711,20 @@ export function registerSyntheticMonitorCommands(program: Command): void {
       'after',
       `
 A synthetic monitor tells you from outside whether an endpoint answers. Each run is stored as the
-workspace's metrics (synthetic.monitor.success, .duration, .attempts, .tls.days_remaining), and
+${monitoringScope}'s metrics (synthetic.monitor.success, .duration, .attempts, .tls.days_remaining), and
 its alert, an ordinary monitor, fires after two failed runs in a row. A failed attempt is tried
-once more before the run counts as failed. Everything but \`list\` and
-\`get\` needs the configure permission. \`update\` changes only what you give; if it answers
+once more before the run counts as failed. ${syntheticAccess} \`update\` changes only what you give; if it answers
 with an error from the alert, the synthetic monitor's own change is stored, and running the same
 command again brings the alert in step.
 ${HEADERS_HELP}
 
 Examples:
-  struct synthetic-monitors test --url https://api.example.com/health
-  struct synthetic-monitors add --name checkout-api --url https://api.example.com/health --interval 5m
-  CHECKOUT_API_KEY=… struct synthetic-monitors add --name checkout-api --url https://api.example.com/health \\
+  ${cmd} synthetic-monitors test --url https://api.example.com/health
+  ${cmd} synthetic-monitors add --name checkout-api --url https://api.example.com/health --interval 5m
+  CHECKOUT_API_KEY=… ${cmd} synthetic-monitors add --name checkout-api --url https://api.example.com/health \\
       --header-env X-Api-Key=CHECKOUT_API_KEY --status 200 --max-duration-ms 2000
-  struct synthetic-monitors list
-  struct synthetic-monitors run <id>`
+  ${cmd} synthetic-monitors list
+  ${cmd} synthetic-monitors run <id>`
     );
   monitors
     .command('list')
@@ -701,7 +735,7 @@ Examples:
     .description(
       'Show one synthetic monitor: its request, what a pass is, its last run and its alert'
     )
-    .argument('<id>', 'synthetic monitor id from `struct synthetic-monitors list`')
+    .argument('<id>', idHelp)
     .action(syntheticGetCommand);
   monitors
     .command('clear-notify')
@@ -728,7 +762,7 @@ Examples:
     monitors
       .command('update')
       .description('Change a synthetic monitor; only what is given changes')
-      .argument('<id>', 'synthetic monitor id from `struct synthetic-monitors list`')
+      .argument('<id>', idHelp)
       .addHelpText(
         'after',
         `
@@ -754,7 +788,7 @@ ${HEADERS_HELP}`
     monitors
       .command(verb)
       .description(description)
-      .argument('<id>', 'synthetic monitor id from `struct synthetic-monitors list`')
+      .argument('<id>', idHelp)
       .action(async (id: string) => {
         await syntheticSetEnabledCommand(id, enabled);
       });
@@ -762,12 +796,12 @@ ${HEADERS_HELP}`
   monitors
     .command('run')
     .description('Make one run of a stored synthetic monitor now; nothing is stored')
-    .argument('<id>', 'synthetic monitor id from `struct synthetic-monitors list`')
+    .argument('<id>', idHelp)
     .action(syntheticRunCommand);
   monitors
     .command('remove')
     .description('Remove a synthetic monitor, its alert and its stored headers')
-    .argument('<id>', 'synthetic monitor id from `struct synthetic-monitors list`')
+    .argument('<id>', idHelp)
     .option('--yes', 'do not ask for confirmation')
     .action(syntheticRemoveCommand);
 }

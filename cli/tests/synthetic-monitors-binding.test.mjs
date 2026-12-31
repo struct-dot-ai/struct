@@ -9,6 +9,9 @@ import { afterEach, beforeEach, mock, test } from 'node:test';
 import { loginApproving, removeHome, runCli, startStruct, tempHome } from './helpers/fixture.mjs';
 
 process.env.NO_PROXY = '127.0.0.1,localhost';
+const { useEdition } = await import('../dist/observability/edition.js');
+const { CLOUD_EDITION } = await import('../dist/cloud/edition.js');
+useEdition(CLOUD_EDITION);
 const { API_CONFIG } = await import('../dist/constants.js');
 const { syntheticRemoveCommand } = await import('../dist/commands/synthetic-monitors.js');
 const { default: inquirer } = await import('inquirer');

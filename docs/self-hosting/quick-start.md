@@ -231,6 +231,36 @@ to remove the saved copy. Revoke the key on the server to invalidate it.
 Once you have an [account](accounts.md), add `--device` to the login command instead to sign the
 CLI in as yourself with a code you approve in the web app.
 
+### Dashboards, HTTP checks and metric scrapes
+
+Check `struct --mode self-hosted --help` for `dashboards`, `synthetic-monitors` and
+`scrape-endpoints`. CLI 7.0.0 and 7.0.1 offer these commands only on Cloud. With a build
+that lists them, keep `--profile local` on every command. Struct server 0.1.0 supports all three.
+
+```bash
+struct --profile local dashboards list
+struct --profile local synthetic-monitors list
+struct --profile local scrape-endpoints presets
+```
+
+Use the [permissions](keys.md#api-keys) needed for each operation:
+
+- Use `dashboards:read` to list or get dashboards and `dashboards:write` to create or update them.
+  Delete and restore need administrator access. A dashboard created with the administrator key
+  is private by default; one created with a scoped API key is shared.
+- Use `monitors:read` to list or get synthetic checks. Clearing notifications on a linked alert
+  also needs `monitors:write`. Other synthetic actions need administrator access.
+- Every scrape command needs administrator access, even listing presets.
+
+The server makes the HTTP requests, not your terminal. Its [network settings](settings.md#synthetic-monitors-and-metric-scrapes)
+control which addresses it can reach. To save check headers or scrape sign-ins, configure
+`STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE` on the server first.
+
+`synthetic-monitors enable`, `disable` and `update` save the check before updating its
+alert. If the alert fails to save, scheduled requests can already be running or stopped.
+Use `synthetic-monitors get <id>` to check the schedule and `monitors get <alert-id>` to
+check the linked alert. Fix the alert error, then repeat the command.
+
 ## Next
 
 - Make a monitor fire and receive its alert: [Your first alert](first-alert.md).

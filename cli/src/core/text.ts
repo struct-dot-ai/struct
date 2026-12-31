@@ -17,6 +17,17 @@ Examples:
   monitorsHelpAfter: '',
   monitorFirings: 'List open firings across all monitors, or the history of one monitor',
   monitorFiringsAll: 'include ended firings (past 24 hours across all monitors by default)',
+  monitoringScope: 'installation',
+  monitoringCommand: selectedCommand(),
+  dashboardAccess: `Reading requires dashboards:read and saving requires dashboards:write.
+Deleting and restoring require administrator access.`,
+  dashboardVisibility: `A new dashboard is private with a personal login or administrator key,
+shared with a scoped API key.`,
+  syntheticAccess: `Use monitors:read to list and get checks, and
+monitors:write as well to clear notifications on an alert. Other actions require
+administrator access. Saving headers needs a server encryption key.
+\`enable\` and \`disable\` change the schedule before updating the alert. If the alert
+fails to save, fix the alert error and run the same command again.`,
   groupsDescription:
     'Named sets of Slack channels, webhooks and PagerDuty receivers that Struct monitors send to',
   groupsHelp: `
@@ -63,7 +74,7 @@ The ingest shortcut keeps its default of every service and environment.
 Lists never include secrets. Create prints the key once (only stdout line, or "token"
 with --json). Keep every key out of frontend code and source control.`,
   apiKeyScopes:
-    'what the key may do (repeat for more). Runtime SDK: telemetry:write, observations:read. Automation: telemetry:read, monitors:read, monitors:write, observations:publish. Runtime SDK and automation scopes cannot be combined on the same key',
+    'what the key may do (repeat for more). Runtime SDK: telemetry:write, observations:read. Automation: telemetry:read, monitors:read, monitors:write, observations:publish, dashboards:read, dashboards:write. Runtime SDK and automation scopes cannot be combined on the same key',
   keysScope: '',
   observationsOfflineDocs: '  struct docs sil',
   observationsStatus:
