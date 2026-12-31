@@ -7,6 +7,10 @@ flavors, plus Chat Completions structured-output ``parse()``:
 - ``openai.resources.chat.completions.Completions.create`` / ``AsyncCompletions.create``
 - ``chat.completions.parse`` and the older ``beta.chat.completions.parse`` resource
 
+LiteLLM 1.108.1 and later sends its OpenAI chat completions through the client's own
+``post()`` rather than ``create()``. ``post()`` is patched too, and traces those calls
+only (``_wrap_post``).
+
 Azure clients (``AzureOpenAI`` / ``AsyncAzureOpenAI``) and every
 OpenAI-compatible vendor served through the ``openai`` client (vLLM, Groq,
 Together, DeepSeek, xAI, ...) reuse these same resource classes, so they are
@@ -96,6 +100,7 @@ import contextvars
 import functools
 import json
 import logging
+import sys
 import time
 from typing import TYPE_CHECKING, Any, Callable, Generator, NamedTuple, Optional
 
@@ -104,8 +109,11 @@ from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
 from struct_sdk._genai_content import (
+    _FRAMEWORK_SCOPES,
     _MAX_FIELD_SIZE,
+    ADK_SCOPE,
     _contain,
+    _log_contained,
     detect_provider_from_resource,
     drive_instrumented_call,
     drive_instrumented_call_async,
@@ -469,7 +477,7 @@ def _detect_provider(instance: Any) -> str:
 
 
 def _patch_targets() -> tuple[tuple[Any, str, bool, _Api], ...]:
-    """Unique supported ``(resource class, method, is_async, api)`` bindings."""
+    """Unique supported ``(class, method, is_async, api)`` bindings."""
     from openai.resources.chat.completions import AsyncCompletions, Completions
     from openai.resources.responses import AsyncResponses, Responses
 
@@ -495,6 +503,12 @@ def _patch_targets() -> tuple[tuple[Any, str, bool, _Api], ...]:
     for cls, is_async in dict.fromkeys(chat_classes):
         if "parse" in vars(cls):
             targets.append((cls, "parse", is_async, _CHAT))
+    try:
+        from openai._base_client import AsyncAPIClient, SyncAPIClient
+    except ImportError:
+        pass
+    else:
+        targets.extend([(SyncAPIClient, "post", False, _CHAT), (AsyncAPIClient, "post", True, _CHAT)])
     return tuple(targets)
 
 
@@ -512,10 +526,15 @@ def patch(sdk: StructSDK) -> None:
 
     for cls, name, is_async, api in targets:
         method = getattr(cls, name)
-        if not getattr(method, "__struct_wrapped__", False):
-            setattr(cls, name, _wrap_create(
+        if getattr(method, "__struct_wrapped__", False):
+            continue
+        if name == "post":
+            wrapper = _wrap_post(method, tracer, sdk, otel_logger, is_async=is_async)
+        else:
+            wrapper = _wrap_create(
                 method, tracer, sdk, otel_logger, is_async=is_async, api=api, is_parse=name == "parse",
-            ))
+            )
+        setattr(cls, name, wrapper)
 
     openai.__struct_patched = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
@@ -545,6 +564,7 @@ def unpatch() -> None:
 def _create_common(
     f: Any, args: tuple, kwargs: dict, tracer: trace.Tracer, sdk: StructSDK,
     otel_logger: Any = None, api: Optional["_Api"] = None, *, is_parse: bool = False,
+    owners: tuple[str, ...] = _FRAMEWORK_SCOPES,
 ) -> Generator:
     """Shared pre/post logic for ``create`` and Chat Completions ``parse``.
 
@@ -590,7 +610,7 @@ def _create_common(
     # write-once.
     propagate_provider_to_parent(provider)
 
-    if is_genai_suppressed() or framework_owns_current_span():
+    if is_genai_suppressed() or framework_owns_current_span(scopes=owners):
         # No span of our own. A framework span that owns this call but could
         # not see the request (the OpenAI Agents processor's Responses spans)
         # gets the requested model from here.
@@ -711,6 +731,83 @@ def _wrap_create(
     wrapper.__struct_wrapped__ = True  # type: ignore[attr-defined]  # ty: ignore[invalid-assignment]
     wrapper.__struct_original__ = original  # type: ignore[attr-defined]  # ty: ignore[invalid-assignment]
     return wrapper
+
+
+# ---------------------------------------------------------------------------
+# post — the chat completions LiteLLM sends without create()
+# ---------------------------------------------------------------------------
+
+# Google ADK and Strands Agents record the model calls they make through LiteLLM, on the
+# app's global OpenTelemetry provider: Struct receives those spans only in full-app mode.
+_FULL_APP_OWNERS = (*_FRAMEWORK_SCOPES, ADK_SCOPE, "strands.telemetry.tracer")
+
+
+def _wrap_post(
+    original: Any, tracer: trace.Tracer, sdk: StructSDK, otel_logger: Any, *, is_async: bool,
+) -> Any:
+    """Trace LiteLLM's chat completions; hand every other request to ``original``.
+
+    Every request the client makes goes through ``post()``: the one inside a
+    ``create()`` call, traced there, and any an app posts itself, which is not
+    traced. Only the calling module tells LiteLLM's apart from those.
+    """
+    if is_async:
+        @functools.wraps(original)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if not _is_litellm_chat(args, kwargs):
+                return await original(*args, **kwargs)
+            return await drive_instrumented_call_async(
+                lambda: _post_common(original, args, kwargs, tracer, sdk, otel_logger),
+                original, args, kwargs,
+                site="openai.chat.post.async",
+            )
+    else:
+        @functools.wraps(original)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if not _is_litellm_chat(args, kwargs):
+                return original(*args, **kwargs)
+            return drive_instrumented_call(
+                lambda: _post_common(original, args, kwargs, tracer, sdk, otel_logger),
+                original, args, kwargs,
+                site="openai.chat.post.sync",
+            )
+
+    wrapper.__struct_wrapped__ = True  # type: ignore[attr-defined]  # ty: ignore[invalid-assignment]
+    wrapper.__struct_original__ = original  # type: ignore[attr-defined]  # ty: ignore[invalid-assignment]
+    return wrapper
+
+
+def _is_litellm_chat(args: tuple, kwargs: dict) -> bool:
+    """Whether LiteLLM's code called ``_wrap_post``'s wrapper, this function's
+    caller, to send a chat completion. The app can refuse access to frames with an
+    audit hook: its request then goes out untraced."""
+    try:
+        wrapper = sys._getframe().f_back
+        # A greenlet's first frame has no caller.
+        caller = wrapper.f_back if wrapper is not None else None
+        module = caller.f_globals.get("__name__") if caller is not None else None
+        if not isinstance(module, str) or module.split(".")[0] != "litellm":
+            return False
+        return (args[1] if len(args) > 1 else kwargs.get("path")) == "/chat/completions"
+    except BaseException:  # noqa: BLE001 — the host's request must always go out
+        _log_contained("openai.chat.post.caller")
+        return False
+
+
+def _post_common(
+    f: Any, args: tuple, kwargs: dict, tracer: trace.Tracer, sdk: StructSDK, otel_logger: Any,
+) -> Generator:
+    """``client.post("/chat/completions", body=request, ...)`` traced as the
+    ``client.chat.completions.create(**request)`` it replaces. LiteLLM asks for
+    the raw response and parses it at once, so a non-streaming call is recorded
+    then."""
+    def send(*_args: Any, **_request: Any) -> Any:
+        return f(*args, **kwargs)
+
+    return (yield from _create_common(
+        send, (args[0].chat.completions,), kwargs["body"], tracer, sdk, otel_logger, _CHAT, is_parse=True,
+        owners=_FULL_APP_OWNERS if sdk._full_app_requested else _FRAMEWORK_SCOPES,
+    ))
 
 
 def _number(value: Any) -> Any:
@@ -863,9 +960,9 @@ def _hand_off_stream(
     """Return ``result`` wrapped so its still-open ``chat`` span ends exactly once.
 
     Real ``openai.Stream`` / ``openai.AsyncStream`` objects are wrapped, and so
-    is the raw response ``with_raw_response.create(stream=True)`` (how LiteLLM
-    calls OpenAI) or ``with_streaming_response.create(stream=True)`` returns:
-    its span follows the stream ``parse()`` returns.
+    is the raw response LiteLLM asks for, or ``with_raw_response`` or
+    ``with_streaming_response.create(stream=True)`` returns: its span follows
+    the stream ``parse()`` returns.
     Anything else passes through unchanged and the span ends now. This runs on
     the host's success path, so every step is BaseException-contained: a
     wrapping fault returns the caller's stream unwrapped and still ends the span.

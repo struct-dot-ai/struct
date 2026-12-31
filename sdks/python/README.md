@@ -565,7 +565,7 @@ instrumentation skips its own to avoid duplicates.
 from struct_sdk import struct
 struct.init(ingest_key="pk-...", service_name="my-agent")
 
-import litellm  # wrapped on import; a `completion` imported before init() is not traced
+import litellm  # after init(), which wraps it on import
 
 async with struct.agent(name="my-agent"):
     response = await litellm.acompletion(model="anthropic/claude-sonnet-5", messages=[...])
@@ -580,7 +580,10 @@ Agents SDK) keeps its own span and LiteLLM adds none. LiteLLM's own
 leave it off when Struct is on. `struct.init()` does not import LiteLLM
 (its import fetches the model cost map over the network): it wraps
 `litellm.completion` and `litellm.acompletion` when your code imports
-`litellm`. `pip install "struct-sdk[litellm]"` installs LiteLLM with its
+`litellm`. A `completion` imported before `init()` bypasses that wrapper: the
+OpenAI integration can still record the calls LiteLLM sends through the
+`openai` package, but calls to other providers are not traced.
+`pip install "struct-sdk[litellm]"` installs LiteLLM with its
 `mcp` extra, which recent LiteLLM releases need for calls that pass `tools`.
 
 ## Content capture
