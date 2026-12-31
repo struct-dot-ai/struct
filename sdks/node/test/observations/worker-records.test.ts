@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   type Contribution,
+  Encoded,
   encodeBatch,
   type Entry,
   EventRecord,
@@ -11,7 +12,7 @@ import {
   SpanRecord,
 } from '../../src/observations/runtime/core/codec.js';
 import { BOOL, FLOAT, INT, LongText, MISSING, REDACTED, STRING } from '../../src/observations/runtime/core/values.js';
-import { WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
+import { SPARE_BYTES, WorkerMemory } from '../../src/observations/runtime/worker-memory.js';
 import { nothingDefined, RecordReader, type RecordTarget, RecordWriter } from '../../src/observations/runtime/worker-records.js';
 import { BLOCK_BYTES, CONTROL_BYTES, MAX_BLOCKS, RING_BYTES } from '../../src/observations/worker-threads.js';
 
@@ -142,6 +143,57 @@ describe('records from a worker thread', () => {
     }
     expect(kept.records.map((record) => (record as EventRecord).entry.key)).toEqual(names);
     expect(Object.keys(defined.entries)).toHaveLength(4096);
+  });
+
+  it('keep all contributions of a span in one set of definition numbers', () => {
+    const block = memory().claim(1)!, writer = new RecordWriter(block), reader = new RecordReader(block);
+    const first = entry('first', [INT]), next = entry('next', [STRING]);
+    const discard = new Kept();
+    for (let i = 0; i < 4096; i++) {
+      writer.write(new EventRecord(i === 0 ? first : entry(`other ${i}`, [INT]), i, null, null, 0, [i]));
+      if (i % 256 === 255) reader.read(discard);
+    }
+    expect(discard.records).toHaveLength(4096);
+    const full = new Uint8Array(RING_BYTES - SPARE_BYTES);
+    expect(block.write(full, full.length)).toBe(true);
+    writer.write(new EventRecord(entry('other 1', [INT]), 2, null, null, 0, [3]));
+    block.release(full.length);
+    reader.read(discard);
+    expect(discard.lost).toEqual({ 'obs_other 1 queue_full': 1 });
+    const span = new SpanRecord(null, null, 0, 1, 2, 0, 0, '', [
+      { entry: first, completion: 0, values: [1] },
+      { entry: next, completion: 0, values: ['two'] },
+    ]);
+    writer.write(span);
+    const kept = new Kept();
+    reader.read(kept);
+    expect((kept.records[0] as SpanRecord).contributions.map(c => c.entry.key)).toEqual(['first', 'next']);
+    expect(batch(kept.records)).toEqual(batch([span]));
+    block.count(1, 2);
+    reader.read(kept);
+    expect(kept.lost).toEqual({ 'obs_other 1 queue_full': 2 });
+  });
+
+  it('keep only the bytes of queued records across partial reads', () => {
+    const block = memory().claim(1)!, writer = new RecordWriter(block), reader = new RecordReader(block);
+    const work = entry('work', [INT]);
+    for (let i = 0; i < 100; i++) {
+      writer.write(new EventRecord(work, i, null, null, 0, [i]));
+      writer.write(new SpanRecord(null, null, 0, i, 2, 0, 0, '', [{ entry: work, completion: 0, values: [i] }]));
+    }
+    const buffers = new Set<ArrayBufferLike>();
+    const written = block.pending();
+    for (let i = 0; i < 200; i++) {
+      const kept = new Kept(1);
+      reader.read(kept);
+      const record = kept.records[0];
+      const fields = record instanceof EventRecord ? [record.values] : [record.contributions[0].values, record.contributions[0].links];
+      for (const field of fields) {
+        expect(field).toBeInstanceOf(Encoded);
+        buffers.add((field as Encoded).bytes.buffer);
+      }
+    }
+    expect([...buffers].reduce((n, buffer) => n + buffer.byteLength, 0)).toBeLessThanOrEqual(written);
   });
 
   it('are counted when they can\'t be read, and the rest still arrive', () => {

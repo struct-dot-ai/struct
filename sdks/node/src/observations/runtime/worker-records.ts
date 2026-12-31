@@ -107,14 +107,16 @@ export class RecordWriter {
     return (this.rows[key] = this.rowCount++);
   }
 
+  private restartEntries(): void {
+    this.entries = { __proto__: null } as unknown as Record<string, number | undefined>;
+    this.entryCount = 0;
+  }
+
   /** The number the main thread knows `entry` by. Throws when there is no room to tell it. */
   private entry(entry: Entry): number {
     const known = this.entries[entry.key];
     if (known !== undefined) return known;
-    if (this.entryCount === MAX_ENTRIES) {
-      this.entries = { __proto__: null } as unknown as Record<string, number | undefined>;
-      this.entryCount = 0;
-    }
+    if (this.entryCount === MAX_ENTRIES) this.restartEntries();
     this.begin(ENTRY);
     this.out.varint(this.entryCount);
     this.out.text(entry.key);
@@ -140,6 +142,16 @@ export class RecordWriter {
   }
 
   private span(record: SpanRecord): void {
+    const { contributions } = record;
+    if (this.entryCount + contributions.length > MAX_ENTRIES) {
+      let left = MAX_ENTRIES - this.entryCount;
+      for (let i = 0; i < contributions.length; i++) {
+        if (this.entries[contributions[i].entry.key] === undefined && --left < 0) {
+          this.restartEntries();
+          break;
+        }
+      }
+    }
     const entries: number[] = [];
     for (let i = 0; i < record.contributions.length; i++) append(entries, this.entry(record.contributions[i].entry));
     const out = this.begin(SPAN);
@@ -273,10 +285,11 @@ export class RecordReader {
         const id = from.u8() === 1 ? from.raw(32) : undefined, reason = from.text();
         append(rows, (to, count) => to.refuse(reason, count, id));
       }
-    } else if (kind === EVENT) {
-      target.offer(this.event(from), charge);
-    } else if (kind === SPAN) {
-      target.offer(this.span(from), charge);
+    } else if (kind === EVENT || kind === SPAN) {
+      const size = from.end - from.at;
+      const record = new Reader(from.raw(size));
+      record.end = size;
+      target.offer(kind === EVENT ? this.event(record) : this.span(record), charge);
     } else {
       throw UNREADABLE;
     }
@@ -361,7 +374,11 @@ class Reader {
 
   /** A copy, so what outlives this read doesn't keep all of it. */
   raw(count: number): Uint8Array {
-    const at = this.take(count), out = new saved.Uint8Array(count);
+    const at = this.take(count);
+    if (count >= 64) {
+      return new saved.Uint8Array(saved.apply(saved.typedArraySubarray, this.bytes, [at, at + count]) as Uint8Array);
+    }
+    const out = new saved.Uint8Array(count);
     for (let i = 0; i < count; i++) out[i] = this.bytes[at + i];
     return out;
   }
