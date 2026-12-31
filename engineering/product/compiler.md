@@ -101,4 +101,14 @@ prefix `observation_preview.` are reserved regardless of case. A counting copy u
 exact reserved counter with value `1`, unit `{match}` and three labels identifying the
 preview, Observation and original output (`/emit/event` or `/emit/metrics/0`).
 
+A paired definition starts a span at `enter` with one named argument and ends it at
+`return` or `unwind`. The parent is `root` or `current`. The span can carry one attribute
+from that argument. At most one terminal rule can add one scalar result attribute to the
+span this call created (`target: observation`), never to the current span. Neither action
+can add links, and an update cannot change the span's name or status. Each condition can
+use only the capture at its own point.
+
+A paired preview counts `/emit/span` and, if present, `/on/0/emit/span_update`. The counters
+must identify the same preview and Observation. A counting copy cannot also emit a span or update.
+
 Verified by: [go.rs](../../crates/sil-core/tests/go.rs)

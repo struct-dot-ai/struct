@@ -268,3 +268,108 @@ fn counting_copies_require_the_exact_reserved_counter() {
         );
     }
 }
+
+const SPAN: &str = r#"{"span":{"name":"sensor.sample","kind":"internal","parent":"root",
+    "attributes":{"sensor.channel":{"field":"channel"}}}}"#;
+const UPDATE: &str =
+    r#"{"span_update":{"target":"observation","attributes":{"reading":{"field":"v"}}}}"#;
+
+fn paired(emit: &str, on: Option<(&str, &str)>) -> String {
+    let rule = on.map(|(phase, action)| format!(
+        r#","on":[{{"at":{{"event":"{phase}"}},"capture":{{"v":{{"type":"float","read":"result['1']"}}}},
+        "when":{{"ge":[{{"field":"v"}},0.0]}},"emit":{action}}}]"#
+    )).unwrap_or_default();
+    format!(
+        r#"{{"target":{TARGET},"start":{{"at":{{"event":"enter"}},
+        "capture":{{"channel":{{"read":"args['channel']","type":"string"}}}},
+        "when":{{"ne":[{{"field":"channel"}},"disabled"]}}}},
+        "end":{{"events":["return","unwind"]}},"emit":{emit}{rule}}}"#
+    )
+}
+
+#[test]
+fn a_span_can_add_one_result_from_its_own_call() {
+    let start = replay(&paired(SPAN, None));
+    assert_eq!(start.requirements.read_roots, ["args"]);
+    assert_eq!(start.output_paths, ["/emit/span"]);
+    for phase in ["return", "unwind"] {
+        let source = paired(&SPAN.replace("root", "current"), Some((phase, UPDATE)));
+        let compiled = replay(&source);
+        assert_eq!(compiled.requirements.points, ["enter", "return", "unwind"]);
+        assert_eq!(compiled.requirements.read_roots, ["args", "result"]);
+        assert_eq!(
+            compiled.output_paths,
+            ["/emit/span", "/on/0/emit/span_update"]
+        );
+        assert!(!compiled
+            .definition()
+            .unwrap()
+            .to_json()
+            .contains("observation.go.completion"));
+        for invalid in [
+            source.replace("args['channel']", "args['channel'].name"),
+            source.replace("result['1']", "result['01']"),
+            source.replace("result['1']", "result.temp"),
+            source.replace("0.0", "0"),
+            source.replace(r#""observation""#, r#""current""#),
+            source.replace(
+                r#""target":"observation""#,
+                r#""target":"observation","name":"renamed""#,
+            ),
+            source.replace(
+                r#""target":"observation""#,
+                r#""target":"observation","status":{"code":"ok"}"#,
+            ),
+            source.replace(
+                r#""reading":{"field":"v"}"#,
+                r#""reading":{"field":"channel"}"#,
+            ),
+            source.replace(
+                r#""ge":[{"field":"v"},0.0]"#,
+                r#""eq":[{"field":"channel"},"enabled"]"#,
+            ),
+        ] {
+            unsupported(&invalid, "");
+        }
+    }
+    unsupported(&paired(SPAN, Some(("enter", UPDATE))), "");
+    let other_end = paired(SPAN, None).replace(r#""return","unwind""#, r#""after","unwind""#);
+    assert_eq!(
+        compile(&other_end).unwrap_err()[0].code,
+        Code::InvalidPairBoundaries
+    );
+    let condition = r#"{"ne":[{"field":"v"},7]}"#;
+    for update in [UPDATE.to_owned(), UPDATE.replace("observation", "current")] {
+        unsupported(
+            &point("return", "int", "result", condition, &update),
+            "/emit",
+        );
+    }
+}
+
+#[test]
+fn paired_previews_only_count_matching_outputs_of_one_observation() {
+    let start = preview("/emit/span");
+    let update = preview("/on/0/emit/span_update");
+    assert_eq!(
+        replay(&paired(&start, None)).output_paths,
+        ["/emit/metrics/0"]
+    );
+    let count = |emit, action| paired(emit, Some(("return", action)));
+    let copy = replay(&count(&start, &update));
+    assert_eq!(
+        copy.output_paths,
+        ["/emit/metrics/0", "/on/0/emit/metrics/0"]
+    );
+    assert_eq!(copy.requirements.read_roots, ["args", "result"]);
+    for invalid in [
+        count(SPAN, &update),
+        count(&start, UPDATE),
+        count(&preview("/emit/event"), &update),
+        count(&start, &preview("/on/0/emit/event")),
+        count(&start, &update.replace("sample-1", "sample-2")),
+        count(&start, &update.replace("sensor", "other")),
+    ] {
+        unsupported(&invalid, "");
+    }
+}
