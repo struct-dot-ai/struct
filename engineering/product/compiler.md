@@ -37,8 +37,9 @@ Verified by: [semantic.rs](../../crates/sil-core/src/semantic.rs)
 
 ## SIL-CHECK-2 — Read values only where they exist
 
-A rule may read `result['total']` at `return`. At `enter` no result exists, and at `unwind` execution
-escaped without returning one. Reading `exception.type` on a normal return is equally invalid. Check
+A Python or Node rule may read `result['total']` at `return`. At `enter` no result exists, and at
+`unwind` execution escaped without returning one. Go uses `unwind` for a designated error return,
+which can still have a result. Reading `exception.type` on a normal return is invalid. Check
 every branch of a conditional read, even a branch the author expects never to run.
 
 See `each_root_is_available_only_where_it_exists` and `checks_every_branch_of_a_conditional_read`.
@@ -77,3 +78,20 @@ Reporting the name alone leaves the author guessing which candidate to repair.
 See `prepared_metrics_compare_full_names_and_units_with_the_original_diagnostic_paths`.
 
 Verified by: [publication.rs](../../crates/sil-core/tests/publication.rs)
+
+## SIL-CHECK-6 — Validate prepared Go function boundaries
+
+At entry a Go definition can read up to two named arguments. At `return` (success) or `unwind`
+(designated error return, not a panic) it must read one scalar from `result` or a tuple position
+such as `result['0']`. Use unsigned decimal indices within 32 bits, without leading zeroes. Only
+direct `int`, `float`, `bool` and `string` reads qualify. Conditions can combine comparisons with
+`and`, `or` and `not`. Compare a capture with a literal of its exact type, order only numbers and
+limit each string literal to 4,096 UTF-8 bytes.
+
+An entry event can carry up to two captured attributes. A completion event carries one result
+attribute. Before hashing, the compiler adds `observation.go.completion` with `return` or
+`error_return` and refuses a conflicting value. A server-generated event preview counts matches
+instead of emitting either attribute. Compilation does not authorize publication or prove that
+a running program can supply the requested values.
+
+Verified by: [go.rs](../../crates/sil-core/tests/go.rs)
