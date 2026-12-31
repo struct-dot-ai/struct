@@ -211,9 +211,9 @@ function openerFor(stream: AsyncIterable<unknown>, own: () => Reader, calls: Set
   };
 }
 
-/** Lets `call` follow every reader the app opens on `stream`, and returns what takes it off again. */
-export function followStream(stream: AsyncIterable<unknown>, call: Call): () => void {
-  return follow<Call>(stream, Symbol.asyncIterator, call, (own, calls) => openerFor(stream, own, calls));
+/** Lets `call` follow every reader that `stream[opener]()` gives the app, and returns what takes it off again. */
+export function followStream(stream: AsyncIterable<unknown>, call: Call, opener: PropertyKey = Symbol.asyncIterator): () => void {
+  return follow<Call>(stream, opener, call, (own, calls) => openerFor(stream, own, calls));
 }
 
 /** What a call does around one method of a stream that is its own reader, or of the generator behind it. */
