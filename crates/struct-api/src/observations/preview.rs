@@ -1786,6 +1786,9 @@ mod tests {
         let matched = &copy["observations"][0]["versions"][0]["definition"];
         assert_eq!(matched["at"], source["at"]);
         assert_eq!(matched["when"], source["when"]);
+        assert_eq!(matched["start"], source["start"]);
+        assert_eq!(matched["end"], source["end"]);
+        assert_eq!(matched["on"][0]["when"], source["on"][0]["when"]);
         for (index, output) in outputs.iter().enumerate() {
             let point = if index == 0 {
                 matched
@@ -1842,6 +1845,33 @@ mod tests {
                 "unit":"1","value":{{"field":"v"}},"attributes":{{"sensor.mode":"test"}}}}]}}}}"#
             );
             check_go_preview(&definition, &["/emit/metrics/0"], true);
+        }
+    }
+
+    #[test]
+    fn go_paired_previews_count_starts_and_same_call_updates_without_an_event_counter() {
+        let span = r#"{
+            "target":{"module":"example.org/sensors","symbol":"Sample"},
+            "start":{"at":{"event":"enter"},"capture":{"kind":{"type":"string","read":"args['kind']"}},
+                     "when":{"ne":[{"field":"kind"},"test"]}},
+            "end":{"events":["return","unwind"]},
+            "emit":{"span":{"name":"sample","kind":"internal","parent":"root",
+                            "attributes":{"sample.kind":{"field":"kind"}}}}
+        }"#;
+        check_go_preview(span, &["/emit/span"], false);
+        let mut paired: serde_json::Value = serde_json::from_str(span).unwrap();
+        for point in ["return", "unwind"] {
+            paired["on"] = serde_json::json!([{
+                "at":{"event":point},
+                "capture":{"v":{"type":"int","read":"result['0']"}},
+                "when":{"gt":[{"field":"v"},0]},
+                "emit":{"span_update":{"target":"observation","attributes":{"reading":{"field":"v"}}}}
+            }]);
+            check_go_preview(
+                &paired.to_string(),
+                &["/emit/span", "/on/0/emit/span_update"],
+                false,
+            );
         }
     }
 

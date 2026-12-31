@@ -404,6 +404,14 @@ fn go_support(root: &Object, target: Option<&Object>, path: &Path, problems: &mu
             },
         );
     }
+    if let Some(start) = root.get("start").and_then(object) {
+        if !go_paired_span(root, start) {
+            problems.report(Code::UnsupportedOnRuntime, path, || {
+                "A paired Go Observation starts one span from a named scalar argument. It can add one scalar result to that same span at completion. A preview counts the same outputs instead.".into()
+            });
+        }
+        return;
+    }
     let phase = phase_of(root, None, false);
     let completion = go_completion(phase.event);
     if phase.event != "enter" && completion.is_none() {
@@ -545,14 +553,11 @@ fn go_condition(when: &Value, phase: &Phase) -> bool {
 }
 
 fn go_metric(value: &Value, phase: &Phase) -> bool {
-    if go_preview_counter(value, "/emit/event") {
-        return true;
+    if let Some((output, ..)) = go_preview(value) {
+        return output == "/emit/event" || (phase.event != "enter" && output == "/emit/metrics/0");
     }
     if phase.event == "enter" {
         return false;
-    }
-    if go_preview_counter(value, "/emit/metrics/0") {
-        return true;
     }
     let Some(metric) = object(value) else {
         return false;
@@ -576,23 +581,110 @@ fn go_metric(value: &Value, phase: &Phase) -> bool {
         })
 }
 
-fn go_preview_counter(value: &Value, output: &str) -> bool {
-    let Some(counter) = object(value) else {
-        return false;
-    };
-    let Some(attrs) = counter.get("attributes").and_then(object) else {
-        return false;
-    };
+fn go_preview(value: &Value) -> Option<(&str, &str, &str)> {
+    let counter = object(value)?;
+    let attrs = counter.get("attributes").and_then(object)?;
     let attr = |name| attrs.get(name).and_then(text);
-    counter.get("type").and_then(text) == Some("counter")
-        && counter.get("name").and_then(text) == Some("observation_preview")
-        && counter.get("unit").and_then(text) == Some("{match}")
-        && counter.get("value") == Some(&Value::Int(1))
-        && counter.get("when").is_none()
-        && attrs.len() == 3
-        && attr("observation_preview.id").is_some_and(|id| !id.is_empty())
-        && attr("observation_preview.observation_id").is_some_and(|id| !id.is_empty())
-        && attr("observation_preview.output") == Some(output)
+    if counter.get("type").and_then(text) != Some("counter")
+        || counter.get("name").and_then(text) != Some("observation_preview")
+        || counter.get("unit").and_then(text) != Some("{match}")
+        || counter.get("value") != Some(&Value::Int(1))
+        || counter.get("when").is_some()
+        || attrs.len() != 3
+    {
+        return None;
+    }
+    Some((
+        attr("observation_preview.output")?,
+        attr("observation_preview.id").filter(|s| !s.is_empty())?,
+        attr("observation_preview.observation_id").filter(|s| !s.is_empty())?,
+    ))
+}
+
+fn go_paired_capture(holder: &Object) -> Option<(&str, &str)> {
+    let phase = phase_of(holder, None, false);
+    let captures = phase.local?;
+    if captures.len() != 1
+        || holder
+            .get("when")
+            .is_some_and(|when| !go_condition(when, &phase))
+    {
+        return None;
+    }
+    let (alias, capture) = captures.iter().next()?;
+    go_scalar(capture, phase.event).then_some((phase.event, alias))
+}
+
+fn go_paired_span(root: &Object, start: &Object) -> bool {
+    let Some(("enter", argument)) = go_paired_capture(start) else {
+        return false;
+    };
+    let Some(emit) = root.get("emit").and_then(object) else {
+        return false;
+    };
+    if emit.len() != 1 {
+        return false;
+    }
+    let preview = if let Some(span) = emit.get("span").and_then(object) {
+        let valid = matches!(span.get("parent").and_then(text), Some("current" | "root"))
+            && span.get("links").is_none()
+            && span.get("attributes").and_then(object).is_none_or(|attrs| {
+                attrs.len() <= 1
+                    && attrs
+                        .iter()
+                        .all(|(_, value)| field_reference(value) == Some(argument))
+            });
+        if !valid {
+            return false;
+        }
+        None
+    } else {
+        let [metric] = items(emit.get("metrics")) else {
+            return false;
+        };
+        let Some(("/emit/span", id, observation)) = go_preview(metric) else {
+            return false;
+        };
+        Some((id, observation))
+    };
+    match items(root.get("on")) {
+        [] => true,
+        [Value::Object(rule)] => go_paired_update(rule, preview),
+        _ => false,
+    }
+}
+
+fn go_paired_update(rule: &Object, preview: Option<(&str, &str)>) -> bool {
+    let Some(("return" | "unwind", result)) = go_paired_capture(rule) else {
+        return false;
+    };
+    let Some(emit) = rule.get("emit").and_then(object) else {
+        return false;
+    };
+    if emit.len() != 1 {
+        return false;
+    }
+    if let Some((id, observation)) = preview {
+        return matches!(items(emit.get("metrics")), [metric]
+            if go_preview(metric) == Some(("/on/0/emit/span_update", id, observation)));
+    }
+    emit.get("span_update")
+        .and_then(object)
+        .is_some_and(|update| {
+            update.get("target").and_then(text) == Some("observation")
+                && update.get("name").is_none()
+                && update.get("status").is_none()
+                && update.get("links").is_none()
+                && update
+                    .get("attributes")
+                    .and_then(object)
+                    .is_some_and(|attrs| {
+                        attrs.len() == 1
+                            && attrs
+                                .iter()
+                                .all(|(_, value)| field_reference(value) == Some(result))
+                    })
+        })
 }
 
 fn ruby_support(root: &Object, path: &Path, problems: &mut Problems) {
