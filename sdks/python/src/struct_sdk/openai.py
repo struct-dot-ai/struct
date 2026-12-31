@@ -1092,10 +1092,10 @@ class _TracedStream(wrapt.ObjectProxy):  # type: ignore[misc]
         finally:
             self._self_recorder.finish(exc if exc is not None else teardown_exc)
 
-    def close(self) -> None:
+    def close(self, *args: Any, **kwargs: Any) -> Any:
         teardown_exc: Optional[BaseException] = None
         try:
-            self.__wrapped__.close()
+            return self.__wrapped__.close(*args, **kwargs)
         except BaseException as err:
             teardown_exc = err
             raise
@@ -1160,20 +1160,20 @@ class _TracedAsyncStream(wrapt.ObjectProxy):  # type: ignore[misc]
         finally:
             self._self_recorder.finish(exc if exc is not None else teardown_exc)
 
-    async def close(self) -> None:
+    async def close(self, *args: Any, **kwargs: Any) -> Any:
         teardown_exc: Optional[BaseException] = None
         try:
-            await self.__wrapped__.close()
+            return await self.__wrapped__.close(*args, **kwargs)
         except BaseException as err:
             teardown_exc = err
             raise
         finally:
             self._self_recorder.finish(teardown_exc)
 
-    async def aclose(self) -> None:
+    async def aclose(self, *args: Any, **kwargs: Any) -> Any:
         # ``AsyncStream.aclose`` calls ``close`` on the stream itself, which
         # would bypass the recorder (``contextlib.aclosing``).
-        await self.close()
+        return await self.close(*args, **kwargs)
 
     def __del__(self) -> None:
         try:
@@ -1260,10 +1260,10 @@ class _TracedAPIResponse(_TracedRawResponse):
     ends the span too (first end wins, as everywhere).
     """
 
-    def close(self) -> None:
+    def close(self, *args: Any, **kwargs: Any) -> Any:
         teardown_exc: Optional[BaseException] = None
         try:
-            self.__wrapped__.close()
+            return self.__wrapped__.close(*args, **kwargs)
         except BaseException as err:
             teardown_exc = err
             raise
@@ -1283,10 +1283,10 @@ class _TracedAsyncAPIResponse(_TracedRawResponse):
             raise
         return _raw_parse_result(self, parsed)
 
-    async def close(self) -> None:
+    async def close(self, *args: Any, **kwargs: Any) -> Any:
         teardown_exc: Optional[BaseException] = None
         try:
-            await self.__wrapped__.close()
+            return await self.__wrapped__.close(*args, **kwargs)
         except BaseException as err:
             teardown_exc = err
             raise

@@ -563,7 +563,7 @@ def _aws_instrumentor_propagates(entry_point: Any) -> bool:
     )
 
 
-def _skip_before_service_call(*args: Any, **kwargs: Any) -> None:
+def _skip_extension_hook(*args: Any, **kwargs: Any) -> None:
     pass
 
 
@@ -595,10 +595,16 @@ def _quiet_aws_instrumentor(instrumentor: Any) -> None:
     registry = instrumentor.extension_registry
     get_extension = registry.get_extension
 
-    def quiet_get_extension(call_context: Any) -> Any:
-        extension = get_extension(call_context)
-        if call_context.service in _AWS_MESSAGE_PROPAGATING_SERVICES:
-            extension.before_service_call = _skip_before_service_call
+    def quiet_get_extension(*args: Any, **kwargs: Any) -> Any:
+        extension = get_extension(*args, **kwargs)
+        service = next((arg.service for arg in (*args, *kwargs.values()) if hasattr(arg, "service")), None)
+        if service is None or service in _AWS_MESSAGE_PROPAGATING_SERVICES:
+            extension.before_service_call = _skip_extension_hook
+        if service is None:
+            # It may be Bedrock, whose later hooks need the one just skipped: without it, a streamed
+            # answer fails in the app. Record the call without them.
+            extension.on_success = extension.on_error = _skip_extension_hook
+            extension.should_end_span_on_exit = lambda: True
         return extension
 
     registry.get_extension = quiet_get_extension
