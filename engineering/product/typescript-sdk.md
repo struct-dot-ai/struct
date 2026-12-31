@@ -536,6 +536,39 @@ See the test `enables all AI integrations by default`.
 
 Verified by: [lazy-instrumentation.test.ts](../../sdks/node/test/lazy-instrumentation.test.ts)
 
+## SDK-TS-80 — Count a direct model call once when another library records it too
+
+Match a model record from another library or the app when it names the same model and starts during
+the call or directly surrounds it. An intervening span can prevent a match. Pair only within a
+workspace. Keep a listener's request separate, unmatched records intact and other exporters' copies unchanged.
+
+Send both records when they end. Normally only Struct's keeps the operation, provider, models and
+token counts: `gen_ai.usage.` plus `input_tokens`, `output_tokens`, `cache_read.input_tokens`,
+`cache_creation.input_tokens` (also `cache_write.input_tokens`) and `reasoning.output_tokens`.
+Keep prices like `gen_ai.usage.cost` and other fields on their original records. Don't calculate prices.
+Take the answering model and hidden failure kind, not its text (SDK-TS-28), when available by then.
+
+For each token category, take the highest count per response. Add only distinct nonempty
+`gen_ai.response.id` totals, then take the higher of that sum and any unidentified report.
+Retries without distinct IDs can be undercounted.
+
+Count failures immediately. If Struct ends successfully without tokens while the answer is pending,
+let the other record count instead. Leave `.asResponse()` unread for the app. A flush before it
+reports usage can show no counted call; killing the app then can lose the count. If the other record
+already counted, omit counting labels from Struct's. If a processor withholds a required ending,
+send only times and counting labels on collection or shutdown, releasing each destination independently.
+
+See the tests `counts once: %s`, `keeps prices on the app's record when it ends %s`,
+`takes the higher counts for repeated reports: %s`, `keeps the other record as it is when %s`,
+`keeps Anthropic's only record of a listener request to the same model` and
+`counts once and sends nothing that the app hides, when its own processor %s`.
+
+Verified by: [counted-once.test.ts](../../sdks/node/test/integrations/counted-once.test.ts)
+
+See the test `counts a model call once when another library's record goes through the preload`.
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
 ## SDK-TS-82 — A Vercel AI SDK call the app drops ends when its answer started
 
 The AI SDK reports the end of a streamed call only if the app reads the answer to the end or aborts

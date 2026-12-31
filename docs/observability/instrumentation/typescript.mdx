@@ -191,7 +191,13 @@ structMetricReader({
 Within one rule, both `meters` and `instruments` must match when both are provided; passing an array of rules exports metrics matching any rule. An empty or malformed allowlist (`[]`, `{}`, empty arrays, or invalid entries) fails closed and exports nothing.
 - **Your setup owns lifecycle:** Struct registers no global provider and adds no exit hook. Calling `sdk.shutdown()` flushes and shuts down Struct's processors and reader too.
 - **Safe across OTel versions and failures:** all three factories use duck-typed public processor/reader interfaces (no `instanceof` checks), so they work across OpenTelemetry JS 2, 3, and `@vercel/otel`. Missing keys or invalid URLs log one `[struct-sdk]` warning and return an inert no-op without throwing. Spans from `dd-trace`'s `TracerProvider` are not OpenTelemetry SDK spans and are skipped with a warning.
-- **Avoid duplicate OpenAI spans:** if you also call `struct.init()`, do not enable `@opentelemetry/instrumentation-openai` (with `@opentelemetry/auto-instrumentations-node`, add `openai` to `OTEL_NODE_DISABLED_INSTRUMENTATIONS`), or disable Struct's OpenAI integration via `instrumentations: { openai: false }`. Keep your HTTP, database, and other instrumentations.
+- **Direct model calls in `0.5.7` and later:** `@anthropic-ai/sdk` `0.134.0` or later and `@opentelemetry/instrumentation-openai` can record a span for a request that Struct records too. Both spans stay in Struct, but normally only Struct's counts. The other loses its operation, provider, models and token counts (input, output, cache and reasoning) in Struct, not in your other exporters. This includes a span your own code opens right around the request with `gen_ai.operation.name` and the same `gen_ai.request.model`. If another span is in between, both can still count. When Struct doesn't record a call, as with `chat.completions`, the other span still counts.
+
+  Find calls by `gen_ai.operation.name = 'chat'`, not by span name. If you read a raw response later, a matching span around the request can count it when that span ends. Until then, you can see the trace without a counted call.
+
+  For repeated reports, Struct takes the higher count of each kind of token. It adds counts for distinct `gen_ai.response.id` values. Retries without distinct IDs can therefore show fewer tokens than you used. The SDK doesn't calculate prices. Custom fields such as `gen_ai.usage.cost` stay on the original span, so a query filtered to model calls can miss a price on the other span.
+
+  **In `0.5.6` and earlier**, leave out `@opentelemetry/instrumentation-openai` (with `@opentelemetry/auto-instrumentations-node`, add `openai` to `OTEL_NODE_DISABLED_INSTRUMENTATIONS`), or disable Struct's OpenAI integration via `instrumentations: { openai: false }`.
 
 #### Add Node.js runtime metrics (`RuntimeNodeInstrumentation`)
 
