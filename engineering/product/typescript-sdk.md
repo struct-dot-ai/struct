@@ -551,39 +551,28 @@ Verified by: [lazy-instrumentation.test.ts](../../sdks/node/test/lazy-instrument
 
 ## SDK-TS-80 — Count a direct model call once when another library records it too
 
-Anthropic's package, OpenTelemetry's OpenAI instrumentation and an application's own code can
-record model calls too. When Struct records the same call, send Struct both records, each when it ends.
-Normally only Struct's keeps the operation, provider, models and supported token counts. Under
-`gen_ai.usage.` those counts are `input_tokens`, `output_tokens`, `cache_read.input_tokens`,
-`cache_creation.input_tokens` (also called `cache_write.input_tokens`) and `reasoning.output_tokens`.
-Leave other attributes, including `gen_ai.usage.cost` and other custom numbers, on the record that
-reported them. Don't calculate prices. Struct's record also gets the tokens and the model that only
-the other one has by then, and the kind of a failure that the application couldn't see, but not its
-text (SDK-TS-28). Other exporters get every record unchanged.
+Match a model record from another library or the app when it names the same model and starts during
+the call or directly surrounds it. An intervening span can prevent a match. Pair only within a
+workspace. Keep a listener's request separate, unmatched records intact and other exporters' copies unchanged.
 
-The other record repeats Struct's when it started during the call, or was open right around it, and
-names the same model. Leave it as it is when Struct doesn't record the call, when the workspace that
-gets it doesn't get Struct's, and when Struct can't tell, such as with another record in between.
-A request in a stream listener is separate even if it names the same model.
+Send both records when they end. Normally only Struct's keeps the operation, provider, models and
+token counts: `gen_ai.usage.` plus `input_tokens`, `output_tokens`, `cache_read.input_tokens`,
+`cache_creation.input_tokens` (also `cache_write.input_tokens`) and `reasoning.output_tokens`.
+Keep prices like `gen_ai.usage.cost` and other fields on their original records. Don't calculate prices.
+Take the answering model and hidden failure kind, not its text (SDK-TS-28), when available by then.
 
-Take the higher count for each token category on repeated reports of a response. Add counts only
-for distinct nonempty `gen_ai.response.id` values. Compare that total with reports without an ID,
-taking the higher count, not their sum. This can miss retries whose answers have no distinct IDs.
-See `takes the higher counts for repeated reports: %s`.
+For each token category, take the highest count per response. Add only distinct nonempty
+`gen_ai.response.id` totals, then take the higher of that sum and any unidentified report.
+Retries without distinct IDs can be undercounted.
 
-If Struct's record has no tokens and the answer is still coming, count the other record instead.
-For example, leave `.asResponse()` unread and let a matching enclosing record report usage later.
-An earlier flush can show a span without a counted call. Closing one destination sends its pending
-record and releases it there without closing the others.
-After a failure the other record may never end, so Struct's counts immediately, even without tokens.
-Never hold a record back. A call can go uncounted if the application is killed between the ends of its
-two records. A record that has to count and whose end Struct doesn't get goes out once the application
-has let go of it, or at shutdown. The application's own span processors may hide something in it, so
-send only what it counts by and its times. If one of them holds Struct's record back until the other has
-counted, Struct's goes without the labels.
+Count failures immediately. If Struct ends successfully without tokens while the answer is pending,
+let the other record count instead. Leave `.asResponse()` unread for the app. A flush before it
+reports usage can show no counted call; killing the app then can lose the count. If the other record
+already counted, omit counting labels from Struct's. If a processor withholds a required ending,
+send only times and counting labels on collection or shutdown, releasing each destination independently.
 
 See the tests `counts once: %s`, `keeps prices on the app's record when it ends %s`,
-`keeps the other record as it is when %s`,
+`takes the higher counts for repeated reports: %s`, `keeps the other record as it is when %s`,
 `keeps Anthropic's only record of a listener request to the same model` and
 `counts once and sends nothing that the app hides, when its own processor %s`.
 
