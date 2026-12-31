@@ -589,7 +589,8 @@ OTEL_SERVICE_NAME=checkout-api node --require @struct-ai/sdk/register server.cjs
 Use Node 22.22.3+ on Node 22, 24.11.1+ on Node 24, or Node 26+. The normal SDK
 import keeps its existing Node version range. Use `--import` if the app or its
 dependencies use ESM. The preload covers Node HTTP(S) and
-`fetch`, `pg` 8, `redis` 5 (node-redis), Pino 10, and Node event-loop and GC metrics.
+`fetch`, `pg` 8, `redis` 5 and 6 (node-redis; 6 starting in `0.5.7`), Pino 10, and Node event-loop
+and GC metrics.
 It sends existing Pino log records with trace IDs and keeps the configured Pino output.
 It does not send HTTP bodies, PostgreSQL query text or values, or Redis command arguments.
 It does not start GenAI instrumentation or Observations.
