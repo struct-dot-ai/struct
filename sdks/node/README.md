@@ -822,6 +822,31 @@ model answers, the counts add up every attempt.
   (`EventOnly` or `SpanAndEvent` capture mode; the default is `None`). Pass
   `contentCapture: ContentCaptureMode.EventOnly` (or `captureContent: true`) to
   enable them.
+- **The app stops after a failed AI call:** Node.js reports a failed call that
+  nothing in your app handles as an unhandled rejection, and by default it then
+  stops the app. Struct leaves that to Node. Releases up to `0.5.6` hid these
+  failures of Anthropic and OpenAI calls, so an app can stop after an upgrade
+  where it kept running before. Add a `catch()` to calls you don't wait for. Wait
+  for calls that run at the same time with `Promise.all()`: if you await them in
+  turn, the second can fail while nothing handles it yet. If you only listen for
+  events of a stream from Anthropic's `messages.stream()`, also listen for
+  `error`, and for `abort` if your app calls `stream.abort()`, for example when a
+  visitor leaves. Node.js stops the app before Struct can send the failed call, so
+  look for the error in your app's own log. To see the call in Struct too, let the
+  app stop itself, after Struct has sent it:
+
+  ```js
+  process.on("unhandledRejection", async (error) => {
+    console.error(error);
+    await struct.flush();
+    process.exit(1);
+  });
+  ```
+
+  If Struct can't be reached, the app keeps running for up to 2 seconds, until
+  `struct.flush()` gives up. To keep the app running until you have found the call,
+  log such errors yourself with
+  `process.on("unhandledRejection", (error) => console.error(error))`.
 - **Duplicate chat spans:** Ownership of the `chat` span is fixed (manual >
   framework > provider): when you call
   `ChatAnthropic.invoke()`/`.stream()`, the LangChain integration always owns
