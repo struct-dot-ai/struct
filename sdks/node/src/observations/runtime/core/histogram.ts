@@ -55,7 +55,8 @@ export class Exponential {
   zero = 0;
   offset = 0;
   len = 0;
-  readonly row = new saved.Float64Array(MAX_SIZE);
+
+  constructor(readonly row: Float64Array = new saved.Float64Array(MAX_SIZE)) {}
 
   /** Records one positive, finite value, first making the scale coarser until everything fits. */
   record(value: number): void {
@@ -69,6 +70,26 @@ export class Exponential {
         index = mapToIndex(value, this.scale);
       }
     }
+    this.add(index, 1);
+  }
+
+  /** Adds `len` buckets of another histogram, at the finest scale at which those of both fit. */
+  merge(scale: number, offset: number, len: number, counts: Float64Array): void {
+    if (len === 0) return;
+    let common = this.len === 0 || scale < this.scale ? scale : this.scale;
+    let low = offset >> (scale - common), high = (offset + len - 1) >> (scale - common);
+    if (this.len > 0) {
+      const start = this.offset >> (this.scale - common), end = (this.offset + this.len - 1) >> (this.scale - common);
+      if (start < low) low = start;
+      if (end > high) high = end;
+    }
+    common -= scaleChange(low, high);
+    if (common < this.scale) this.downscale(this.scale - common);
+    for (let i = 0; i < len; i++) if (counts[i] > 0) this.add((offset + i) >> (scale - common), counts[i]);
+  }
+
+  /** Counts into a bucket that fits beside those there are. */
+  private add(index: number, count: number): void {
     const row = this.row;
     if (this.len === 0) {
       this.offset = index;
@@ -83,7 +104,7 @@ export class Exponential {
     } else if (index - this.offset + 1 > this.len) {
       this.len = index - this.offset + 1;
     }
-    row[index - this.offset]++;
+    row[index - this.offset] += count;
   }
 
   /** The scale a series that recorded only zeros reports, as OpenTelemetry's does: 0. */
