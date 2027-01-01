@@ -235,7 +235,7 @@ fn omit_default(holder: &mut Json, key: &str, default: &Json) {
     }
 }
 
-fn restore_reads(value: &Json) -> Result<Json, Unreadable> {
+pub(super) fn restore_reads(value: &Json) -> Result<Json, Unreadable> {
     match value {
         Json::Object(pairs) if value.get("root").is_some() => {
             let (Some(Json::String(root)), Some(Json::Array(steps))) =
@@ -251,6 +251,12 @@ fn restore_reads(value: &Json) -> Result<Json, Unreadable> {
                 let Json::Array(parts) = step else {
                     return Err(Unreadable("invalid normalized read step"));
                 };
+                if let [Json::String(kind), Json::Int(index)] = parts.as_slice() {
+                    if kind == "index" && (0..=i64::from(i32::MAX)).contains(index) {
+                        path.push_str(&format!("[{index}]"));
+                        continue;
+                    }
+                }
                 let [Json::String(kind), Json::String(name)] = parts.as_slice() else {
                     return Err(Unreadable("invalid normalized read step"));
                 };
@@ -569,6 +575,25 @@ mod tests {
             r#"{"at":{"event":"return"},"capture":{"status":{"read":"result[\"it's\"].total","type":"int"}},"emit":{"event":{"name":"done"}},"target":{"module":"acme.jobs","symbol":"run"},"when":{"args":["result",{"literal":1.0}],"op":"gt"}}"#
         );
         assert!(definition_content("{\"definition\": 1}").is_err());
+    }
+
+    #[test]
+    fn numeric_positions_are_not_quoted_keys() {
+        let read = |index: &str| {
+            let value = Json::parse(&format!(
+                r#"{{"root":"result","steps":[["index",{index}],["stored","id"],["key","0"]]}}"#
+            ))
+            .unwrap();
+            restore_reads(&value)
+        };
+        assert_eq!(read("0").unwrap().as_str(), Some("result[0].id['0']"));
+        assert_eq!(
+            read("2147483647").unwrap().as_str(),
+            Some("result[2147483647].id['0']")
+        );
+        for invalid in ["-1", "2147483648", "0.0", "\"0\""] {
+            assert!(read(invalid).is_err());
+        }
     }
 
     #[test]

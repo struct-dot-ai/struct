@@ -850,6 +850,11 @@ fn read_key(read: &Read) -> String {
         let (kind, name) = match step {
             Step::Key(name) => ('[', name),
             Step::Stored(name) => ('.', name),
+            Step::Index(index) => {
+                key.push('#');
+                key.push_str(&index.to_string());
+                continue;
+            }
         };
         key.push(kind);
         key.push_str(&name.len().to_string());
@@ -1129,6 +1134,16 @@ impl DefinitionCheck<'_, '_> {
                 return None;
             }
         };
+        if !matches!(self.runtime, Runtime::Python | Runtime::Node)
+            && parsed
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Index(_)))
+        {
+            self.problems.report(Code::UnsupportedOnRuntime, path, || {
+                "Only Python and Node support list positions".into()
+            });
+        }
         match parsed.root {
             "locals" if self.runtime == Runtime::Node => {
                 self.problems.report(Code::UnsupportedOnRuntime, path, || {

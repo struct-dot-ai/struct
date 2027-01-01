@@ -482,7 +482,7 @@ impl Lower<'_> {
             let [kind, name] = pair else {
                 return Err("invalid_plan");
             };
-            steps.push((text(kind)?, text(name)?));
+            steps.push((text(kind)?, name));
         }
         let (root, skip) = match root {
             "args" | "locals" => {
@@ -490,6 +490,7 @@ impl Lower<'_> {
                     return Err("invalid_plan");
                 };
                 let parameter = root == "args";
+                let name = text(name)?;
                 let key = (parameter, name.to_owned());
                 let id = if let Some(id) = self.local_ids.get(&key) {
                     *id
@@ -508,6 +509,7 @@ impl Lower<'_> {
                 let Some(("key", name)) = steps.first().copied() else {
                     return Err("invalid_plan");
                 };
+                let name = text(name)?;
                 let index = self
                     .start_names
                     .iter()
@@ -527,7 +529,7 @@ impl Lower<'_> {
                 let Some(("stored", name)) = steps.first().copied() else {
                     return Err("invalid_plan");
                 };
-                let field = match name {
+                let field = match text(name)? {
                     "type" => ExceptionField::Type,
                     "message" => ExceptionField::Message,
                     "stacktrace" => ExceptionField::Stacktrace,
@@ -542,8 +544,14 @@ impl Lower<'_> {
             .into_iter()
             .skip(skip)
             .map(|(kind, name)| match kind {
-                "key" => Ok(Step::Key(name.to_owned().into_boxed_str())),
-                "stored" => Ok(Step::Stored(name.to_owned().into_boxed_str())),
+                "key" => Ok(Step::Key(text(name)?.into())),
+                "stored" => Ok(Step::Stored(text(name)?.into())),
+                "index" => match name {
+                    Value::Int(index) if (0..=i64::from(i32::MAX)).contains(index) => {
+                        Ok(Step::Index(*index as u32))
+                    }
+                    _ => Err("invalid_plan"),
+                },
                 _ => Err("invalid_plan"),
             })
             .collect::<Result<Box<[_]>>>()?;

@@ -3,7 +3,7 @@
 use struct_capture_core::{
     ActionPlan, CompareOp, Condition, ExceptionField, FieldId, FieldPlan, FiniteF64, IfRead,
     ObservationPlan, Operand, PlanError, ReadExpr, ReadId, ReadLimits, ReadPath, Root, RulePlan,
-    SafeValue, ScalarType, StartPlan, StartSlotId, StateOperand, TriggerPlan,
+    SafeValue, ScalarType, StartPlan, StartSlotId, StateOperand, Step, TriggerPlan,
 };
 
 use crate::support::*;
@@ -46,6 +46,22 @@ fn a_path_may_have_four_steps_after_its_root_and_no_more() {
     assert_eq!(
         build(vec![path(Root::Binding(0), steps(5))], vec![]),
         Err(PlanError::PathTooLong)
+    );
+}
+
+#[test]
+fn positions_count_as_steps_and_are_distinct_from_string_keys() {
+    let positions = |n| path(Root::Result, vec![Step::Index(i32::MAX as u32); n]);
+    assert!(build(vec![positions(4)], vec![]).is_ok());
+    assert_eq!(
+        build(vec![positions(5)], vec![]),
+        Err(PlanError::PathTooLong)
+    );
+    let indexed = |index| path(Root::Result, vec![Step::Index(index)]);
+    assert!(build(vec![indexed(0), result_path(&["0"])], vec![]).is_ok());
+    assert_eq!(
+        build(vec![indexed(i32::MAX as u32 + 1)], vec![]),
+        Err(PlanError::InvalidIndex)
     );
 }
 

@@ -43,6 +43,7 @@ pub enum Root {
 pub enum Step {
     Key(Box<str>),
     Stored(Box<str>),
+    Index(u32),
 }
 
 /// A normalized raw path. Two reads of one path in a trigger share one [`ReadId`].
@@ -136,6 +137,7 @@ pub enum PlanError {
     TooManyInputs,
     TooManyConditionOps,
     PathTooLong,
+    InvalidIndex,
     /// A `start`, `duration_*` or `exception.*` root has no steps after it.
     StepsOnFixedRoot,
     DuplicateRead,
@@ -233,8 +235,9 @@ impl TriggerPlan {
         for read in &self.reads {
             bytes = bytes.saturating_add(std::mem::size_of_val(read.steps.as_ref()));
             for step in &read.steps {
-                let (Step::Key(name) | Step::Stored(name)) = step;
-                bytes = bytes.saturating_add(name.len());
+                if let Step::Key(name) | Step::Stored(name) = step {
+                    bytes = bytes.saturating_add(name.len());
+                }
             }
         }
         for field in &self.fields {
@@ -456,11 +459,16 @@ fn check_reads(reads: &[ReadPath], limits: &ReadLimits) -> Result<(), PlanError>
         if read.steps.len() > limits.max_path_steps {
             return Err(PlanError::PathTooLong);
         }
-        let long_key = read.steps.iter().any(|step| match step {
-            Step::Key(name) | Step::Stored(name) => name.len() > limits.max_string_bytes,
-        });
-        if long_key {
-            return Err(PlanError::KeyTooLong);
+        for step in &read.steps {
+            match step {
+                Step::Key(name) | Step::Stored(name) if name.len() > limits.max_string_bytes => {
+                    return Err(PlanError::KeyTooLong);
+                }
+                Step::Index(index) if *index > i32::MAX as u32 => {
+                    return Err(PlanError::InvalidIndex)
+                }
+                _ => {}
+            }
         }
         let fixed = matches!(
             read.root,

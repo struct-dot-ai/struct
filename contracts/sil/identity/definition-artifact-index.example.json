@@ -1,0 +1,84 @@
+{
+  "artifact_format": "sil-definition/1",
+  "content_digest": "sha256:904462d17f85a7d989bc63918aa12188df230b0e402154dbd753678d88fbabd9",
+  "definition": {
+    "at": {
+      "event": "return"
+    },
+    "capture": {
+      "first": {
+        "read": {
+          "root": "result",
+          "steps": [
+            [
+              "index",
+              0
+            ],
+            [
+              "stored",
+              "id"
+            ]
+          ]
+        },
+        "type": "int"
+      },
+      "label": {
+        "read": {
+          "root": "args",
+          "steps": [
+            [
+              "key",
+              "labels"
+            ],
+            [
+              "key",
+              "0"
+            ]
+          ]
+        },
+        "type": "string"
+      }
+    },
+    "emit": {
+      "event": {
+        "attributes": {
+          "query.first": {
+            "field": "first"
+          },
+          "query.label": {
+            "field": "label"
+          }
+        },
+        "name": "query.first",
+        "requires": [],
+        "severity": "info"
+      }
+    },
+    "target": {
+      "module": "acme.query",
+      "symbol": "search"
+    }
+  },
+  "definition_id": "def_9804e3ee01824fdeaf8aabd8f3c65aa0",
+  "language_version": "0.1.0",
+  "normalization_version": "sil-normalized/1",
+  "outputs": [
+    {
+      "action_path": "/emit/event",
+      "output_id": "out_af9be0ff39b0661bcac6f544684e31d0"
+    }
+  ],
+  "requirements": {
+    "capabilities": [
+      "read:index-step"
+    ],
+    "points": [
+      "return"
+    ],
+    "read_roots": [
+      "args",
+      "result"
+    ],
+    "runtime": "python"
+  }
+}

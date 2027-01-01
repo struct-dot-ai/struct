@@ -1,6 +1,6 @@
 //! The core's window on one callback.
 
-use pyo3::Python;
+use pyo3::{ffi, Python};
 use struct_capture_core::{
     CaptureFault, DictCursor, DictEntry, ExceptionField, ExceptionValue, ObjectAccess, ObjectClass,
     ObjectRoot, RootLookup, StoredField, StringRead,
@@ -104,6 +104,33 @@ impl<'py> ObjectAccess for TriggerAccess<'py> {
         max_entries: usize,
     ) -> Result<StoredField<Self::Object>, CaptureFault> {
         Ok(fields::stored_field(object, name, max_entries))
+    }
+
+    fn indexed_field(
+        &mut self,
+        object: Self::Object,
+        index: u32,
+    ) -> Result<StoredField<Self::Object>, CaptureFault> {
+        let index = isize::try_from(index).map_err(|_| CaptureFault)?;
+        let ptr = object.as_ptr();
+        // SAFETY: Only exact builtins, with the GIL held and no Python calls between
+        // the bounds check and the slot read. The container keeps the item alive.
+        unsafe {
+            let item = if object.is_exactly(&raw mut ffi::PyList_Type) {
+                if index >= ffi::PyList_GET_SIZE(ptr) {
+                    return Ok(StoredField::Absent);
+                }
+                ffi::PyList_GET_ITEM(ptr, index)
+            } else if object.is_exact_tuple() {
+                if index >= ffi::PyTuple_GET_SIZE(ptr) {
+                    return Ok(StoredField::Absent);
+                }
+                ffi::PyTuple_GET_ITEM(ptr, index)
+            } else {
+                return Ok(StoredField::Blocked);
+            };
+            Ok(Borrowed::new(item).map_or(StoredField::Blocked, StoredField::Value))
+        }
     }
 
     fn exception(

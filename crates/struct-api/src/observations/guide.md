@@ -52,6 +52,15 @@ deploy. Write one Observation per SIL document. `validate_observation` checks it
 Reads are paths with up to four steps, excluding the first binding key under `args`, `locals` and
 `start`. Calls, operators and whitespace outside quoted keys are invalid.
 
+`result[0].id` reads the first element's `id`. Each position counts as one step. Use a literal
+integer from `0` through `2147483647`; `result['0']` still reads a string key. Under `args`,
+`locals` or `start`, name the binding first, as in `args['rows'][0]`. Check that the deployed SDK
+supports `read:index-step` before using positions. Document validation does not check running SDKs.
+On valid documents, `index_step_requires_sdk` in validation diagnostics or draft findings is a
+warning, not a publication error. Older Python SDKs can skip the Observation and report
+`invalid_plan` in health even with a fallback. Older Node SDKs can select a fallback or
+report `unsupported_capability`.
+
 | Read | Where | Gives |
 |---|---|---|
 | `args['name']`, `args['name'].attr`, `args['name']['key']` | any point | A parameter, by its name in the signature |

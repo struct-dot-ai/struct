@@ -202,13 +202,16 @@ def read_steps(path: str) -> tuple:
     root = re.match(r"[A-Za-z_][A-Za-z0-9_]*", path)
     position = root.end() if root else 0
     steps = []
-    step = re.compile(r"\['([^']*)'\]|\[\"([^\"]*)\"\]|\.([A-Za-z_][A-Za-z0-9_]*)")
+    step = re.compile(r"\['([^']*)'\]|\[\"([^\"]*)\"\]|\.([A-Za-z_][A-Za-z0-9_]*)|\[([0-9]+)\]")
     while position < len(path):
         found = step.match(path, position)
         if not found:
             return (path,)
-        single, double, stored = found.groups()
-        steps.append(("stored", stored) if stored is not None else ("key", single if single is not None else double))
+        single, double, stored, index = found.groups()
+        if index is not None:
+            steps.append(("index", int(index)))
+        else:
+            steps.append(("stored", stored) if stored is not None else ("key", single if single is not None else double))
         position = found.end()
     return (root.group() if root else "", *steps)
 
@@ -446,21 +449,24 @@ def action_at(definition: dict, path: str):
     return node
 
 
-def read_roots(value) -> set[str]:
-    """Collect path roots from a normalized read or condition, including predicates."""
-    return {node["root"] for node in walk(value) if isinstance(node, dict) and "root" in node}
-
-
 def expected_requirements(definition: dict, runtime: str) -> dict:
     """Derive what an artifact must declare from its normalized definition and its runtime."""
     points, roots = set(definition.get("end", {}).get("events", [])), set()
+    indexed = False
     for phase in [definition, definition.get("start", {}), *definition.get("on", [])]:
         if "at" in phase:
             points.add(phase["at"]["event"])
-        roots |= read_roots(phase.get("when"))
-        for capture in phase.get("capture", {}).values():
-            roots |= read_roots(capture["read"])
-    return {"runtime": runtime, "points": sorted(points), "read_roots": sorted(roots)}
+        reads = [phase.get("when")]
+        reads.extend(capture["read"] for capture in phase.get("capture", {}).values())
+        reads.extend(metric.get("when") for metric in phase.get("emit", {}).get("metrics", []))
+        for node in walk(reads):
+            if isinstance(node, dict) and "root" in node:
+                roots.add(node["root"])
+                indexed |= any(kind == "index" for kind, _ in node["steps"])
+    result = {"runtime": runtime, "points": sorted(points), "read_roots": sorted(roots)}
+    if indexed:
+        result["capabilities"] = ["read:index-step"]
+    return result
 
 
 def expected_output_paths(definition: dict) -> list[str]:

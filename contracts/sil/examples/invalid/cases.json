@@ -75,7 +75,7 @@
     "code": "unsupported_on_runtime"
   },
   {
-    "file": "integer_index.json",
+    "file": "negative_index.json",
     "stage": "semantic",
     "code": "literal_string_key_required"
   },

@@ -38,6 +38,21 @@ pub struct Requirements {
     pub points: Vec<String>,
     /// Every read root it uses, sorted, including roots read only by a condition.
     pub read_roots: Vec<String>,
+    pub capabilities: Vec<String>,
+}
+
+impl Requirements {
+    pub(crate) fn capability_list(&self) -> Option<Value> {
+        (!self.capabilities.is_empty()).then(|| {
+            Value::Array(
+                self.capabilities
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            )
+        })
+    }
 }
 
 /// A definition that passed every stage, with its identity worked out.
@@ -143,6 +158,9 @@ impl DefinitionArtifact {
         requirements.insert("runtime", text(self.compiled.runtime.as_str()));
         requirements.insert("points", list(&self.compiled.requirements.points));
         requirements.insert("read_roots", list(&self.compiled.requirements.read_roots));
+        if let Some(capabilities) = self.compiled.requirements.capability_list() {
+            requirements.insert("capabilities", capabilities);
+        }
         let outputs = self
             .outputs
             .iter()
@@ -415,10 +433,12 @@ fn event_of(phase: &Object) -> Option<&str> {
 fn requirements(definition: &Value) -> Requirements {
     let mut points = BTreeSet::new();
     let mut roots = BTreeSet::new();
+    let mut capabilities = BTreeSet::new();
     let Some(root) = as_object(definition) else {
         return Requirements {
             points: Vec::new(),
             read_roots: Vec::new(),
+            capabilities: Vec::new(),
         };
     };
     if let Some(Value::Array(events)) = root
@@ -443,12 +463,12 @@ fn requirements(definition: &Value) -> Requirements {
     for phase in phases {
         points.extend(event_of(phase));
         if let Some(when) = phase.get("when") {
-            collect_roots(when, &mut roots);
+            collect_reads(when, &mut roots, &mut capabilities);
         }
         if let Some(captures) = phase.get("capture").and_then(as_object) {
             for (_, capture) in captures.iter() {
                 if let Some(read) = as_object(capture).and_then(|capture| capture.get("read")) {
-                    collect_roots(read, &mut roots);
+                    collect_reads(read, &mut roots, &mut capabilities);
                 }
             }
         }
@@ -463,31 +483,45 @@ fn requirements(definition: &Value) -> Requirements {
                 .filter_map(as_object)
                 .filter_map(|metric| metric.get("when"))
             {
-                collect_roots(when, &mut roots);
+                collect_reads(when, &mut roots, &mut capabilities);
             }
         }
     }
     Requirements {
         points: points.into_iter().map(str::to_owned).collect(),
         read_roots: roots.into_iter().map(str::to_owned).collect(),
+        capabilities: capabilities.into_iter().map(str::to_owned).collect(),
     }
 }
 
 /// Collect the roots in a normalized read or condition. Neither holds attribute maps or literal
 /// objects, so a `root` key here is always a parsed read.
-fn collect_roots<'a>(value: &'a Value, roots: &mut BTreeSet<&'a str>) {
+fn collect_reads<'a>(
+    value: &'a Value,
+    roots: &mut BTreeSet<&'a str>,
+    capabilities: &mut BTreeSet<&'static str>,
+) {
     match value {
         Value::Object(object) => {
             if let Some(Value::String(root)) = object.get("root") {
                 roots.insert(root);
+                if let Some(Value::Array(steps)) = object.get("steps") {
+                    for step in steps {
+                        let Value::Array(pair) = step else { continue };
+                        if matches!(pair.first(), Some(Value::String(kind)) if kind == "index") {
+                            capabilities.insert("read:index-step");
+                        }
+                    }
+                }
+                return;
             }
             for (_, inner) in object.iter() {
-                collect_roots(inner, roots);
+                collect_reads(inner, roots, capabilities);
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_roots(item, roots);
+                collect_reads(item, roots, capabilities);
             }
         }
         _ => {}

@@ -249,6 +249,10 @@ fn hop<A: ObjectAccess>(
             _,
         ) => Ok(Hop::Stop(no_such_path)),
         (ObjectClass::Dict { .. }, Step::Stored(_)) => Ok(Hop::Stop(no_such_path)),
+        (ObjectClass::Dict { .. }, Step::Index(_)) => Ok(Hop::Stop(RawRead::unusable(
+            ValueIssue::BlockedRead,
+            Presence::Unknown,
+        ))),
         (ObjectClass::Dict { len }, Step::Key(key)) => {
             dict_lookup(access, object, len, key, limits)
         }
@@ -258,14 +262,14 @@ fn hop<A: ObjectAccess>(
             let found = match step {
                 Step::Key(key) => access.keyed_field(object, key, limits.max_dict_entries)?,
                 Step::Stored(name) => access.stored_field(object, name, limits.max_dict_entries)?,
-            };
-            let name = match step {
-                Step::Key(name) | Step::Stored(name) => name,
+                Step::Index(index) => access.indexed_field(object, *index)?,
             };
             match found {
                 StoredField::Value(value) => Ok(Hop::Next(value)),
-                StoredField::InstanceDict(dict) => match access.classify(dict)? {
-                    ObjectClass::Dict { len } => dict_lookup(access, dict, len, name, limits),
+                StoredField::InstanceDict(dict) => match (access.classify(dict)?, step) {
+                    (ObjectClass::Dict { len }, Step::Key(name) | Step::Stored(name)) => {
+                        dict_lookup(access, dict, len, name, limits)
+                    }
                     _ => Ok(Hop::Stop(RawRead::unusable(
                         ValueIssue::BlockedRead,
                         Presence::Unknown,

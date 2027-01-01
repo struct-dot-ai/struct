@@ -42,6 +42,7 @@ class CapabilityReport:
     native_loaded: bool
     package_version: str | None
     native_version: str | None
+    index_step: bool = False
 
 
 def _package_version() -> str | None:
@@ -58,6 +59,7 @@ def capability_report() -> CapabilityReport:
     """Report capture availability. Raises only what belongs to the host, like KeyboardInterrupt."""
     reason: UnavailableReason | None
     native_version = None
+    index_step = False
     try:
         supported = (
             sys.implementation.name == "cpython"
@@ -88,6 +90,7 @@ def capability_report() -> CapabilityReport:
         native = import_module("struct_sdk_native._native")
         native_version = native.native_version()
         reason = None if native.adapter_layout_verified() else "adapter_unavailable"
+        index_step = reason is None and getattr(native, "SIL_INDEX_STEP", False)
     except ModuleNotFoundError:
         reason = "native_module_missing"
     except BaseException as error:
@@ -108,4 +111,5 @@ def capability_report() -> CapabilityReport:
         native_loaded=native_version is not None,
         package_version=_package_version(),
         native_version=native_version,
+        index_step=index_step,
     )

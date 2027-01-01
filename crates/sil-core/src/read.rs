@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! read := root step*
-//! step := "['" key "']" | "[\"" key "\"]" | "." identifier
+//! step := "['" key "']" | "[\"" key "\"]" | "." identifier | "[" position "]"
 //! ```
 //!
 //! It refuses much of what Python's own syntax would allow: whitespace, parentheses, comments, string
@@ -27,6 +27,7 @@ pub(crate) enum Step<'a> {
     Key(&'a str),
     /// A stored field: `.name`.
     Stored(&'a str),
+    Index(i32),
 }
 
 /// A parsed read.
@@ -51,6 +52,10 @@ impl Read<'_> {
             .map(|step| match step {
                 Step::Key(name) => pair("key", name),
                 Step::Stored(name) => pair("stored", name),
+                Step::Index(index) => Value::Array(vec![
+                    Value::String("index".to_owned()),
+                    Value::Int(i64::from(*index)),
+                ]),
             })
             .collect();
         let mut read = Object::default();
@@ -122,11 +127,19 @@ fn split_step(rest: &str) -> Result<(Step<'_>, &str), (Code, &'static str)> {
     };
     let key_required = (
         Code::LiteralStringKeyRequired,
-        "needs a quoted string inside [...], such as ['name']",
+        "needs a quoted key such as ['name'] or a whole position from [0] to [2147483647] without leading zeros",
     );
     let quote = match inside.as_bytes().first() {
         Some(b'\'') => '\'',
         Some(b'"') => '"',
+        Some(b'0'..=b'9') => {
+            let (digits, after) = inside.split_once(']').ok_or(key_required)?;
+            if digits.len() > 1 && digits.starts_with('0') {
+                return Err(key_required);
+            }
+            let index = digits.parse::<i32>().map_err(|_| key_required)?;
+            return Ok((Step::Index(index), after));
+        }
         _ => return Err(key_required),
     };
     let key_and_rest = &inside[1..];
@@ -248,9 +261,29 @@ mod tests {
     }
 
     #[test]
-    fn a_step_in_brackets_must_be_a_quoted_string() {
+    fn bracket_steps_are_quoted_keys_or_bounded_decimal_positions() {
+        assert_eq!(
+            parse_read("args['rows'][0]['0'][2147483647].id")
+                .ok()
+                .unwrap()
+                .steps,
+            [
+                Step::Key("rows"),
+                Step::Index(0),
+                Step::Key("0"),
+                Step::Index(i32::MAX),
+                Step::Stored("id")
+            ]
+        );
+        assert_eq!(refusal("args[0]"), Code::NamedBindingRequired);
+        assert_eq!(refusal("result[0][0][0][0][0]"), Code::PathLimit);
         for text in [
-            "result[0]",
+            "result[00]",
+            "result[+1]",
+            "result[0:1]",
+            "result[1.0]",
+            "result[2147483648]",
+            "result[1 ]",
             "result[-1]",
             "result[True]",
             "result[x]",

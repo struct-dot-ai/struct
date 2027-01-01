@@ -358,6 +358,57 @@ class Blocked:
         raise AssertionError("capture must not run customer code")
 
 
+def test_index_reads_exact_lists_and_tuples_without_running_application_code(start, app):
+    calls = []
+
+    class Item:
+        def __init__(self):
+            self.id = 17
+
+    class Hooks:
+        def __getitem__(self, index):
+            calls.append(index)
+            return 123
+
+        def __len__(self):
+            calls.append("len")
+            return 1
+
+    class CustomList(Hooks, list):
+        pass
+
+    class CustomTuple(Hooks, tuple):
+        pass
+
+    reads = {
+        "first": "result[0].id",
+        "nested": "result[1][1]['0']",
+        "missing": "result[1][2]",
+        "large": "result[2147483647]",
+        "custom_list": "result[2][0]",
+        "custom_tuple": "result[3][0]",
+        "custom": "result[4][0]",
+        "mapping": "result[5][0]",
+    }
+    artifact = point(app, {name: {"field": name} for name in reads},
+                     {name: {"read": path, "type": "int"} for name, path in reads.items()})
+    assert artifact["requirements"]["capabilities"] == ["read:index-step"]
+    session = start()
+    session.install([artifact])
+    result = [Item(), (1, {"0": 42}), CustomList([2]), CustomTuple((3,)), Hooks(), {0: 4}]
+    assert app.run(result) is result
+    session.flush()
+    [(_, record)] = session.records()
+    assert calls == []
+    attributes = record["attributes"]
+    assert attributes["first"] == ("int_value", 17)
+    assert attributes["nested"] == ("int_value", 42)
+    assert json.loads(attributes["struct.capture.field_states"][1]) == {
+        "missing": "missing", "large": "missing", "custom_list": "blocked_read",
+        "custom_tuple": "blocked_read", "custom": "blocked_read", "mapping": "blocked_read",
+    }
+
+
 MIXED_CAPTURE = {
     "n": {"read": 'result["n"]', "type": "int"},
     "count": {"read": 'result["count"]', "type": "int"},

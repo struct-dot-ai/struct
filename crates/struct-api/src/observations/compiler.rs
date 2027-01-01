@@ -8,7 +8,7 @@
 use sil_core::{Diagnostic, Value};
 
 use super::go_publication::{ArgumentType, GoDefinition};
-use super::model::{SilCompilerIdentity, SilDiagnostic};
+use super::model::{DraftFinding, SilCompilerIdentity, SilDiagnostic};
 
 /// One version as the compiler produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,7 @@ pub struct CompiledObservation {
 pub struct CompiledDocument {
     pub identity: SilCompilerIdentity,
     pub observations: Vec<CompiledObservation>,
+    pub warnings: Vec<DraftFinding>,
 }
 
 /// Why compiling did not produce a document.
@@ -79,14 +80,57 @@ pub fn validate(document: &[u8]) -> Result<usize, Vec<SilDiagnostic>> {
     sil_core::compile_document(document, |_| {}).map_err(diagnostics)
 }
 
+const INDEX_WARNING: &str = "index_step_requires_sdk";
+
+fn index_warnings(
+    observation: &sil_core::CompiledObservation,
+) -> impl Iterator<Item = SilDiagnostic> + '_ {
+    observation.versions.iter().enumerate().filter_map(|(index, version)| {
+        if !version.definition.requirements.capabilities.iter().any(|c| c == "read:index-step") {
+            return None;
+        }
+        Some(SilDiagnostic {
+            code: INDEX_WARNING.into(),
+            stage: "semantic".into(),
+            message: format!(
+                "Observation {} version {} uses a list position. Upgrade to an SDK with read:index-step. \
+                 Older Python SDKs can skip this Observation even with a fallback (invalid_plan). \
+                 Older Node SDKs can use a fallback or report unsupported_capability.",
+                observation.id, index + 1
+            ),
+            path: Some(format!("/observations/{}/versions/{index}/definition", observation.index)),
+            line: None,
+            column: None,
+            offset: None,
+        })
+    })
+}
+
+pub(super) fn validate_with_warnings(
+    document: &[u8],
+) -> Result<(usize, Vec<SilDiagnostic>), Vec<SilDiagnostic>> {
+    let mut warnings = Vec::new();
+    let count = sil_core::compile_document(document, |observation| {
+        let remaining = sil_core::MAX_WARNINGS - warnings.len();
+        warnings.extend(index_warnings(&observation).take(remaining));
+    })
+    .map_err(diagnostics)?;
+    Ok((count, warnings))
+}
+
 /// Compile a whole document.
 pub fn compile(document: &[u8]) -> Result<CompiledDocument, CompileError> {
     let mut observations = Vec::new();
+    let mut warnings = Vec::new();
     let mut fault = None;
     let outcome = sil_core::compile_document(document, |observation| {
         if fault.is_some() {
             return;
         }
+        let remaining = sil_core::MAX_WARNINGS - warnings.len();
+        warnings.extend(index_warnings(&observation).take(remaining).map(|warning| {
+            DraftFinding::new(&warning.code, warning.message, Some(&observation.id))
+        }));
         let mut versions = Vec::with_capacity(observation.versions.len());
         for version in observation.versions {
             let definition = version.definition;
@@ -122,6 +166,7 @@ pub fn compile(document: &[u8]) -> Result<CompiledDocument, CompileError> {
     Ok(CompiledDocument {
         identity: identity(),
         observations,
+        warnings,
     })
 }
 
@@ -282,6 +327,36 @@ mod tests {
             }}]
         }]
     }"#;
+
+    #[test]
+    fn index_warnings_are_bounded_and_do_not_hide_later_errors() {
+        let observations: Vec<_> = (0..=sil_core::MAX_WARNINGS)
+            .map(|index| {
+                format!(
+                    r#"{{"id":"job{index}","description":"Job","versions":[{{"definition":{{
+                "target":{{"module":"jobs","symbol":"run"}},"at":{{"event":"return"}},
+                "capture":{{"id":{{"read":"result[0].id","type":"int"}}}},
+                "emit":{{"event":{{"name":"done"}}}}}}}}]}}"#
+                )
+            })
+            .collect();
+        let document = format!(
+            r#"{{"version":"0.1.0","runtime":"python","observations":[{}]}}"#,
+            observations.join(",")
+        );
+        let (count, warnings) = validate_with_warnings(document.as_bytes()).unwrap();
+        assert_eq!(count, observations.len());
+        assert_eq!(warnings.len(), sil_core::MAX_WARNINGS);
+        assert_eq!(
+            compile(document.as_bytes()).unwrap().warnings.len(),
+            sil_core::MAX_WARNINGS
+        );
+
+        let invalid = document.replace(observations.last().unwrap(), "{}");
+        let problems = validate_with_warnings(invalid.as_bytes()).unwrap_err();
+        assert!(!problems.is_empty());
+        assert!(problems.iter().all(|problem| problem.code != INDEX_WARNING));
+    }
 
     #[test]
     fn compiles_a_document_with_fresh_artifacts() {
