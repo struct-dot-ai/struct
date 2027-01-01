@@ -13308,6 +13308,16 @@
               }
             ]
           },
+          "providerId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "url": {
             "type": "string"
           }
@@ -13900,6 +13910,12 @@
             ]
           },
           "conditionKey": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "detailCode": {
             "type": "string"
           },
           "lastSeenAt": {
@@ -14677,6 +14693,12 @@
               }
             ]
           },
+          "detail": {
+            "type": "string"
+          },
+          "detailCode": {
+            "type": "string"
+          },
           "observationId": {
             "anyOf": [
               {
@@ -14978,6 +15000,13 @@
       },
       "ObservationVerificationItem": {
         "properties": {
+          "activationExpectation": {
+            "enum": [
+              "current_code",
+              "awaiting_code"
+            ],
+            "type": "string"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -15033,7 +15062,8 @@
         "required": [
           "observationId",
           "enabled",
-          "status"
+          "status",
+          "activationExpectation"
         ],
         "type": "object"
       },
