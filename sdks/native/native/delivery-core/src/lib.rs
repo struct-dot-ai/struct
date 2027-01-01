@@ -46,9 +46,47 @@ use struct_observation_core::{event_budget, event_compact, event_id, event_ring,
 /// What this crate's tests stand in for a host with.
 #[cfg(test)]
 mod testing {
-    use crate::event_compact::{CompactPlan, CompactRecord};
+    use crate::event_compact::{CompactPlan, RingRecord};
     use crate::event_queue::{EventQueue, Offered};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
     use struct_observation_core::event_ring::OneWriter;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The system allocator, counting each thread's allocations for [`allocations_in`].
+    struct Counting;
+
+    // SAFETY: every call goes to the system allocator unchanged; counting touches only a
+    // thread-local `Cell`, which neither allocates nor reenters the allocator.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+            // SAFETY: the caller's contract is passed on unchanged.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the caller's contract is passed on unchanged.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+            // SAFETY: the caller's contract is passed on unchanged.
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// How many times this thread allocated while `body` ran.
+    pub(crate) fn allocations_in(body: impl FnOnce()) -> usize {
+        let before = ALLOCATIONS.with(Cell::get);
+        body();
+        ALLOCATIONS.with(Cell::get) - before
+    }
 
     /// The tests' one-writer proof.
     #[derive(Clone, Copy)]
@@ -65,12 +103,18 @@ mod testing {
 
     /// The queue's writer calls, made with [`TestWriter`].
     pub(crate) trait Held {
-        fn offer_compact(&self, record: &CompactRecord, slot: u32, plan: &CompactPlan) -> Offered;
+        fn offer_compact(&self, record: &impl RingRecord, slot: u32, plan: &CompactPlan)
+            -> Offered;
         fn offer_span(&self, bytes: &[u8], refusal_plan: &CompactPlan) -> (Offered, bool);
     }
 
     impl Held for EventQueue {
-        fn offer_compact(&self, record: &CompactRecord, slot: u32, plan: &CompactPlan) -> Offered {
+        fn offer_compact(
+            &self,
+            record: &impl RingRecord,
+            slot: u32,
+            plan: &CompactPlan,
+        ) -> Offered {
             self.offer_compact_as(TestWriter, record, slot, plan)
         }
 
