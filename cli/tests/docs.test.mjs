@@ -110,6 +110,13 @@ test('the offline plugin guide resolves both names and includes the marketplace 
   assert.ok(markdown.includes('references/'));
   assert.ok(markdown.includes('https://docs.struct.ai/quickstart#reuse-the-observability-skill'));
   assert.doesNotMatch(markdown, /append the notice to `SKILL\.md`/);
+  assert.ok(markdown.includes('> Use struct-debug to check whether the checkout latency monitor exists'));
+  assert.ok(markdown.includes('confirm `struct-observability` instead'));
+  assert.ok(
+    markdown.includes(
+      '> Use struct-observability to check whether the checkout latency monitor exists. Report its name and state. Make no changes.'
+    )
+  );
   assert.ok(markdown.includes('struct docs mcp'));
   assert.ok(markdown.includes('list_monitors'));
   assert.doesNotMatch(markdown, /<SetupPrompt|<Visibility/);

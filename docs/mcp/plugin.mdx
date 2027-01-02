@@ -71,11 +71,15 @@ If you need to add a connection, follow [Connect to Struct MCP](/mcp/connect) fo
 
 ## Verify the installation
 
-1. Open a fresh session. Confirm the client lists `struct-setup` and `struct-debug` along with the intended Struct MCP server. Codex can display the bundled skills as `struct:struct-setup` and `struct:struct-debug`.
+1. Open a fresh session. Confirm the client lists `struct-setup` and `struct-debug` along with the intended Struct MCP server (Codex can display the bundled skills as `struct:struct-setup` and `struct:struct-debug`). If you installed the legacy 0.3.x single-file fallback, confirm `struct-observability` instead.
 2. Sign in through the MCP client when prompted. A Struct CLI login is separate. Have the person confirm the workspace and approve read access. Stop if the workspace or endpoint differs from the intended one.
 3. Refresh tool discovery. If the server offers `list_monitors`, use it to look for a known monitor. Here’s a sample read-only request for a workspace with a checkout latency monitor.
 
 > Use struct-debug to check whether the checkout latency monitor exists, inspect checkout latency in staging over the last 30 minutes, and suggest one Observation for any missing evidence. Report the monitor's name and state. Make no changes.
+
+For a legacy 0.3.x single-file install, use this read-only request instead.
+
+> Use struct-observability to check whether the checkout latency monitor exists. Report its name and state. Make no changes.
 
 Check the returned monitor against the expected one. An empty list leaves the result unconfirmed. If the tool is missing or access is denied, check [MCP permissions](/mcp/authentication) before retrying.
 
