@@ -31,6 +31,12 @@ test('struct quickstart works offline in text and json modes with human wrapper 
   assert.match(parsed.markdown, /Phase 0/);
   assert.ok(parsed.markdown.includes('struct docs plugin'));
   assert.ok(parsed.markdown.includes('struct-observability-LICENSE.txt'));
+  assert.ok(
+    parsed.markdown.includes('https://github.com/struct-dot-ai/agent-skills/releases/tag/struct-v0.6.0')
+  );
+  for (const skill of ['struct-setup', 'struct-debug', 'struct-query']) {
+    assert.ok(parsed.markdown.includes(skill), skill);
+  }
   assert.match(parsed.markdown, /struct observations verify/);
   assert.match(parsed.markdown, /struct notification-groups test/);
   assert.match(parsed.markdown, /expiresAfterSeconds/);
@@ -92,8 +98,11 @@ test('the offline plugin guide resolves both names and includes the marketplace 
   ]) {
     assert.ok(lines.includes(command), command);
   }
-  assert.ok(markdown.includes('.cursor/skills/struct-observability/'));
-  assert.ok(markdown.includes('struct:struct-observability'));
+  for (const skill of ['struct-setup', 'struct-debug', 'struct-query']) {
+    assert.ok(markdown.includes(`.cursor/skills/${skill}/`), skill);
+    assert.ok(markdown.includes(`struct:${skill}`), skill);
+  }
+  assert.ok(markdown.includes('references/'));
   assert.ok(markdown.includes('struct docs mcp'));
   assert.ok(markdown.includes('list_monitors'));
   assert.doesNotMatch(markdown, /<SetupPrompt|<Visibility/);

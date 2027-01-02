@@ -1,6 +1,6 @@
 ---
 title: 'Set up Capy with Struct'
-description: 'Connect Capy to Struct and Slack, install the observability skill, and verify alert investigation and deploy coverage.'
+description: 'Connect Capy to Struct and Slack, install the Struct skills, and verify alert investigation and deploy coverage.'
 ---
 
 import { SetupPrompt } from '/snippets/setup-prompt.mdx';
@@ -12,7 +12,7 @@ Open or create a Capy project connected to your service's repository. Have the i
 
 <SetupPrompt
   prompt={
-    'Set up this Capy project to work with Struct using https://docs.struct.ai/mcp/capy.md. Confirm our repository, Struct workspace, and environment. Reuse an existing Struct MCP connection or propose a project-scoped OAuth connection for me to review. Save the Struct skill in the project and help me connect the Capy Slack app to the channels I choose. Give me a read-only monitor check to paste into a fresh Slack thread. Help me verify the workspace, monitor, and Capy app byline. Keep credentials out of chat.'
+    'Set up this Capy project to work with Struct using https://docs.struct.ai/mcp/capy.md. Confirm our repository, Struct workspace, and environment. Reuse an existing Struct MCP connection or propose a project-scoped OAuth connection for me to review. Save the Struct skills in the project and help me connect the Capy Slack app to the channels I choose. Give me a read-only monitor check to paste into a fresh Slack thread. Help me verify the workspace, monitor, and Capy app byline. Keep credentials out of chat.'
   }
 />
 
@@ -33,9 +33,17 @@ Confirm the Capy project, its repository, the intended Struct workspace, and the
 
 If the selected Struct server supports [workspace automation keys](/mcp/authentication#workspace-api-keys), a workspace admin can supply a scoped key. In Capy, select **API key** authentication and store `Authorization: Bearer <key>` under **Headers** in the server form. [Capy API key configuration](https://docs.capy.ai/integrations/mcp#use-an-api-key)
 
-## Install the observability skill
+## Install the Struct skills
 
-Use the [Struct skill](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/9c1e3e7308537a8daf5c4e9e3611ddcd673d8b20/plugins/struct/skills/struct-observability/SKILL.md) and its [MIT license](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/9c1e3e7308537a8daf5c4e9e3611ddcd673d8b20/plugins/struct/LICENSE) from the same revision. If you already have a ZIP from versions 0.3.0 through 0.3.2, extract `skills/struct-observability/SKILL.md` and download the [separate notice](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-LICENSE.txt). Append the notice to the end of the skill and keep its YAML frontmatter at the top. Save it as `skills/struct-observability/SKILL.md` in the Capy **Project** Drive. You can use **New skill** in Drive or ask Capy to save the file. If the repository already carries the skill in `.agents/skills/struct-observability/`, reuse that copy. Check that `$struct-observability` resolves in a fresh project thread. [Capy skill sources](https://docs.capy.ai/skills#skill-sources)
+Download all three Struct skills, their `references/` files, and the [MIT license](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/LICENSE) from the `struct-v0.6.0` tag:
+
+- **`struct-setup`:** [SKILL.md](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/skills/struct-setup/SKILL.md), [references/workspace-and-auth.md](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/skills/struct-setup/references/workspace-and-auth.md), [references/sdks.md](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/skills/struct-setup/references/sdks.md)
+- **`struct-debug`:** [SKILL.md](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/skills/struct-debug/SKILL.md), [references/observations.md](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/skills/struct-debug/references/observations.md), [references/monitors-and-friction.md](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/skills/struct-debug/references/monitors-and-friction.md)
+- **`struct-query`:** [SKILL.md](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/skills/struct-query/SKILL.md), [references/query-language.md](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/struct-v0.6.0/plugins/struct/skills/struct-query/references/query-language.md)
+
+Save each skill directory with its `SKILL.md`, `references/` files, and a copy of `LICENSE` under `skills/<name>/` in the Capy **Project** Drive (`skills/struct-setup/`, `skills/struct-debug/`, and `skills/struct-query/`). You can use **New skill** in Drive or ask Capy to save the files. If the repository already carries the skills in `.agents/skills/` (`.agents/skills/struct-setup/`, `.agents/skills/struct-debug/`, and `.agents/skills/struct-query/`), reuse those copies. Check that `$struct-setup`, `$struct-debug`, and `$struct-query` resolve in a fresh project thread. [Capy skill sources](https://docs.capy.ai/skills#skill-sources)
+
+If you are still using a legacy single-file ZIP from versions 0.3.0 through 0.3.2, extract `skills/struct-observability/SKILL.md` and download the [separate notice](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-LICENSE.txt), append the notice to the end of `SKILL.md` while keeping its YAML frontmatter at the top, and save it as `skills/struct-observability/SKILL.md`.
 
 </div>
 
@@ -46,7 +54,7 @@ In Capy, open **Settings → Integrations → Slack** and connect the intended S
 Replace the placeholders and start a fresh Slack thread in a test channel.
 
 ```text
-@Capy project="PROJECT NAME" Use $struct-observability and the Struct MCP connection for WORKSPACE. Read the MONITOR NAME monitor for staging and its latest firing, if one exists. Tell me which workspace and monitor you read, and reply in this thread. This is a read-only check.
+@Capy project="PROJECT NAME" Use $struct-query and the Struct MCP connection for WORKSPACE. Read the MONITOR NAME monitor for staging and its latest firing, if one exists. Tell me which workspace and monitor you read, and reply in this thread. This is a read-only check.
 ```
 
 Confirm the result matches the expected workspace and monitor and that Slack shows the **Capy** app as the reply author. Start an alert or deploy run in the original message's thread to get a normal Capy reply there. A send to a different thread can also show a requester footer. Check both the reply location and the app byline before enabling ongoing delivery. [Stable Slack app identities](/integrations/slack#persistent-agents-in-slack)
@@ -56,7 +64,7 @@ Confirm the result matches the expected workspace and monitor and that Slack sho
 After the read-only check passes, try an existing staging alert. Confirm the workspace and write authorization before sending the prompt in the alert's thread.
 
 ```text
-@Capy project="PROJECT NAME" Use $struct-observability to investigate this alert in WORKSPACE staging. Check the firing, telemetry and deployed revision. If a specific diagnostic question remains, I authorize one narrow temporary Observation with a short expiry. Verify fresh samples, remove the Observation, and confirm collection has stopped while normal work continues. Reply here with what triggered the alert, what you learned, and the cleanup evidence.
+@Capy project="PROJECT NAME" Use $struct-debug to investigate this alert in WORKSPACE staging. Check the firing, telemetry and deployed revision. If a specific diagnostic question remains, I authorize one narrow temporary Observation with a short expiry. Verify fresh samples, remove the Observation, and confirm collection has stopped while normal work continues. Reply here with what triggered the alert, what you learned, and the cleanup evidence.
 ```
 
 ## Cover a merged PR
@@ -64,7 +72,7 @@ After the read-only check passes, try an existing staging alert. Confirm the wor
 Start in the thread of a successful deploy. Supply the PR link and the approved staging notification group.
 
 ```text
-@Capy project="PROJECT NAME" Use $struct-observability to check coverage for PR LINK in this deploy. Confirm the change is running in WORKSPACE staging and inspect existing coverage. If a path is uncovered, I authorize one baseline Observation and one monitor. Verify fresh samples and preview the rule before enabling delivery to NOTIFICATION GROUP. Verify the first evaluation and reply here with what you added and the result.
+@Capy project="PROJECT NAME" Use $struct-debug to check coverage for PR LINK in this deploy. Confirm the change is running in WORKSPACE staging and inspect existing coverage. If a path is uncovered, I authorize one baseline Observation and one monitor. Verify fresh samples and preview the rule before enabling delivery to NOTIFICATION GROUP. Verify the first evaluation and reply here with what you added and the result.
 ```
 
 ## Schedule a verified workflow
@@ -75,4 +83,4 @@ Create a Capy automation with the same project and an authorized run-as account.
 
 - If the Capy machine reports `insufficient_credits`, check the organization's balance before retrying. [Capy billing](https://docs.capy.ai/admin/billing)
 - If the connection or monitor read fails, use **Test** on the MCP server page, check the project and workspace, and reconnect with the required permissions. [Capy connection statuses](https://docs.capy.ai/integrations/mcp#statuses-and-what-to-do)
-- If the skill is missing in a fresh thread, check the selected project and the `SKILL.md` path in Drive or the repository. [Capy skill format](https://docs.capy.ai/skills#the-skillmd-file)
+- If a skill is missing in a fresh thread, check the selected project and each `SKILL.md` path in Drive or the repository. [Capy skill format](https://docs.capy.ai/skills#the-skillmd-file)

@@ -9,7 +9,13 @@ Confirm the target before sending credentials or running queries. If it is uncle
 
 ## Struct Cloud
 
-For onboarding, investigations, Observations and monitoring, follow the [struct-observability skill](https://github.com/struct-dot-ai/agent-skills/blob/main/plugins/struct/skills/struct-observability/SKILL.md). Reading this link does not install the skill or connect an account. Use the [plugin guide](https://docs.struct.ai/mcp/plugin.md) for installation. The bundled connection targets Cloud; verify its workspace separately from any CLI login.
+For dynamic observability workflows, follow the matching skill from the `struct-v0.6.0` release:
+
+- [`struct-setup`](https://github.com/struct-dot-ai/agent-skills/blob/struct-v0.6.0/plugins/struct/skills/struct-setup/SKILL.md) — workspace, CLI/MCP and SDK setup and delivery verification.
+- [`struct-debug`](https://github.com/struct-dot-ai/agent-skills/blob/struct-v0.6.0/plugins/struct/skills/struct-debug/SKILL.md) — live issue and alert investigation, runtime Observations and merged-PR monitoring.
+- [`struct-query`](https://github.com/struct-dot-ai/agent-skills/blob/struct-v0.6.0/plugins/struct/skills/struct-query/SKILL.md) — read-only telemetry queries, record inspection and observability health reviews.
+
+Reading these links does not install the skills or connect an account. Use the [plugin guide](https://docs.struct.ai/mcp/plugin.md) for installation. The bundled connection targets Cloud; verify its workspace separately from any CLI login.
 
 If using the [CLI](https://docs.struct.ai/reference/cli.md):
 
