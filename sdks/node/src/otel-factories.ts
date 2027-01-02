@@ -19,7 +19,6 @@ import {
   type LogRecordProcessor,
   type SdkLogRecord,
 } from "@opentelemetry/sdk-logs";
-import { ExportResultCode } from "@opentelemetry/core";
 import type {
   CollectionResult,
   MetricReader,
@@ -41,19 +40,17 @@ import {
   safe,
   type InternalLogger,
 } from "./core.js";
-import { closeExportAttempts } from "./export-attempts.js";
 import {
   BATCH_SETTINGS,
   buildLogExporter,
   buildMetricExporter,
   buildSpanExporter,
+  closeableExports,
   currentBatchExportTimeoutMs,
-  EXPORT_CONNECTIONS,
   EXPORT_QUEUE,
   normalizeExportIdentity,
   sameExportIdentity,
   STRUCT_IDENTITY_SLOT,
-  type ExportConnections,
   type ExportIdentitySlot,
   type ExportQueue,
   type IdentityBindStatus,
@@ -328,35 +325,6 @@ class SingleFlight {
     );
     return flight;
   }
-}
-
-/**
- * Makes `exporter.export` refuse every batch once the returned function runs, and stops every
- * later attempt beneath the exporter's retries (`closeExportAttempts`), so work a timed-out
- * shutdown left behind never sends after the app's shutdown has finished; batches still waiting
- * for an export slot (`limitConcurrentExports`) fail at once, and the exporter's own connections
- * are destroyed (`ExportConnections`). The exporter is Struct's own object.
- */
-export function closeableExports(exporter: {
-  export(items: never, resultCallback: (result: { code: number; error?: Error }) => void): void;
-}): () => void {
-  const send = exporter.export.bind(exporter);
-  let closed = false;
-  exporter.export = (items, resultCallback) => {
-    if (closed) {
-      resultCallback({ code: ExportResultCode.FAILED, error: new Error("Struct's exporter is shut down") });
-      return;
-    }
-    send(items, resultCallback);
-  };
-  return () => {
-    closed = true;
-    const own = exporter as { [EXPORT_QUEUE]?: ExportQueue; [EXPORT_CONNECTIONS]?: ExportConnections };
-    own[EXPORT_QUEUE]?.failWaiting();
-    closeExportAttempts(exporter);
-    // A response that never ends would otherwise hold a socket, and the process, open.
-    own[EXPORT_CONNECTIONS]?.close();
-  };
 }
 
 /**

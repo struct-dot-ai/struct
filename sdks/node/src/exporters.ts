@@ -24,11 +24,12 @@ import type { ReadableLogRecord } from "@opentelemetry/sdk-logs";
 import type { InstrumentType as MetricInstrumentType, ResourceMetrics } from "@opentelemetry/sdk-metrics";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 
-import { limitExportAttempts } from "./export-attempts.js";
+import { closeExportAttempts, limitExportAttempts } from "./export-attempts.js";
 import otel from "./otel-bindings.cjs";
 import { ProtobufLogsSerializer, ProtobufTraceSerializer } from "./otlp-serializers.js";
+import { routeTo } from "./network-route.js";
 
-const { createOtlpHttpExportDelegate, httpAgentFactoryFromOptions } = otel.nodeHttp;
+const { createOtlpHttpExportDelegate } = otel.nodeHttp;
 
 /**
  * The exporter self-metrics arguments `createOtlpHttpExportDelegate` takes from 0.221 on; 0.220
@@ -79,9 +80,10 @@ export interface DebugLogger {
  * can still succeed.
  */
 function httpConfiguration(target: StructTarget, signal: StructSignal, connections: ExportConnections) {
-  const agentFor = httpAgentFactoryFromOptions({ keepAlive: true });
+  const destination = new URL(`${target.endpoint}/v1/${signal}`);
+  const agentFor = routeTo(destination);
   return {
-    url: new URL(`${target.endpoint}/v1/${signal}`).href,
+    url: destination.href,
     headers: async () => ({
       "Content-Type": "application/x-protobuf",
       "x-struct-ingest-key": target.ingestKey,
@@ -488,6 +490,35 @@ export function limitConcurrentExports(
     },
   };
   Object.defineProperty(exporter, EXPORT_QUEUE, { value: queue });
+}
+
+/**
+ * Makes `exporter.export` refuse every batch once the returned function runs, and stops every
+ * later attempt beneath the exporter's retries (`closeExportAttempts`), so work a timed-out
+ * shutdown left behind never sends after the app's shutdown has finished; batches still waiting
+ * for an export slot (`limitConcurrentExports`) fail at once, and the exporter's own connections
+ * are destroyed (`ExportConnections`). The exporter is Struct's own object.
+ */
+export function closeableExports(exporter: {
+  export(items: never, resultCallback: (result: { code: number; error?: Error }) => void): void;
+}): () => void {
+  const send = exporter.export.bind(exporter);
+  let closed = false;
+  exporter.export = (items, resultCallback) => {
+    if (closed) {
+      resultCallback(failed("Struct's exporter is shut down"));
+      return;
+    }
+    send(items, resultCallback);
+  };
+  return () => {
+    closed = true;
+    const own = exporter as { [EXPORT_QUEUE]?: ExportQueue; [EXPORT_CONNECTIONS]?: ExportConnections };
+    own[EXPORT_QUEUE]?.failWaiting();
+    closeExportAttempts(exporter);
+    // A response that never ends would otherwise hold a socket, and the process, open.
+    own[EXPORT_CONNECTIONS]?.close();
+  };
 }
 
 /** Resource identity overrides applied only on Struct's exported copy of telemetry. */

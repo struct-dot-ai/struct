@@ -5,6 +5,8 @@
  * codec.
  */
 import { spawn } from 'node:child_process';
+import { createServer, request } from 'node:http';
+import type { AddressInfo } from 'node:net';
 
 import { context, trace, TraceFlags } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
@@ -998,6 +1000,67 @@ describe('Observations runtime', () => {
     api.failWith(null);
     await runtime.pollNow();
     expect(await step('recovered', () => undefined)).toBe(1);
+  });
+
+  it('expires and refreshes through the same proxy without replaying calls made while stale', async () => {
+    serve(['obs_run_return']);
+    let offline = false;
+    let refused = 0;
+    const proxy = createServer((req, res) => {
+      if (offline) {
+        refused++;
+        req.socket.destroy();
+        return;
+      }
+      const url = new URL(req.url!);
+      if (url.origin !== api.url) return res.writeHead(400).end();
+      const upstream = request(url, { method: req.method, headers: req.headers }, (response) => {
+        res.writeHead(response.statusCode!, response.headers);
+        response.pipe(res);
+      });
+      upstream.on('error', () => res.destroy());
+      req.pipe(upstream);
+    });
+    await new Promise<void>((ready) => proxy.listen(0, '127.0.0.1', ready));
+    try {
+      const time = manualClocks();
+      const { runtime, health } = await start({
+        clocks: time.clocks,
+        env: { HTTP_PROXY: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}` },
+      });
+      const { Planner } = loadPlanner();
+      const planner = new Planner('a');
+      await runtime.pollNow();
+      planner.run(1, {});
+      expect((await delivered()).map((event) => event.fields['planner.total'])).toEqual([{ int: '2' }]);
+
+      const before = api.requests.length;
+      offline = true;
+      planner.run(2, {});
+      await runtime.forceFlush();
+      await runtime.pollNow();
+      time.monotonic += 10_001;
+      planner.run(3, {});
+      await runtime.forceFlush();
+      expect(runtime.capturingNow).toBe(false);
+      expect(refused).toBeGreaterThanOrEqual(2);
+      expect(api.requests).toHaveLength(before);
+
+      offline = false;
+      await runtime.pollNow();
+      expect(runtime.capturingNow).toBe(true);
+      planner.run(4, {});
+      expect((await delivered()).map((event) => event.fields['planner.total'])).toEqual([{ int: '4' }, { int: '8' }]);
+      const status = api.requests.slice(before).find((r) => r.path.endsWith('/config'))?.headers['x-struct-delivery'];
+      expect(status).toContain('failure=transport_error');
+      expect(health.records.filter((r) => r.key === 'configuration').map((r) => r.reason)).toEqual([
+        'configuration_unavailable',
+        'recovered',
+      ]);
+    } finally {
+      proxy.closeAllConnections();
+      proxy.close();
+    }
   });
 
   it('honors the off switches and a remote stop', async () => {
