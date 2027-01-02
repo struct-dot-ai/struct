@@ -566,4 +566,133 @@ describe('App', () => {
       document: starterSpans({ last: '1h' }),
     });
   });
+
+  it('keeps recent queries across a reload, for the person who ran them only', async () => {
+    const spans = { ...starterSpans({ last: '5m' }), kind: 'query' as const };
+    const filter = "status = 'error'";
+    const linked = { ...spans, queries: [{ ...spans.queries[0], filter }] };
+    window.history.replaceState(null, '', exploreHref(linked));
+    const sent = stubServer(
+      accountServer(
+        (request, email) => (readsSpans(request) ? spansFor('GET /cart') : reads(request, email)),
+        { people: PEOPLE }
+      ).handler
+    );
+    const filtered = () => sent.filter(({ body }) => JSON.stringify(body)?.includes(filter));
+    const openRecent = async () => {
+      expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /^(Recent|Saved)$/ }));
+      return within(await screen.findByRole('dialog', { name: /^(Recent|Saved) queries$/ }));
+    };
+    const page = render(<App />);
+    await signInAs(RILEY);
+    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    page.unmount();
+
+    window.history.replaceState(null, '', '/explore/spans');
+    const reloaded = render(<App />);
+    const recent = await openRecent();
+    const before = filtered().length;
+    fireEvent.click(recent.getByRole('button', { name: /status = 'error'/ }));
+    await waitFor(() => expect(filtered().length).toBeGreaterThan(before));
+
+    await signOutFromMenu();
+    reloaded.unmount();
+    window.history.replaceState(null, '', '/explore/spans');
+    render(<App />);
+    await signInAs(SAM);
+    const theirs = await openRecent();
+    expect(theirs.getByRole('button', { name: /^All services/ })).toBeInTheDocument();
+    expect(theirs.queryByText(/status = 'error'/)).not.toBeInTheDocument();
+  });
+
+  describe('recent queries a browser refuses to keep', () => {
+    const [EARLIER, FIRST, SECOND, THIRD] = ['earlier', 'first', 'second', 'third'].map(
+      (name) => `span.name = '${name}'`
+    );
+    const spans = { ...starterSpans({ last: '5m' }), kind: 'query' as const };
+    const openSpans = async () => {
+      const sent = stubServer(
+        accountServer((request, email) =>
+          readsSpans(request) ? spansFor('GET /cart') : reads(request, email)
+        ).handler
+      );
+      const linked = { ...spans, queries: [{ ...spans.queries[0], filter: FIRST }] };
+      window.history.replaceState(null, '', exploreHref(linked));
+      const page = render(<App />);
+      await signInAs();
+      expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+      return { page, sent };
+    };
+    const run = async (sent: SentRequest[], filter: string) => {
+      const matching = () =>
+        sent.filter((each) => readsSpans(each) && JSON.stringify(each.body).includes(filter));
+      fireEvent.change(screen.getByRole('textbox', { name: 'Filter' }), {
+        target: { value: filter },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /^Run query/ }));
+      await waitFor(() => expect(matching()).not.toHaveLength(0));
+      expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    };
+    const listed = async () => {
+      const button = screen.getByRole('button', { name: /^(Recent|Saved)$/ });
+      fireEvent.click(button);
+      const menu = await screen.findByRole('dialog', { name: /^(Recent|Saved) queries$/ });
+      const filters = Array.from(
+        menu.textContent.matchAll(/span\.name = '\w+'/g),
+        ([filter]) => filter
+      );
+      fireEvent.click(button);
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      return filters;
+    };
+    const denied = () => {
+      throw new DOMException('Access is denied for this document.', 'SecurityError');
+    };
+
+    it('lists this page’s runs until it closes when the browser blocks its storage', async () => {
+      const storage = vi.spyOn(window, 'localStorage', 'get').mockImplementation(denied);
+      try {
+        const { page, sent } = await openSpans();
+        await run(sent, SECOND);
+        expect(await listed()).toEqual([SECOND, FIRST]);
+        expect(storage).toHaveBeenCalled();
+        page.unmount();
+        window.history.replaceState(null, '', '/explore/spans');
+        render(<App />);
+        expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+        expect(await listed()).toEqual([]);
+      } finally {
+        storage.mockRestore();
+      }
+    });
+
+    it('keeps what was stored when writes are refused, and stores the refused runs with the next one', async () => {
+      const kept = {
+        ...spans,
+        range: undefined,
+        queries: [{ ...spans.queries[0], filter: EARLIER }],
+      };
+      const key = `struct:explore-recent-runs:local:${ME.user.id}`;
+      localStorage.setItem(key, JSON.stringify([{ tab: 'traces', document: kept, at: 1 }]));
+      const before = localStorage.getItem(key);
+      const write = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+        throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      });
+      const { page, sent } = await openSpans();
+      try {
+        await run(sent, SECOND);
+        expect(await listed()).toEqual([SECOND, FIRST, EARLIER]);
+        expect(localStorage.getItem(key)).toBe(before);
+      } finally {
+        write.mockRestore();
+      }
+      await run(sent, THIRD);
+      page.unmount();
+      window.history.replaceState(null, '', '/explore/spans');
+      render(<App />);
+      expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+      expect(await listed()).toEqual([THIRD, SECOND, FIRST, EARLIER]);
+    });
+  });
 });
