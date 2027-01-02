@@ -50,6 +50,7 @@ fn kind(sql: &str) -> Kind {
         "rollup_overflow",
         "rollup_refreshes",
         "rollup_dimension_changes",
+        "ingested_at_cutovers",
     ]
     .iter()
     .any(|table| sql.contains(table))
@@ -449,7 +450,7 @@ async fn request_log_distinguishes_failed_plans_from_a_runner_dropped_at_the_rou
                 && log.contains("rollup_catalog_result=\"available\""),
             "{log}"
         );
-        assert_eq!(tries(&state)[&Kind::Catalog], [1, 1, 1]);
+        assert_eq!(tries(&state)[&Kind::Catalog], [1, 1, 1, 1]);
         assert_eq!(tries(&state)[&Kind::Data], [1]);
         assert!(!log.contains("rollup_miss_reason"), "{log}");
         match fault {
@@ -530,7 +531,7 @@ async fn a_busy_recheck_preserves_the_rollup_boundary_and_the_raw_tail() {
         tokio::time::resume();
     }
     assert_eq!(plans[0], plans[1]);
-    assert_eq!(tries(&state)[&Kind::Catalog], [1, 1, 2]);
+    assert_eq!(tries(&state)[&Kind::Catalog], [1, 1, 1, 2]);
 }
 
 #[tokio::test]

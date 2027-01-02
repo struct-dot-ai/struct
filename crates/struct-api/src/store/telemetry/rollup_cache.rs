@@ -14,7 +14,10 @@ use std::time::Duration;
 use futures_util::future::{BoxFuture, FutureExt, WeakShared};
 use struct_ql::errors::Refusal;
 use struct_ql::limits::{budget_stop, deadline_settings, BudgetLimit, ReadBudget};
-use struct_ql::rollups::{catalog_from_rows, catalog_reads_in, RollupSpec};
+use struct_ql::rollups::{
+    catalog_from_rows_with_cutovers, catalog_reads_in, cutovers_read_in, is_missing_table_error,
+    RollupSpec,
+};
 use struct_ql::{ReadRequest, Row};
 use tokio::time::Instant;
 
@@ -41,8 +44,8 @@ struct Catalog {
     recheck: Instant,
     specs: Vec<RollupSpec>,
     result: &'static str,
-    /// The two small views that can precede a refusal: capped dimensions and coverage ends.
-    /// A changed or reordered prefix disqualifies reuse until all three reads succeed.
+    /// The required catalog views that can precede a refusal: capped dimensions, refreshes and
+    /// dimension changes. A changed or reordered prefix disqualifies reuse until all reads succeed.
     prefix: Vec<Vec<Row>>,
 }
 
@@ -168,20 +171,24 @@ impl RollupCache {
     }
 }
 
-/// The three reads, each with its own limits; for a dashboard viewer's read, `within` its budget and
-/// the end of its call: each then carries the budget's limits, its rows too (a statement read for no
-/// one query keeps them, `ReadBudget.query_settings`), its time cut to what is left of the call, and
-/// is bounded by that end (`ReadBudget.reader`); one with less than a second left isn't sent. A read
-/// the budget's time or rows stopped, or the call's end, is `Err`, as is a failure whose code can't
-/// be read. None for a capacity refusal without reusable coverage. Never negative-cache that refusal.
+/// The three required reads plus optional `ingested_at_cutovers`, each with its own limits; for a
+/// dashboard viewer's read, `within` its budget and the end of its call: each then carries the
+/// budget's limits, its rows too (a statement read for no one query keeps them,
+/// `ReadBudget.query_settings`), its time cut to what is left of the call, and is bounded by that
+/// end (`ReadBudget.reader`); one with less than a second left isn't sent. A read the budget's
+/// time or rows stopped, or the call's end, is `Err`, as is a failure whose code can't be read.
+/// None for a capacity refusal without reusable coverage. Never negative-cache that refusal.
 async fn read(
     reader: &dyn TelemetryReader,
     previous: Option<Catalog>,
     within: Option<(&ReadBudget, Instant)>,
 ) -> Result<Option<Catalog>, CatalogStop> {
     let started = Instant::now();
+    let mut reads = catalog_reads_in(reader.scope());
+    let cutovers_index = reads.len();
+    reads.push(cutovers_read_in(reader.scope()));
     let mut answers = Vec::new();
-    for (sql, settings) in catalog_reads_in(reader.scope()) {
+    for (index, (sql, settings)) in reads.into_iter().enumerate() {
         let settings = match within {
             None => settings,
             Some((budget, deadline)) => {
@@ -233,16 +240,21 @@ async fn read(
                 tracing::warn!(error = %failure.logged, "the rollup catalog could not be read; queries read raw rows");
                 return Ok(None);
             }
+            Err(failure) if index == cutovers_index && is_missing_table_error(&failure.error) => {
+                tracing::info!("ingested_at_cutovers is absent; late-row probe is off");
+                answers.push(Vec::new());
+            }
             Err(failure) => {
                 tracing::warn!(error = %failure.logged, "the rollup catalog could not be read; queries read raw rows");
                 return Ok(Some(Catalog::empty("read_error")));
             }
         }
     }
-    let catalog = match catalog_from_rows(&answers[0], &answers[1], &answers[2]) {
+    let built = catalog_from_rows_with_cutovers(&answers[0], &answers[1], &answers[2], &answers[3]);
+    let catalog = match built {
         Ok(specs) if specs.is_empty() => Catalog::empty("empty"),
         Ok(specs) => {
-            answers.truncate(2);
+            answers.truncate(cutovers_index);
             Catalog {
                 started,
                 recheck: started + RECHECK,

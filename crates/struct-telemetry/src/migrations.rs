@@ -39,6 +39,10 @@ const FILES: &[(&str, &str)] = &[
         "0045_log_count_join_order.sql",
         include_str!("../migrations/0045_log_count_join_order.sql"),
     ),
+    (
+        "0046_traces_ingested_at.sql",
+        include_str!("../migrations/0046_traces_ingested_at.sql"),
+    ),
 ];
 
 /// One migration file.

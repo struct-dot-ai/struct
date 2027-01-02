@@ -12,7 +12,7 @@
 //! (the caller passes the cache's fresh entries in and stores what was looked up) and
 //! `capture_plans`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::compile::backend::{
@@ -43,10 +43,15 @@ use crate::parse::semijoin_targets;
 use crate::parser::{call, Parser};
 use crate::pyfmt::{float_repr, split_whitespace, str_repr, strip};
 use crate::results::{QueryAsk, QueryReply};
-use crate::rollups::route_query;
+use crate::rollups::{
+    late_arrivals_read, parse_late_arrivals, route_query_with_arrivals, RollupSpec,
+};
 use crate::sansio::{Io, ReadError, ReadOutcome, ReadRequest, ReadSummary};
 use crate::scope::ReadScope;
+use crate::time::Timestamp;
 use crate::value::{ParamValue, Row, RowValue, SettingValue};
+
+type LateProbeKey = (Signal, i64, i64, bool, bool, i64);
 
 /// `runner.RAW_REASON`.
 pub const RAW_REASON: &str = "rollup routing is off";
@@ -343,6 +348,10 @@ pub struct Runner {
     /// Only scalar and table query documents try a checked delta sum. Monitor
     /// reads keep the statements their save-time estimates account for.
     pub(crate) try_delta_sums: bool,
+    /// Probe for late-arriving rows before reading rollups; off for save-time estimates.
+    pub(crate) probe_late_rows: bool,
+    /// Cached late-arrival probes for this runner, keyed by `(signal, span, max_grain_seconds)`.
+    probed_late_arrivals: HashMap<LateProbeKey, Result<BTreeMap<Timestamp, Timestamp>, String>>,
 }
 
 impl Runner {
@@ -388,6 +397,8 @@ impl Runner {
             budget: None,
             signal: None,
             try_delta_sums: false,
+            probe_late_rows: true,
+            probed_late_arrivals: HashMap::new(),
         }
     }
 
@@ -777,11 +788,59 @@ impl Runner {
         })
     }
 
+    /// Probe for minutes in `span` with late-arriving rows for `signal`, cached per
+    /// `(signal, span, max_grain_seconds)` across queries of one runner.
+    async fn probe_late_arrivals(
+        &mut self,
+        signal: Signal,
+        span: Span,
+        catalog: &[RollupSpec],
+        max_grain_seconds: i64,
+    ) -> Result<Result<BTreeMap<Timestamp, Timestamp>, String>, Fail> {
+        let key: LateProbeKey = (
+            signal,
+            span.start.unix_micros(),
+            span.end.unix_micros(),
+            span.lo_inc,
+            span.hi_inc,
+            max_grain_seconds,
+        );
+        if let Some(cached) = self.probed_late_arrivals.get(&key) {
+            return Ok(cached.clone());
+        }
+        let has_observations = self
+            .observations
+            .as_ref()
+            .is_some_and(|obs| !obs.of(signal).is_empty());
+        let outcome =
+            match late_arrivals_read(signal, span, catalog, max_grain_seconds, has_observations) {
+                None => Ok(BTreeMap::new()),
+                Some(request) => {
+                    // A probe belongs to no planned read, while still running under the signal's limits.
+                    self.reading = None;
+                    let prev_signal = self.signal.replace(signal);
+                    let answer = self
+                        .execute_or_cause(request.sql, request.parameters, &request.settings)
+                        .await;
+                    self.signal = prev_signal;
+                    match answer? {
+                        Ok(rows) => parse_late_arrivals(&rows).map_err(|e| {
+                            format!("late-row probe returned unreadable rows: {}", e.text())
+                        }),
+                        Err(cause) => Err(format!("late-row probe failed ({})", cause.type_name)),
+                    }
+                }
+            };
+        self.probed_late_arrivals.insert(key, outcome.clone());
+        Ok(outcome)
+    }
+
     /// `Runner.plan`: the query's plan and segments for this check (the first plan is recorded).
     /// Without rollup routing, the whole span from raw rows (`raw_planner`). With it, the rollup
-    /// planner's route; a route whose segments don't tile the span, name a source without a backend,
-    /// or split a query whose aggregations don't merge falls back to raw rows, with the reason.
-    fn plan(
+    /// planner's route (probing for late-arriving rows when bounds are present); a failed probe,
+    /// or a route whose segments don't tile the span, name a source without a backend, or split a
+    /// query whose aggregations don't merge falls back to raw rows, with the reason.
+    async fn plan(
         &mut self,
         query: &Query,
         span: Span,
@@ -796,24 +855,62 @@ impl Runner {
             estimated_rows: None,
             reason: Some(reason),
         };
-        let (mut plan, mut segments) = match &self.routing {
+        let routing = self.routing.clone();
+        let (mut plan, mut segments) = match routing {
             None => (raw_plan(RAW_REASON.to_string()), Vec::new()),
             Some(routing) => {
                 let parser = self.parser.clone();
-                match route_query(
+                let words = self.scope.words.clone();
+                let initial = route_query_with_arrivals(
                     query,
                     span,
                     Some(&routing.catalog),
                     routing.now,
                     step,
                     &*parser,
-                    &self.scope.words,
-                ) {
+                    &words,
+                    None,
+                );
+                let route = match initial {
+                    Ok(route) if route.source != RAW && self.probe_late_rows => {
+                        let max_grain = routing
+                            .catalog
+                            .iter()
+                            .filter(|s| s.signal == query.signal && route.rollups.contains(&s.name))
+                            .map(|s| s.grain_seconds)
+                            .max()
+                            .unwrap_or(60);
+                        match self
+                            .probe_late_arrivals(query.signal, span, &routing.catalog, max_grain)
+                            .await?
+                        {
+                            Ok(arrivals) if arrivals.is_empty() => Ok(route),
+                            Ok(arrivals) => route_query_with_arrivals(
+                                query,
+                                span,
+                                Some(&routing.catalog),
+                                routing.now,
+                                step,
+                                &*parser,
+                                &words,
+                                Some(&arrivals),
+                            ),
+                            Err(why) => Err(Fail::Condition(ConditionError::new(why, ""))),
+                        }
+                    }
+                    other => other,
+                };
+                match route {
                     Ok(route) if route.source == RAW => (route.plan(), Vec::new()),
                     Ok(route) => (route.plan(), route.segments),
                     // The planner only picks a faster source: raw rows are always right.
-                    Err(Fail::Condition(_)) => {
-                        let failed = raw_plan("the planner failed (ConditionError)".into());
+                    Err(Fail::Condition(e)) => {
+                        let detail = if e.message.starts_with("late-row probe") {
+                            e.message.clone()
+                        } else {
+                            "ConditionError".to_string()
+                        };
+                        let failed = raw_plan(format!("the planner failed ({detail})"));
                         self.plans.setdefault(query.name.clone(), failed.clone());
                         self.capture(PlannedRead {
                             query: query.name.clone(),
@@ -884,14 +981,14 @@ impl Runner {
     }
 
     /// `Runner.compile`: plan `query` over `span` and compile it for the planned source.
-    pub(crate) fn compile(
+    pub(crate) async fn compile(
         &mut self,
         query: &Query,
         span: Span,
         step: Option<i64>,
         per_series: bool,
     ) -> Result<CompiledQuery, Fail> {
-        let (plan, segments) = self.plan(query, span, step)?;
+        let (plan, segments) = self.plan(query, span, step).await?;
         self.with_full_request(query, span, step, per_series, &segments, None, |request| {
             compile_query(request, &plan.source)
         })
@@ -1094,7 +1191,7 @@ impl Runner {
         span: Span,
         top: Option<&TopGroups>,
     ) -> Result<Operand, Fail> {
-        let (plan, segments) = self.plan(query, span, None)?;
+        let (plan, segments) = self.plan(query, span, None).await?;
         let (compiled, delta) =
             self.with_full_request(query, span, None, false, &segments, top, |request| {
                 if self.try_delta_sums

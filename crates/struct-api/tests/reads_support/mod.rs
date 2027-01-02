@@ -776,9 +776,9 @@ pub async fn four_checks_at_a_time_and_the_first_failure_stops_the_rest(env: &En
         }
         started.push(env.reader.started() - before);
     }
-    // The first request also reads the rollup catalog (three reads), which is kept a minute.
+    // The first request also reads the rollup catalog (four reads), which is kept a minute.
     println!("reads started per request: {started:?}");
-    assert_eq!(started[0], started[1] + 3);
+    assert_eq!(started[0], started[1] + 4);
     assert!(started[1..].windows(2).all(|pair| pair[0] == pair[1]));
 }
 

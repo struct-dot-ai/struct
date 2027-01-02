@@ -225,6 +225,8 @@ async fn statements(
         parser.clone(),
     );
     runner.routing = options.rollups.clone();
+    // Save-time estimates judge the window without temporary late-row fallback segments.
+    runner.probe_late_rows = false;
     if observations.is_some() {
         runner.set_observations(observations);
     }
@@ -259,7 +261,7 @@ async fn statements(
         let Some(span) = spans.get(&q.name).copied() else {
             continue;
         };
-        let compiled = match runner.compile(q, span, None, false) {
+        let compiled = match runner.compile(q, span, None, false).await {
             Ok(compiled) => compiled,
             Err(Fail::Condition(_)) => continue,
             Err(Fail::QueryFailed(text)) => {

@@ -39,7 +39,10 @@ use struct_ql::json::Json;
 use struct_ql::results::{
     QueryAnswer, QueryAsk, QueryEnd, QueryOptions, QueryReply, QueryRun, QueryStep,
 };
-use struct_ql::rollups::{catalog_from_rows, catalog_reads_in, Routing};
+use struct_ql::rollups::{
+    catalog_from_rows_with_cutovers, catalog_reads_in, cutovers_read_in, is_missing_table_error,
+    Routing,
+};
 use struct_ql::scope::ReadScope;
 use struct_ql::validate::{validate_condition, Document};
 use struct_ql::{Parser, ReadOutcome, ReadRequest, Row, Timestamp};
@@ -515,9 +518,12 @@ impl BandTrainer {
         now: Timestamp,
         stop: &Event,
     ) -> Result<Option<Routing>, StepError> {
-        let mut answers: Vec<Vec<Row>> = Vec::with_capacity(3);
+        let mut answers: Vec<Vec<Row>> = Vec::with_capacity(4);
         let budget = CheckBudget::start(self.config.catalog_read_budget_seconds);
-        for (sql, settings) in catalog_reads_in(scope) {
+        let mut reads = catalog_reads_in(scope);
+        let cutovers_index = reads.len();
+        reads.push(cutovers_read_in(scope));
+        for (index, (sql, settings)) in reads.into_iter().enumerate() {
             let request = ReadRequest {
                 sql,
                 parameters: Vec::new(),
@@ -526,6 +532,11 @@ impl BandTrainer {
             let outcome = self.read_or_stop(&request, &budget, stop).await?;
             match outcome {
                 ReadOutcome::Rows(rows) => answers.push(rows),
+                ReadOutcome::Failed(error)
+                    if index == cutovers_index && is_missing_table_error(&error) =>
+                {
+                    answers.push(Vec::new());
+                }
                 ReadOutcome::Failed(error) => {
                     tracing::warn!(
                         error = %error.message,
@@ -535,10 +546,10 @@ impl BandTrainer {
                 }
             }
         }
-        let [overflow, refreshes, changes] = answers.as_slice() else {
+        let [overflow, refreshes, changes, cutovers] = answers.as_slice() else {
             return Ok(None);
         };
-        match catalog_from_rows(overflow, refreshes, changes) {
+        match catalog_from_rows_with_cutovers(overflow, refreshes, changes, cutovers) {
             Ok(catalog) => Ok(Some(Routing { catalog, now })),
             Err(error) => {
                 tracing::warn!(
@@ -1008,7 +1019,7 @@ mod tests {
     /// members; the busiest-groups count answers one group, the series 30 hours of points.
     fn named_set_clickhouse(now: Timestamp, group: Option<&'static str>) -> Arc<FakeClickHouse> {
         FakeClickHouse::new(move |request| {
-            if request.sql.contains("rollup_") {
+            if request.sql.contains("rollup_") || request.sql.contains("ingested_at_cutovers") {
                 return ReadOutcome::Rows(Vec::new());
             }
             assert!(
@@ -1092,10 +1103,9 @@ mod tests {
             let error = reports[0].error.clone().unwrap_or_default();
             assert!(error.contains(set), "{set}: {error}");
             assert!(
-                clickhouse
-                    .requests()
-                    .iter()
-                    .all(|request| request.sql.contains("rollup_")),
+                clickhouse.requests().iter().all(|request| {
+                    request.sql.contains("rollup_") || request.sql.contains("ingested_at_cutovers")
+                }),
                 "{set}: no read of the data"
             );
             assert!(store.state.lock().unwrap().replace_calls.is_empty());

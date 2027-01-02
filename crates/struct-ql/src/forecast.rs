@@ -629,7 +629,7 @@ async fn read(
         labels: OMap::new(),
     };
     if q.signal == Signal::Metrics {
-        let compiled = runner.compile(q, span, Some(step), true)?;
+        let compiled = runner.compile(q, span, Some(step), true).await?;
         let rows = runner.execute_compiled(compiled).await?;
         read.func = q
             .metric

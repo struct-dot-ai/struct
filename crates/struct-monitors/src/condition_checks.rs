@@ -131,9 +131,12 @@ pub async fn condition_catalog<R: Reader, H: Host, G: Signals>(
     if let Some(cached) = caches.rollup_catalog(owner_str, now) {
         return Ok(cached);
     }
-    let mut answers: Vec<Vec<struct_ql::Row>> = Vec::with_capacity(3);
+    let mut answers: Vec<Vec<struct_ql::Row>> = Vec::with_capacity(4);
     let scope = read_scope(host, owner_str);
-    for (sql, settings) in struct_ql::rollups::catalog_reads_in(&scope) {
+    let mut reads = struct_ql::rollups::catalog_reads_in(&scope);
+    let cutovers_index = reads.len();
+    reads.push(struct_ql::rollups::cutovers_read_in(&scope));
+    for (index, (sql, settings)) in reads.into_iter().enumerate() {
         let request = ReadRequest {
             sql,
             parameters: Vec::new(),
@@ -156,6 +159,15 @@ pub async fn condition_catalog<R: Reader, H: Host, G: Signals>(
                     );
                     return Ok(Arc::new(Vec::new()));
                 }
+                if index == cutovers_index
+                    && struct_ql::rollups::is_missing_table_error(&struct_ql::ReadError {
+                        message: failure.message.clone(),
+                        type_name: failure.type_name.clone(),
+                    })
+                {
+                    answers.push(Vec::new());
+                    continue;
+                }
                 signals.log_exception(
                     Level::Warning,
                     &format!(
@@ -171,12 +183,14 @@ pub async fn condition_catalog<R: Reader, H: Host, G: Signals>(
             }
         }
     }
-    let (overflow, refreshes, changes) = match answers.as_slice() {
-        [a, b, c] => (a, b, c),
-        _ => return Err("the rollup catalog's three reads didn't all answer".into()),
+    let (overflow, refreshes, changes, cutovers) = match answers.as_slice() {
+        [a, b, c, d] => (a, b, c, d),
+        _ => return Err("the rollup catalog's reads didn't all answer".into()),
     };
-    let catalog = struct_ql::rollups::catalog_from_rows(overflow, refreshes, changes)
-        .map_err(|e| e.text().to_string())?;
+    let catalog = struct_ql::rollups::catalog_from_rows_with_cutovers(
+        overflow, refreshes, changes, cutovers,
+    )
+    .map_err(|e| e.text().to_string())?;
     let catalog: RollupCatalog = Arc::new(catalog);
     caches.put_rollup_catalog(owner_str, Arc::clone(&catalog), now);
     Ok(catalog)

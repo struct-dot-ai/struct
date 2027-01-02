@@ -177,7 +177,7 @@ pub async fn query_buckets_ranked(
     if is_histogram(runner, q)? {
         return histogram_buckets(runner, q, span, step).await;
     }
-    let mut compiled = runner.compile(q, span, Some(step), false)?;
+    let mut compiled = runner.compile(q, span, Some(step), false).await?;
     if compiled.shape != RowShape::Value {
         return Err(Refusal::invalid(format!(
             "a bucketed read of {} has shape {}",
@@ -266,7 +266,7 @@ async fn histogram_buckets(
     if bucket_count(&span, step).ok_or_else(|| unbucketed(step))? == 0 {
         return Ok((out, labels, None)); // an empty span has no bucket to read
     }
-    let compiled = runner.compile(q, span, Some(step), false)?;
+    let compiled = runner.compile(q, span, Some(step), false).await?;
     let (shape, source) = (compiled.shape, compiled.source.clone());
     // `_histogram_pieces`, depth first: the spans left to read, the next one last. A span is read with
     // its own statement, compiled when its turn comes (the whole span's is compiled above).

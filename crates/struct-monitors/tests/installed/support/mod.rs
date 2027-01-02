@@ -240,10 +240,11 @@ impl ScriptedReader {
     }
 }
 
-/// One of the rollup catalog's three reads, in whichever database the scope names.
+/// One of the rollup catalog's reads, in whichever database the scope names.
 pub fn catalog_read(sql: &str) -> bool {
     sql.starts_with("SELECT RollupFamily, Dimension")
         || sql.starts_with("SELECT view, covered_until")
+        || sql.starts_with("SELECT RawTable, Since")
 }
 
 fn f(v: Option<f64>) -> RowValue {

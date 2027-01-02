@@ -689,7 +689,8 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             [
                 "0042_observation_tail_fields",
                 "0043_minute_timestamp_bounds",
-                "0045_log_count_join_order"
+                "0045_log_count_join_order",
+                "0046_traces_ingested_at"
             ]
         );
         // The schema through 0041, recorded as the runner records it.
@@ -778,7 +779,8 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             [
                 "0042_observation_tail_fields",
                 "0043_minute_timestamp_bounds",
-                "0045_log_count_join_order"
+                "0045_log_count_join_order",
+                "0046_traces_ingested_at"
             ]
         );
         assert_eq!(old_shop(&database).await, read_before, "stopped: {stopped}");

@@ -150,11 +150,15 @@ fn a_check_reads_in_the_scope_its_host_is_bound_to() {
     let metrics = bound_to("metrics");
     let other = bound_to("struct");
     for (sent, database) in [(&metrics, "metrics"), (&other, "struct")] {
-        assert_eq!(sent.iter().filter(|(sql, _)| catalog_read(sql)).count(), 3);
+        assert_eq!(sent.iter().filter(|(sql, _)| catalog_read(sql)).count(), 4);
         for (sql, carried) in sent {
             assert!(!carried, "{sql}");
             if catalog_read(sql) {
-                assert!(sql.contains(&format!(" FROM {database}.rollup_")), "{sql}");
+                assert!(
+                    sql.contains(&format!(" FROM {database}.rollup_"))
+                        || sql.contains(&format!(" FROM {database}.ingested_at_cutovers")),
+                    "{sql}"
+                );
             }
         }
     }

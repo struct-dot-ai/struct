@@ -132,8 +132,9 @@ impl Reader for Counts {
         let sql = &request.sql;
         let catalog = [
             "SELECT RollupFamily, Dimension FROM metrics.rollup_overflow",
-            "SELECT view, covered_until FROM metrics.rollup_refreshes WHERE covered_until IS NOT NULL",
+            "SELECT view, covered_until, last_success_time FROM metrics.rollup_refreshes",
             "SELECT RollupFamily, Dimension, Since FROM metrics.rollup_dimension_changes",
+            "SELECT RawTable, Since FROM metrics.ingested_at_cutovers",
         ];
         let index = self.queries.fetch_add(1, Ordering::Relaxed);
         let rows = if let Some(expected) = catalog.get(index) {

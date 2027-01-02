@@ -520,7 +520,7 @@ mod tests {
         let out = marked(&telemetry, Signal::Traces, listing, deadline)
             .await
             .unwrap();
-        assert_eq!(reader.reads(), 3);
+        assert_eq!(reader.reads(), 4);
         // The installation's own catalog: the capped dimension isn't marked.
         assert_eq!(
             marked_names(&out),
@@ -533,7 +533,7 @@ mod tests {
             .unwrap();
         assert_eq!(detail["rollup"], json!(true));
         // Kept: the detail read nothing more. Metrics and an error read nothing either.
-        assert_eq!(reader.reads(), 3);
+        assert_eq!(reader.reads(), 4);
         let metrics = object(json!({"signal": "metrics", "metrics": []}));
         assert_eq!(
             marked(&telemetry, Signal::Metrics, metrics.clone(), deadline)
