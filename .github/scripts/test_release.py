@@ -149,6 +149,7 @@ class ReleaseTests(unittest.TestCase):
             "sdk-rehearsal.yml": {"sdk"},
             "native-wheels.yml": {"native"},
             "release.yml": set(),
+            "python-newest-packages.yml": set(),
             "ci.yml": ci_scope.ALL,
             "unknown.yml": ci_scope.ALL,
         }

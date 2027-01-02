@@ -44,7 +44,9 @@ store, license, native, SDK rehearsal or SDK integration workflow run the
 corresponding suite. No suite runs the release workflow, so a change to it, to a
 `.github/scripts/test_release*.py` module or to `release_environments.sh` runs only
 the scope checks. Rehearse a release workflow change with a manual **Release**
-dispatch, which builds and verifies a candidate without publishing.
+dispatch, which builds and verifies a candidate without publishing. The daily
+[Python packages workflow](workflows/python-newest-packages.yml) runs itself on a PR
+that changes it or its script.
 
 Mixed changes combine their checks. Changes to the CI dispatcher, its selection
 logic or an unknown workflow run all suites. If the merge diff cannot be

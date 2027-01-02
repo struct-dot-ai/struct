@@ -13,6 +13,7 @@ HTTP mocked at the httpx transport (no network, no keys).
 
 from __future__ import annotations
 
+import inspect
 import json
 import uuid
 from typing import Any, Iterator
@@ -31,6 +32,9 @@ import struct_sdk.anthropic as struct_anthropic
 import struct_sdk.openai as struct_openai
 import struct_sdk.pydantic_ai as struct_pai
 from struct_sdk.core import ContentCaptureMode, StructSDK, _patched_integrations
+
+# anthropic builds its clients on httpx, and newer releases on httpx2.
+anthropic_httpx: Any = getattr(anthropic._base_client, "httpx2", httpx)
 
 OPERATION_DETAILS = "gen_ai.client.inference.operation.details"
 CONTENT_KEYS = (
@@ -90,9 +94,11 @@ def _restore() -> None:
 
 
 @pytest.fixture(autouse=True)
-def _clean_patches() -> Iterator[None]:
+def _clean_patches(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     from pydantic_ai import Agent
 
+    # These tests follow Struct's own span of a call. From 1.14.0 anthropic makes one as well.
+    monkeypatch.setenv("ANTHROPIC_OPEN_TELEMETRY", "false")
     _restore()
     Agent.instrument_all(False)
     yield
@@ -206,12 +212,12 @@ def _anthropic_message(**overrides: Any) -> dict[str, Any]:
 
 
 def _anthropic_client(status: int = 200, body: dict[str, Any] | None = None) -> anthropic.Anthropic:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: anthropic_httpx.Request) -> anthropic_httpx.Response:
         if status >= 400:
-            return httpx.Response(status, json={"type": "error", "error": {"type": "api_error", "message": "boom"}})
-        return httpx.Response(200, json=body or _anthropic_message())
+            return anthropic_httpx.Response(status, json={"type": "error", "error": {"type": "api_error", "message": "boom"}})
+        return anthropic_httpx.Response(200, json=body or _anthropic_message())
 
-    return anthropic.Anthropic(api_key="test", max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    return anthropic.Anthropic(api_key="test", max_retries=0, http_client=anthropic_httpx.Client(transport=anthropic_httpx.MockTransport(handler)))
 
 
 def _sse(name: str, data: dict[str, Any]) -> bytes:
@@ -233,9 +239,9 @@ def _anthropic_stream_client() -> anthropic.Anthropic:
                                "usage": {"output_tokens": 7}}),
         _sse("message_stop", {}),
     ]
-    return anthropic.Anthropic(api_key="test", max_retries=0, http_client=httpx.Client(
-        transport=httpx.MockTransport(
-            lambda r: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"".join(events)))))
+    return anthropic.Anthropic(api_key="test", max_retries=0, http_client=anthropic_httpx.Client(
+        transport=anthropic_httpx.MockTransport(
+            lambda r: anthropic_httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"".join(events)))))
 
 
 def _responses_body(output: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -292,11 +298,14 @@ def _respond(client: openai.OpenAI) -> Any:
 
 def test_anthropic_create_writes_one_linked_event_with_structured_content(telemetry: _Telemetry) -> None:
     sdk = _sdk(telemetry)
+    create = _anthropic_client().messages.create
+    # Newer releases take no sampling settings.
+    sampling = {"top_k": 40} if "top_k" in inspect.signature(create).parameters else {}
     with sdk.agent(name="weather", session_id="conv-1"):
-        _anthropic_client().messages.create(
+        create(
+            **sampling,
             model="claude-opus-5-5",
             max_tokens=256,
-            top_k=40,
             stop_sequences=["END"],
             system="Be brief.",
             messages=[{"role": "user", "content": "Weather in Paris?"}],
@@ -305,7 +314,7 @@ def test_anthropic_create_writes_one_linked_event_with_structured_content(teleme
 
     span = telemetry.chat()
     record = telemetry.detail()
-    assert (span.attributes or {})["gen_ai.request.top_k"] == 40
+    assert (span.attributes or {}).get("gen_ai.request.top_k") == sampling.get("top_k")
     assert _plain((span.attributes or {})["gen_ai.request.stop_sequences"]) == ["END"]
     _assert_linked(record, span)
     _assert_copied_from_span(record, span)
@@ -757,8 +766,8 @@ def test_values_otlp_cannot_hold_are_kept_losslessly(telemetry: _Telemetry) -> N
         {"type": "text", "text": "Looking it up."},
         {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"big": 2**64, "odd": "\ud800", "n": None}},
     ], stop_reason="tool_use")).encode()  # ensure_ascii: the surrogate travels escaped, as from a real API
-    client = anthropic.Anthropic(api_key="test", max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(
-        lambda r: httpx.Response(200, headers={"content-type": "application/json"}, content=body))))
+    client = anthropic.Anthropic(api_key="test", max_retries=0, http_client=anthropic_httpx.Client(transport=anthropic_httpx.MockTransport(
+        lambda r: anthropic_httpx.Response(200, headers={"content-type": "application/json"}, content=body))))
     client.messages.create(model="claude-opus-5-5", max_tokens=16, messages=[{"role": "user", "content": "hi"}])
     record = telemetry.detail()
     parts = record.attributes["gen_ai.output.messages"][0]["parts"]
@@ -869,8 +878,8 @@ def test_keys_otlp_cannot_hold_never_merge(telemetry: _Telemetry) -> None:
         {"type": "text", "text": "Looking it up."},
         {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"\ud800": 1, "\\ud800": 2}},
     ], stop_reason="tool_use")).encode()
-    client = anthropic.Anthropic(api_key="test", max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(
-        lambda r: httpx.Response(200, headers={"content-type": "application/json"}, content=body))))
+    client = anthropic.Anthropic(api_key="test", max_retries=0, http_client=anthropic_httpx.Client(transport=anthropic_httpx.MockTransport(
+        lambda r: anthropic_httpx.Response(200, headers={"content-type": "application/json"}, content=body))))
     client.messages.create(model="claude-opus-5-5", max_tokens=16, messages=[{"role": "user", "content": "hi"}])
     record = telemetry.detail()
     parts = record.attributes["gen_ai.output.messages"][0]["parts"]
