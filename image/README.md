@@ -354,7 +354,7 @@ can obtain the applicable sources and any required relinking materials from the
 release location. CI artifacts expire.
 
 The image is Debian 12 (bookworm) with PostgreSQL 16.15, ClickHouse 26.6.8.7 and
-OpenTelemetry Collector Contrib 0.165.0, each taken from its project's official image and pinned
+OpenTelemetry Collector Contrib 0.167.0, each taken from its project's official image and pinned
 by digest in the `Dockerfile`. No Python is in it.
 
 ## Testing

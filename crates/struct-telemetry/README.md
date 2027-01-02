@@ -46,7 +46,7 @@ on the right of the joins in the minute log refresh and its hourly sweep. ClickH
 lookup tables from those catalogs instead of buffering the events. Other queries keep their
 usual join planning.
 
-The raw tables hold the columns the exporter of OpenTelemetry Collector contrib 0.165.0 inserts,
+The raw tables hold the columns the exporter of OpenTelemetry Collector contrib 0.167.0 inserts,
 plus Struct's own: `CaptureCompletion` and `IngestedAt` on spans, `IngestedAt`, `EventName` and
 `CaptureEventId` on logs, and `SeriesHash` on gauge, sum, histogram and exponential histogram
 points. Queries read the views, never the tables.

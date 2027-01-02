@@ -1,4 +1,4 @@
-# The OpenTelemetry Collector (contrib 0.165.0) writing into these tables.
+# The OpenTelemetry Collector (contrib 0.167.0) writing into these tables.
 #
 # The runner creates the tables before the collector starts; the exporter creates nothing
 # (create_schema: false) and names every column it inserts. Set CLICKHOUSE_ENDPOINT

@@ -80,7 +80,7 @@ $DOCKER run -d --name "$NAME-collector" --network "$NAME" --cpuset-cpus "$SERVER
   -e CLICKHOUSE_ENDPOINT="http://$NAME-ch:8123" -e CLICKHOUSE_DATABASE=default \
   -e CLICKHOUSE_USERNAME=default -e CLICKHOUSE_PASSWORD=load \
   -e COLLECTOR_CONFIG="$(cat "$ROOT/crates/struct-telemetry/collector/config.yaml")" \
-  otel/opentelemetry-collector-contrib:0.165.0 --config env:COLLECTOR_CONFIG > /dev/null
+  otel/opentelemetry-collector-contrib:0.167.0 --config env:COLLECTOR_CONFIG > /dev/null
 wait_for curl -fsS "http://127.0.0.1:$(port_of "$NAME-collector" 13133/tcp)/"
 
 STRUCT_COLLECTOR_URL="http://127.0.0.1:$(port_of "$NAME-collector" 4318/tcp)" \

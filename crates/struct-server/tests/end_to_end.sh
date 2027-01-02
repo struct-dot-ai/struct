@@ -173,7 +173,7 @@ local_up() {
     -v "$STRUCT_ROOT/crates/struct-telemetry/collector/config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
     -e CLICKHOUSE_ENDPOINT="http://$PREFIX-ch:8123" -e CLICKHOUSE_DATABASE=default \
     -e CLICKHOUSE_USERNAME=default -e CLICKHOUSE_PASSWORD="$ch_pass" \
-    otel/opentelemetry-collector-contrib:0.165.0 > /dev/null
+    otel/opentelemetry-collector-contrib:0.167.0 > /dev/null
   local collector_port health_port
   collector_port=$($DOCKER port "$PREFIX-collector" 4318/tcp | head -1 | sed 's/.*://')
   health_port=$($DOCKER port "$PREFIX-collector" 13133/tcp | head -1 | sed 's/.*://')
