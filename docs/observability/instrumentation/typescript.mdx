@@ -67,6 +67,8 @@ If your platform stops the app with SIGTERM, as Docker and Kubernetes do, add th
 
 At natural exit, the combined preload gives its conventional providers, SDK spans and logs, and buffered Observations one shared two-second drain budget. Let Node exit naturally after closing application handles. `struct.shutdown()` drains SDK-owned telemetry only. `process.exit()` skips the natural exit drain.
 
+For `start` and `register`, the two seconds begin at Node's `beforeExit` event. An open export socket, an export timer or a scheduled retry alone doesn't keep Node running. Address lookup, connection setup and writes the operating system hasn't finished can delay that event. The process can lose records still queued or in flight at the end of the drain. This doesn't shorten retry times while your app is running.
+
 ### Custom initialization or an SDK without the combined preload
 
 For [Observation redaction](#mask-node-observation-attributes), a custom trace context callback or other programmatic options, keep the individual preloads. A second initialization after `start` is ignored. If you need custom log processors, [keep your own OpenTelemetry providers](#add-struct-to-your-existing-opentelemetry-setup) in place of `register`.
@@ -173,6 +175,26 @@ What `@struct-ai/sdk/register` sets up:
   - Node runtime metrics — event-loop and garbage-collection metrics (exported every 60 seconds with delta temporality for counters and histograms).
 - **Configuration & isolation:** reads `STRUCT_INGEST_KEY`, `STRUCT_INGEST_URL` (defaults to Struct's ingest endpoint), `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_PROPAGATORS`, `OTEL_SDK_DISABLED=true`, and OpenTelemetry sampler variables. Sends OTLP/HTTP protobuf and ignores `OTEL_EXPORTER_OTLP_*`.
 - **Ownership & exit:** refuses to start if another setup already owns OpenTelemetry globals. Do not combine `@struct-ai/sdk/register` with another telemetry setup. On natural event-loop exit (`beforeExit`), gives providers up to 2 seconds to flush; does not intercept signals, `process.exit()`, or crashes. For AI instrumentation, call `struct.init()` early. Live Observations also require a load-time or build-time transform.
+
+### Capture plain console calls
+
+Console capture is off by default. Check `npm ls @struct-ai/sdk` and the [release notes](/changelog/typescript-sdk) before enabling it. The Pino integration alone doesn't send console calls.
+
+For unbundled Node, add `STRUCT_CONSOLE_CAPTURE=true` to your existing `@struct-ai/sdk/start` or `@struct-ai/sdk/register` command. For example, with the ingest key, service and environment already set:
+
+```sh
+STRUCT_CONSOLE_CAPTURE=true node --import @struct-ai/sdk/start app.mjs
+# CommonJS with conventional telemetry only:
+STRUCT_CONSOLE_CAPTURE=true node --require @struct-ai/sdk/register app.cjs
+```
+
+Call `console.info("cart checked")` during a request. The terminal should still show the original line. Look for **one** new log with that message and the request's trace and span IDs. If another collector already forwards stdout or stderr, don't enable both routes for the same destination. Struct cannot detect that collector. Keep separate Pino messages; don't forward the same call between Pino and the console.
+
+The SDK copies the time, severity and method for `console.log`, `info`, `warn`, `error` and `debug`, plus any active trace context. Only a primitive string in the first argument supplies text. A longer string than 1,024 UTF-16 code units becomes an omission marker. Objects and errors produce a record without text. Extra arguments and placeholder substitutions aren't included. For example, `console.log("cart %s", id)` exports `cart %s`, not the ID. AI content and Observation settings don't filter or enable this capture.
+
+**For filtering before data leaves Node**, use your own setup instead of either preload. Set `consoleCapture: true` alongside `loggerProvider` on the first `struct.init()` in the [processor example](#pass-your-own-providers-and-wrap-structs-processors-for-scrubbing). Filter both the body and fields on every sending path. A short message can still include sensitive data. The example below covers specific patterns only, not arbitrary secrets, and doesn't change terminal output.
+
+Without an app logger the option uses the SDK's existing private log route. Passing just a tracer gives it no log route. The preload doesn't use processors attached to other providers. If you later opt in with an explicit logger, only subsequent calls use it. Conflicting app loggers stop capture rather than bypass either filter. Use one owner, and keep exporter diagnostics separate from the app logs they send.
 
 ### Add Struct to your existing OpenTelemetry setup
 
@@ -309,6 +331,9 @@ class ScrubbingLogRecordProcessor implements LogRecordProcessor {
 
   onEmit(logRecord: SdkLogRecord, context?: Context): void {
     for (const key of SENSITIVE_KEYS) delete logRecord.attributes[key];
+    if (typeof logRecord.body === 'string') {
+      logRecord.body = logRecord.body.replace(/\bcart=\S+/g, 'cart=hidden');
+    }
     this.next.onEmit(logRecord, context);
   }
 

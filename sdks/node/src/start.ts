@@ -8,6 +8,7 @@ import { defaultInternalLogger, safe } from './core.js';
 import { closeExportAttempts } from './export-attempts.js';
 import { getGlobalState, type StructGlobalState } from './global-state.js';
 import { struct } from './index.js';
+import { BatchLogRecordProcessor, BatchSpanProcessor } from './preload-batches.js';
 import { SDK_VERSION } from './version.js';
 import { installLoadHook } from './observations/load-hook.js';
 
@@ -41,6 +42,7 @@ function start(): void {
       sdk: struct,
       version: SDK_VERSION,
       exporters: [],
+      batches: { BatchLogRecordProcessor, BatchSpanProcessor },
       closeExportAttempts,
       shutdown: (timeoutMs: number) => struct.shutdown(timeoutMs),
     } satisfies NonNullable<StructGlobalState['nodeStart']>,

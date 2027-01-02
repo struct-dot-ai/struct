@@ -16,6 +16,12 @@ const licensePath = createRequire(import.meta.url).resolve("esbuild/LICENSE.md")
 const runtimeBanner = `/*! esbuild runtime
 ${await readFile(licensePath, "utf8")}*/`;
 
+const startupBanner = `/*! Copyright The OpenTelemetry Authors
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Struct to unref timeouts in automatic startup processors.
+ */`;
+const sharedModules = ["api", "api-logs", "core", "resources"].map(pkg => `@opentelemetry/${pkg}`);
+
 for (const [dialect, format] of [["esm", "esm"], ["commonjs", "cjs"]]) {
   const { metafile, outputFiles } = await build({
     absWorkingDir: pkg,
@@ -47,6 +53,33 @@ for (const [dialect, format] of [["esm", "esm"], ["commonjs", "cjs"]]) {
     throw new Error(`The ${dialect} OTLP trace/log serializers must not load another SDK or metrics code`);
   }
   await writeFile(outputFiles[0].path, outputFiles[0].contents);
+
+  const startup = await build({
+    absWorkingDir: pkg,
+    entryPoints: ["src/preload-batches.ts"],
+    outfile: `dist/${dialect}/preload-batches.js`,
+    inject: ["scripts/startup-timeouts.mjs"],
+    external: sharedModules,
+    bundle: true,
+    mainFields: ["module", "main"],
+    platform: "node",
+    target: "node22",
+    format,
+    minifySyntax: true,
+    minifyWhitespace: true,
+    legalComments: "inline",
+    banner: { js: `${startupBanner}\n${runtimeBanner}` },
+    metafile: true,
+    write: false,
+  });
+  const [batch] = Object.values(startup.metafile.outputs);
+  if (!batch.inputs["scripts/startup-timeouts.mjs"]?.bytesInOutput ||
+      batch.imports.some(({ path }) => !path.startsWith("node:") && !sharedModules.includes(path)) ||
+      Object.keys(batch.inputs).some(path => path.includes("node_modules/") &&
+        !/\/@opentelemetry\/(sdk-trace(-base)?|sdk-logs|sdk-metrics|semantic-conventions)\//.test(path))) {
+    throw new Error(`Unexpected dependency or missing timer binding in ${dialect} startup processors`);
+  }
+  await writeFile(startup.outputFiles[0].path, startup.outputFiles[0].contents);
 }
 
 // Keep the synchronous, lazy require() boundary in otel-bindings.cjs. A named

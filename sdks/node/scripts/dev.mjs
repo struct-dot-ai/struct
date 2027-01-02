@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// `npm run dev`: runs `tshy --watch` and bundles the serializers, metric bindings and private tracer
+// `npm run dev`: runs `tshy --watch` and bundles serializers, metric bindings, startup processors and the private tracer
 // after every rebuild that rewrote any output (tshy writes unbundled modules,
 // without the bundle's banner). Consumers should reload after bundling finishes. tshy replaces the
-// `dist/` folders on each build, so a watch on them would go stale: the wrapper checks the six
+// `dist/` folders on each build, so a watch on them would go stale: the wrapper checks the eight
 // files twice a second instead. tshy runs as a child of this Node process (its JavaScript entry, no
 // shell or `npx`) in its own process group, and a stop ends that group, so no `tshy --watch`
 // outlives the wrapper. POSIX only (Linux, macOS): on Windows run `npx tshy --watch` and, after
@@ -38,7 +38,7 @@ function stop(signal) {
 }
 
 const targets = ["esm", "commonjs"].flatMap((dialect) =>
-  ["otlp-serializers.js", "otel-bindings.cjs", "private-trace.cjs"].map((file) => join(pkg, "dist", dialect, file))
+  ["otlp-serializers.js", "otel-bindings.cjs", "private-trace.cjs", "preload-batches.js"].map((file) => join(pkg, "dist", dialect, file))
 );
 // The bundle's banner; tshy's unbundled module has none.
 const bundled = (file) => {
