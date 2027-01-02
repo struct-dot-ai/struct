@@ -29,7 +29,9 @@ collector or a record queue. `struct-server` links it for its `ingest` role.
    no stricter than the collector's decoder.
 
 Records go to `otlp-<signal>-<encoding>` and, for all-native Observation batches,
-`observation-batches`, with no key. The pipeline never names who sent a request: an admission adds
+`observation-batches`. Native batches are keyed by their checked 16-byte seed, which a Kafka queue
+uses to pick the partition; OTLP records remain unkeyed, and queues without partitions ignore the
+key. The pipeline never names who sent a request: an admission adds
 its own fields to the log lines ([`events.rs`](src/events.rs)) and its own headers to the records.
 
 ## Settings

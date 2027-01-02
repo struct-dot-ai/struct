@@ -62,20 +62,22 @@ docker run -d --name struct -p 8080:8080 --stop-timeout 30 \
   allowed to do this, and to read and write the tables.
 - The image is tested with ClickHouse 26.6.8.7, the version it carries inside.
 - Keep the clocks of the Struct host and the ClickHouse host synchronized, for example with NTP.
-  Without Kafka, each Observation events insert carries a deadline set by Struct's clock, the send
-  time plus the 30 s insert timeout, and ClickHouse refuses an insert it starts after that deadline
-  by its own clock. With ClickHouse ahead by more than the insert timeout, every such insert is
-  refused (code 395 in Struct's logs). With Struct ahead, a batch whose insert got no answer waits
-  that much longer before it is checked and written again. With Kafka, events inserts go through
-  ClickHouse's insert buffer as before and carry no deadline.
+  Each Observation events insert, with or without Kafka, carries a deadline set by Struct's clock,
+  the send time plus the 30 s insert timeout, and ClickHouse refuses an insert it starts after that
+  deadline by its own clock. With ClickHouse ahead by more than the insert timeout, every such
+  insert is refused (code 395 in Struct's logs). With Struct ahead, a batch whose insert got no
+  answer waits that much longer before it is checked and written again.
 - The ClickHouse inside the image allows 4000 queries at once (`max_concurrent_queries`), not
   ClickHouse's default of 1000. Buffered inserts stay open through their flush, up to
-  `STRUCT_CLICKHOUSE_FLUSH_MAX_MS`, and the part write. Without Kafka, Struct groups Observation
-  events for up to one second or 64 MiB by default and inserts each group directly. The ClickHouse flush
-  setting applies only to buffered inserts. Several copies of Struct and other clients sharing
-  ClickHouse can together have more than 1000 queries open. ClickHouse refuses the
-  rest, and Struct sends its refused inserts again. For an outside ClickHouse that takes
-  high rates, set the same in its server configuration, such as a file in
+  `STRUCT_CLICKHOUSE_FLUSH_MAX_MS`, and the part write. Struct groups Observation events, for up to
+  one second or 64 MiB by default without Kafka and up to three seconds with it, and inserts each
+  group directly. After each start, with or without Kafka, initial event writes wait until
+  ClickHouse's clock passes client creation plus the insert timeout (30 seconds on the server),
+  and longer while earlier inserts or asynchronous work remain unsettled, so an insert the
+  previous run left on its way is stored or refused first. The ClickHouse flush setting applies only to buffered inserts. Several copies of
+  Struct and other clients sharing ClickHouse can together have more than 1000 queries open.
+  ClickHouse refuses the rest, and Struct sends its refused inserts again. For an outside
+  ClickHouse that takes high rates, set the same in its server configuration, such as a file in
   `/etc/clickhouse-server/config.d/` holding
   `<clickhouse><max_concurrent_queries>4000</max_concurrent_queries></clickhouse>`.
 

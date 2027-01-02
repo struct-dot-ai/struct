@@ -431,6 +431,9 @@ impl<'b> Processed<'b> {
             bytes: plan.insert_bytes(0) - header.len(),
             events,
             held: None,
+            partition: self.origin.partition,
+            batch_bytes: self.bytes.len(),
+            lease: None,
         })
     }
 

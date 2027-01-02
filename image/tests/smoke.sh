@@ -719,6 +719,7 @@ make_volume "$PREFIX-data-kafka-second"
 start_copy "$FIRST" -v "$PREFIX-data-scaled:/var/lib/struct" "${WITH_KAFKA[@]}"
 wait_until_up "$FIRST" 300
 start_copy "$SECOND" -v "$PREFIX-data-kafka-second:/var/lib/struct" "${WITH_KAFKA[@]}"
+second_started=$(date +%s)
 wait_until_up "$SECOND" 300
 topics=$(docker exec "$KAFKA" rpk topic list 2> /dev/null \
   | awk '($1 ~ /^struct-otlp-/ || $1 == "struct-observation-batches") && $2 == 12' | wc -l)
@@ -755,6 +756,10 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 [ "$group" = "STATE Stable MEMBERS 2 " ] || fatal "the Observation consumers' group: ${group:-not described}"
+# The second copy's event writer starts writing once its 30 s insert timeout has passed since its
+# start, so an insert an earlier run left on its way is stored or refused first.
+left=$((second_started + 35 - $(date +%s)))
+[ "$left" -gt 0 ] && sleep "$left"
 # A batch goes to a partition at random, and the second copy writes those of its partitions at once.
 # Batches are sent until one stays unwritten: the first copy took it and cannot write it, and only
 # its partition's next reader can. A dead letter's time is its record's, from here on.

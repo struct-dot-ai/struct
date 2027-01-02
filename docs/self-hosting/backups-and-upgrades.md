@@ -152,11 +152,12 @@ Things to know:
   a batch that the old version was writing when it stopped and that the new version then writes
   again: with Kafka, a batch the old version had not acknowledged; without Kafka, a batch that its
   sender sends again because the old version did not answer. For such a batch, the new version can
-  store its spans of at most eight fields a second time. With Kafka, it can also store the batch's
-  events of at most eight fields a second time, because it writes the batch's events again as a
-  whole; counts and monitors then see those events twice. Without Kafka, the new version first
-  checks which of the batch's events are already stored, by their position in the batch, and writes
-  only the missing ones, so those events are not stored twice. In both cases it also stores the
+  store its spans of at most eight fields a second time. Its events are not stored twice, with
+  Kafka or without: the new version first checks which of the batch's events are already stored,
+  by their position in the batch, and writes only the missing ones. With Kafka, one case is
+  different: an events insert the old version sent that something between it and ClickHouse, such
+  as a proxy, still holds can arrive after the new version wrote the batch, and store its events
+  twice. [Kafka](kafka.md#what-is-delivered) says how to rule that out. In both cases it also stores the
   wider records, which the old version had already kept as dead letters. Batches with no record of 9 to 121
   fields are written in the same bytes as before, and ClickHouse drops their repeats as
   usual. To avoid the repeat, before step 3, stop the services that send Observations, and

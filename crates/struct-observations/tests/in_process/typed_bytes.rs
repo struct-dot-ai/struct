@@ -244,6 +244,7 @@ async fn clickhouse_stores_the_columns_native_block_as_the_rowbinary_insert() {
     let settings = store_settings("columns");
     let db = ClickHouse::with_inserts(settings.clone(), 8)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(20)));
     create_tables(&db).await;
     let name = db.database();
@@ -343,6 +344,7 @@ async fn clickhouse_repairs_mixed_rows_and_keeps_span_slots_after_reconnect() {
     let connect = || {
         ClickHouse::with_inserts(settings.clone(), 8)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)))
     };
     let bytes = fixture();

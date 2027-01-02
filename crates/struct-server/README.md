@@ -134,7 +134,11 @@ Without Kafka, the server groups whole event batches for up to one second or unt
 batch would exceed 64 MiB or a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever
 comes first. A group has no row limit. It inserts these groups directly. With no backlog and
 healthy dependencies, grouping adds up to one second; queueing, lookups, writes and retries add
-further delay. The ClickHouse flush settings apply only to buffered inserts.
+further delay. After each start, with or without Kafka, initial event writes wait until
+ClickHouse's clock passes client creation plus the insert timeout (30 seconds on the server), and
+longer while earlier inserts or asynchronous work remain unsettled, so an insert the previous run
+left on its way is stored or refused first. The ClickHouse flush settings apply only to buffered
+inserts.
 A batch above the grouping threshold that fits one insert goes alone as RowBinary.
 
 The dead letters' table, `observation_dead_letters`, is one of the telemetry migrations
@@ -191,11 +195,14 @@ gigabyte, so give the collector memory for the partitions each copy reads
 **What is delivered.** At least once. A request ingest answered is in a record the brokers have,
 and that record is committed only after what it holds is stored: when a collector, a consumer or
 their copy dies, or ClickHouse does not answer, the record stays in the topic and a reader of the
-group reads it again. A record read again is inserted again as the same INSERTs, which ClickHouse
-drops as a repeat while they are within the tables' deduplication window (Retried inserts, under
-[Start](#start)). A batch read again writes the same health records and metric points to Kafka
-again, and the collector's INSERTs of them are dropped the same way. What the brokers lose, ingest
-cannot bring back: a record is as safe as the topic's replication. A record the collector cannot
+group reads it again. An OTLP record, or an Observation batch's spans, read again is inserted
+again as the same INSERTs, which ClickHouse drops as a repeat while they are within the tables'
+deduplication window (Retried inserts, under [Start](#start)). An Observation batch's events go
+into combined inserts whose bodies differ from one reading to the next: the consumer recognises
+the batch by its seed and the positions ClickHouse stores, within the retention and handover
+limits the [Kafka guide](../../docs/self-hosting/kafka.md#what-is-delivered) describes. A batch
+read again writes the same health records and metric points to Kafka again, and the collector's
+INSERTs of them are dropped the same way. What the brokers lose, ingest cannot bring back: a record is as safe as the topic's replication. A record the collector cannot
 decode as OTLP is skipped and counted: ingest checks JSON's top level and protobuf's message
 structure, so only a deeper decoding error gets that far. A metric with no data, which ingest lets
 through, is dropped from its record and the rest written.
