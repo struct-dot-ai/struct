@@ -57,6 +57,10 @@
     "typescript": "5.9.3",
     "orval": "8.33.0"
   },
+  "overrides": {
+    "js-yaml": "^4.3.3",
+    "minimatch": "^11.0.31"
+  },
   "engines": {
     "node": ">=18.0.0"
   }

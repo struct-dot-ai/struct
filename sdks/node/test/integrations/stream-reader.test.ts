@@ -1,7 +1,9 @@
 /**
  * An app reads a model's answer through the reader its AI package made. With Struct on, it gets a
- * stand-in that inherits from that reader. The first cases run on the oldest and newest supported
- * release of each package, without Struct and then with it.
+ * stand-in that inherits from that reader. The first cases run on a 0.x/oldest-line and current
+ * supported release of each package, without Struct and then with it. For `@langchain/core`, the
+ * 0.3 fixture runs on 0.3.80 (the first patched 0.3 release) rather than unpatched 0.3.0; no
+ * separate <0.3.80 fixture is kept in the dev tree while `peerDependencies` retains `>=0.3.0`.
  */
 import { randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
@@ -106,7 +108,7 @@ describe.each([
   ...anthropicCalls("@anthropic-ai/sdk 1.25, with its own tracing on,", "anthropic-v1", {
     openTelemetry: { tracerProvider: new BasicTracerProvider() },
   }),
-  ...langchainCalls("@langchain/core 0.3", "langchain-core-v0"),
+  ...langchainCalls("@langchain/core 0.3.80", "langchain-core-v0"),
   ...langchainCalls("@langchain/core 1.5", "@langchain/core"),
 ])("$call", ({ instrument, open, disposable }) => {
   /** `app` gets the same with Struct as without it, and Struct records its one call. */
