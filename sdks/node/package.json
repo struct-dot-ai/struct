@@ -243,6 +243,9 @@
     "minimatch": "^11.0.31",
     "openai-v4": {
       "zod": "$zod"
+    },
+    "sync-content@2.0.5": {
+      "path-scurry": "^4.1.8"
     }
   },
   "tshy": {
