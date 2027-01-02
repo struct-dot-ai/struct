@@ -23,9 +23,10 @@ pub const BATCHES_IN_FLIGHT: usize = 16;
 pub const BATCH_BYTES_IN_FLIGHT: usize = 256 * 1024;
 /// Bytes of definitions (their canonical form) one process's batches in flight hold at once. A
 /// batch reserves the codec's largest definition for each encoding ID it names before its lookup,
-/// keeps what its definitions weigh once they are read, and releases it when it is written. A
-/// batch of a few KiB can name 256 definitions near 64 KiB each: without it, batches in flight
-/// would hold their own copies of every one. A batch over it reserves all of it.
+/// and keeps what its definitions weigh once they are read. Batches that share one copy of a
+/// definition, as those reading it from the cache do, share its charge, released when the last of
+/// them is written. A batch of a few KiB can name 256 definitions near 64 KiB each: without it,
+/// batches in flight could hold copies the cache has evicted without bound.
 pub const DEFINITION_BYTES_IN_FLIGHT: usize = 64 << 20;
 /// What a batch reserves of the unpacked bound while it is processed and written (its decoded
 /// records and what is built from them): the larger of [`UNPACKED_PER_PACKED`] per packed byte and

@@ -1035,7 +1035,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
     };
     let counts = Shared(Mutex::new(counts));
     let bounds = Bounds {
-        definitions: ByteBound::new(settings::DEFINITION_BYTES_IN_FLIGHT),
+        definitions: DefinitionBound::new(settings::DEFINITION_BYTES_IN_FLIGHT),
         unpacked: ByteBound::new(unpacked_bytes),
     };
     let mut lanes: HashMap<u64, Lane<S::Batch<'s>>> = HashMap::new();
@@ -1184,10 +1184,85 @@ fn stop_ending(nothing_in_flight: bool) -> &'static str {
 /// What the batches in flight across one process hold at once.
 struct Bounds {
     /// Definitions' canonical bytes: [`settings::DEFINITION_BYTES_IN_FLIGHT`].
-    definitions: ByteBound,
+    definitions: DefinitionBound,
     /// Unpacked copies of batches being processed and written.
     unpacked: ByteBound,
 }
+
+/// Room for the definitions the batches in flight use. Batches that share one copy of a definition,
+/// as those reading it from the cache do, share its charge; another copy of it is charged again.
+struct DefinitionBound {
+    room: ByteBound,
+    /// How many batches use each copy, by its address, which each of them keeps alive.
+    users: Mutex<HashMap<usize, usize>>,
+}
+
+impl DefinitionBound {
+    fn new(bytes: usize) -> Self {
+        Self {
+            room: ByteBound::new(bytes),
+            users: Mutex::default(),
+        }
+    }
+
+    /// Charge the definitions a lookup returned, out of the room `held` for the largest its IDs
+    /// could name, and release the rest of that room.
+    fn share(&self, held: Held<'_>, definitions: Vec<Arc<Definition>>) -> SharedDefinitions<'_> {
+        let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut added = 0;
+        for definition in &definitions {
+            let count = users.entry(Arc::as_ptr(definition) as usize).or_default();
+            *count += 1;
+            if *count == 1 {
+                added += definition_kib(definition);
+            }
+        }
+        held.leave(added);
+        SharedDefinitions {
+            bound: self,
+            definitions,
+        }
+    }
+}
+
+fn definition_kib(definition: &Definition) -> u32 {
+    ByteBound::kib(definition.canonical_bytes().len(), u32::MAX)
+}
+
+/// The definitions one batch uses. The last batch using a copy gives its room back when dropped.
+struct SharedDefinitions<'b> {
+    bound: &'b DefinitionBound,
+    definitions: Vec<Arc<Definition>>,
+}
+
+impl Drop for SharedDefinitions<'_> {
+    fn drop(&mut self) {
+        let mut users = self
+            .bound
+            .users
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for definition in &self.definitions {
+            let address = Arc::as_ptr(definition) as usize;
+            let Some(count) = users.get_mut(&address) else {
+                continue;
+            };
+            *count -= 1;
+            if *count == 0 {
+                users.remove(&address);
+                let kib = definition_kib(definition) as usize;
+                self.bound.room.kib.add_permits(kib);
+            }
+        }
+    }
+}
+
+// One batch's reservation covers every definition it can name, so what `share` charges never
+// passes what the batch held.
+const _: () = assert!(
+    struct_observation_codec::MAX_DEFINITIONS * struct_observation_codec::MAX_DEFINITION_BYTES
+        <= settings::DEFINITION_BYTES_IN_FLIGHT
+);
 
 /// Room for what the batches in flight hold (definitions, unpacked copies), counted in KiB.
 pub struct ByteBound {
@@ -1233,6 +1308,12 @@ impl Held<'_> {
         let keep = ByteBound::kib(bytes, self.bound.total).min(self.kib);
         self.bound.kib.add_permits((self.kib - keep) as usize);
         self.kib = keep;
+    }
+
+    /// Leave `kib` of the room held taken, for a new owner to give back, releasing the rest now.
+    fn leave(mut self, kib: u32) {
+        debug_assert!(kib <= self.kib);
+        self.kib -= kib;
     }
 }
 
@@ -1308,21 +1389,21 @@ async fn handle<B, D, O, L, N>(
         bounds.unpacked.reserve(charge).await
     };
     let ids = process::encoding_ids(payload);
-    // Each attempt reserves room for the largest definitions the IDs could name, and keeps only
-    // what they weigh once read; a failed attempt releases it before its backoff.
+    // Each attempt reserves room for the largest definitions the IDs could name, and once they are
+    // read keeps only what they weigh, charged once for every batch that shares them; a failed
+    // attempt releases it before its backoff.
     let (verdict, _held) = until_ok("definition lookup", || async {
-        let mut held = bounds
+        let held = bounds
             .definitions
+            .room
             .reserve(ids.len() * struct_observation_codec::MAX_DEFINITION_BYTES)
             .await;
         let verdict = deployment.resolve(context, &ids).await?;
-        held.keep(match &verdict {
-            Verdict::Check(definitions) => definitions
-                .values()
-                .map(|definition| definition.canonical_bytes().len())
-                .sum(),
-            Verdict::Refuse(_) => 0,
-        });
+        let definitions = match &verdict {
+            Verdict::Check(definitions) => definitions.values().cloned().collect(),
+            Verdict::Refuse(_) => Vec::new(),
+        };
+        let held = bounds.definitions.share(held, definitions);
         Ok::<_, LookupFailed>((verdict, held))
     })
     .await;
@@ -1390,6 +1471,50 @@ mod tests {
         assert!(bound.reserve(64 * 1024).now_or_never().is_none());
         drop(all);
         drop(bound.reserve(64 * 1024).now_or_never().unwrap());
+    }
+
+    fn definition(name: &str) -> Arc<Definition> {
+        let json = format!(
+            r#"{{"version":1,"kind":"event","definition_id":"def_{name}","output_id":"out_{name}","event_name":"{name}","severity":"INFO","fields":[{{"name":"status","type":"int"}}],"static":[]}}"#
+        );
+        Arc::new(Definition::from_json(json.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn a_shared_definition_is_charged_once_until_its_last_batch_ends() {
+        let bound = DefinitionBound::new(128 * 1024);
+        let free = || bound.room.kib.available_permits();
+        let batch = |definitions: Vec<Arc<Definition>>| {
+            let largest = definitions.len() * 64 * 1024;
+            let held = bound.room.reserve(largest).now_or_never().unwrap();
+            bound.share(held, definitions)
+        };
+        let (one, two) = (definition("one"), definition("two"));
+
+        let first = batch(vec![one.clone()]);
+        assert_eq!(free(), 127);
+        // The same copy again costs nothing; a definition of its own is charged beside it.
+        let second = batch(vec![one.clone()]);
+        assert_eq!(free(), 127);
+        drop(second);
+        let second = batch(vec![one]);
+        let third = batch(vec![two]);
+        assert_eq!(free(), 126);
+        // Another copy of the same definition takes memory of its own.
+        let copy = batch(vec![definition("one")]);
+        assert_eq!(free(), 125);
+
+        drop(first);
+        assert_eq!(free(), 125);
+        drop(second);
+        assert_eq!(free(), 126);
+        drop(copy);
+        drop(third);
+        assert_eq!(free(), 128);
+        assert!(bound.users.lock().unwrap().is_empty());
+        // A batch whose lookup named nothing gives everything back.
+        drop(batch(Vec::new()));
+        assert_eq!(free(), 128);
     }
 
     #[test]
