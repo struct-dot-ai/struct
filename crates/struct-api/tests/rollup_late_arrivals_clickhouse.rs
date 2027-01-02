@@ -140,10 +140,13 @@ async fn backdated_spans_agree_between_service_name_and_resource_service_name() 
         )
         .await
         .unwrap();
+    let stale_n = stale[0]["n"]
+        .as_u64()
+        .or_else(|| stale[0]["n"].as_str().and_then(|s| s.parse().ok()));
     assert_eq!(
-        stale[0]["n"].as_str(),
-        Some("0"),
-        "R1 must genuinely miss backdated spans"
+        stale_n,
+        Some(0),
+        "R1 must genuinely miss backdated spans: {stale:?}"
     );
 
     let reader = Arc::new(ClickHouseTelemetry::new(

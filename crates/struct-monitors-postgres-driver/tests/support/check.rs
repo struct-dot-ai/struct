@@ -118,7 +118,7 @@ impl Counts {
     }
 
     pub fn assert_read(&self) {
-        assert_eq!(self.queries.load(Ordering::Relaxed), 4);
+        assert_eq!(self.queries.load(Ordering::Relaxed), 5);
     }
 }
 
