@@ -52,7 +52,7 @@ def check_project():
         require((directory / "LICENSE").read_text() == mit, f"MIT text differs in {directory}")
     checked(DOC_LICENSE, mit_digest)
     checked(IMAGE / "clickhouse-rust-supplement.txt", "725c430cdaa6d4cd8973835cc8102894db4a56289e96af45ec9393209151592d")
-    checked(IMAGE / "collector-sources.tsv", "549e2a7726fee26fb6dfd7479e5a739180a961673d4a20f5b34688c3f5528763")
+    checked(IMAGE / "collector-sources.tsv", "bed43ed141953cf17b7b80f26d3b6f8be457dd2fdac9ddc926ff0fe71ca721aa")
     checked(
         IMAGE / "clickhouse-plotters.LICENSE",
         "cab8ff38785be68c4c914b6a01f871711b7c983e98c8f5c5f7057e31c46fe05c",
@@ -66,12 +66,12 @@ def check_project():
     )
     checked(
         IMAGE / "collector-go.txt",
-        "70c71a5eeb269220c97adc151ec408771505c9b81f07d5fb6264540665578a69",
+        "8ddda5a867f19043760a8208fbb51da47239b1d1fb8fe3b70043944a0835dc41",
     )
     dockerfile = Path("image/Dockerfile").read_text().splitlines()
     require(
-        "ARG COLLECTOR_IMAGE=otel/opentelemetry-collector-contrib:0.165.0@sha256:"
-        "e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea" in dockerfile,
+        "ARG COLLECTOR_IMAGE=otel/opentelemetry-collector-contrib:0.167.0@sha256:"
+        "f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0" in dockerfile,
         "Refresh collector notices for the new image",
     )
     require(

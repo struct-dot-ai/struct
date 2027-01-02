@@ -99,7 +99,7 @@ docker run -d --name otel-collector --network struct-net \
   -v "$PWD/collector.yaml":/etc/otelcol-contrib/config.yaml:ro \
   -e STRUCT_URL=http://struct:8080 \
   -e STRUCT_INGEST_KEY="$INGEST_KEY" \
-  otel/opentelemetry-collector-contrib:0.165.0
+  otel/opentelemetry-collector-contrib:0.167.0
 ```
 
 The first two commands fail if the network exists already, or if Struct is on it already; that is

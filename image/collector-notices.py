@@ -14,12 +14,12 @@ import tarfile
 import zipfile
 
 PINS = {
-    "amd64": "07c781514dc9c8d217eb467b77510ef030aaea0df2d28789dca1a3f2215b7e36",
-    "arm64": "b5c5171184b6321e1cadc92bf0e1df81e6c0e075cea47ff0a457b00095375d98",
+    "amd64": "5faf49b9104e84bb0d10b09b8a640ee212fc98c2d224e98bd8ac0d5dd4d59c6b",
+    "arm64": "692fc1328a18f44b22f48c0e877f7d883200e5721723b3bf773d8b7656188a2c",
 }
 SOURCES = {
-    "obi-v0.15.2-source-generated.tar.gz": "d3cbec602e3ab7b357d2f4a57b29e502365f9098808418e8b4d96dec8fa9281f",
-    "go1.27.3.src.tar.gz": "6e7749035cf360f06b2575d162ea79df9fda8ef671889e5c375f8e50777f26bb",
+    "obi-v1.0.1-source-generated.tar.gz": "557d402af2d35b198f10e82b365326e3178943dd275d8d3058cb54b6b79bf63b",
+    "go1.27.5.src.tar.gz": "72b8bac669666b1a72706f0703babf8936f316183afd4cdc479adb2a59b34779",
 }
 
 
@@ -47,7 +47,7 @@ def digest(data):
 def read_inventory(root):
     previous = None
     for arch, expected in PINS.items():
-        path = root / f"otelcol-contrib_0.165.0_linux_{arch}.tar.gz.sbom.json"
+        path = root / f"otelcol-contrib_0.167.0_linux_{arch}.tar.gz.sbom.json"
         raw = path.read_bytes()
         require(digest(raw) == expected, path)
         doc = json.loads(raw)
@@ -66,7 +66,7 @@ def read_inventory(root):
         notices = {ref["licenseId"].removeprefix("LicenseRef-")
                    for ref in doc["hasExtractedLicensingInfos"]
                    if any(link.endswith(("/NOTICE", "/NOTICE.txt")) for link in ref["seeAlsos"])}
-        require(len(modules) == 1086 and len(notices) == 29, path)
+        require(len(modules) == 1103 and len(notices) == 30, path)
         require(previous is None or previous == (modules, notices), arch)
         previous = modules, notices
     return previous
@@ -131,13 +131,13 @@ def supplement(root):
                     excerpts.add(member.name)
                 if (member.isfile() and include(member.name)
                         and not member.name.startswith(("go/src/cmd/", "go/test/", "go/misc/",
-                                                       "obi-v0.15.2-source-generated/examples/"))
+                                                       "obi-v1.0.1-source-generated/examples/"))
                         and "/testdata/" not in member.name):
                     add(member.name, archive.extractfile(member).read())
     require(excerpts == GO_HEADERS.keys(), "Go source headers")
     require(notices <= seen, sorted(notices - seen))
-    yield "OpenTelemetry Collector Contrib 0.165.0 for Linux amd64 and arm64\n"
-    yield "Module archives, Go 1.27.3 and OBI v0.15.2. Individual builds may use a subset.\n"
+    yield "OpenTelemetry Collector Contrib 0.167.0 for Linux amd64 and arm64\n"
+    yield "Module archives, Go 1.27.5 and OBI v1.0.1. Individual builds may use a subset.\n"
     for text, paths in sorted(groups.items(), key=lambda item: min(item[1])):
         yield "\n" + "=" * 72 + "\n" + "\n".join(sorted(paths)) + "\n\n" + text + "\n"
 

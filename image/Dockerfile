@@ -25,7 +25,7 @@
 #   Debian 12 (bookworm), the runtime
 #   PostgreSQL 16.15, from the postgres image (PGDG's Debian 12 build)
 #   ClickHouse 26.6.8.7
-#   OpenTelemetry Collector Contrib 0.165.0
+#   OpenTelemetry Collector Contrib 0.167.0
 #   Node.js 24.22.3, which builds the web app only: the image does not hold it
 #
 # Changing a version means changing its tag and digest together:
@@ -35,7 +35,7 @@ ARG RUST_IMAGE=rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092
 ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG POSTGRES_IMAGE=postgres:16.15-bookworm@sha256:5264710be20f409750ac6dc4e5706dcef929c87e241605463f0f9aefa932a8d9
 ARG CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:26.6.8.7@sha256:2c870d77ea76e955fb1c8dad536ad40a1236b6093db0c4966e22d21d4428982b
-ARG COLLECTOR_IMAGE=otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+ARG COLLECTOR_IMAGE=otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
 ARG NODE_IMAGE=node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
 # Where the Struct binary and the supervisor come from: source (compiled here) or prebuilt.
 ARG STRUCT_BINARIES=source
