@@ -20,6 +20,70 @@ import release_image
 WORKFLOW = Path(".github/workflows/release.yml").read_text()
 
 
+class CliHandoff(unittest.TestCase):
+    def test_only_the_verified_release_candidate_reaches_npm(self):
+        npm = WORKFLOW.split("\n  npm:\n")[1].split("\n  pypi:\n")[0]
+        self.assertNotIn("CLI_APPROVED_RECEIPT", WORKFLOW)
+        self.assertIn("github.event_name == 'release'", npm)
+        self.assertIn("needs.verify.result == 'success'", npm)
+        self.assertIn("environment: npm-${{ needs.plan.outputs.product }}", npm)
+        self.assertIn("--tag candidate", npm)
+        before_publish = npm.split("      - name: Publish through npm")[0]
+        guard, download = before_publish.split("      - uses: actions/download-artifact@")
+        self.assertIn("if: needs.plan.outputs.product == 'cli'", guard)
+        self.assertIn("ARTIFACT_ID: ${{ needs.candidate.outputs.artifact }}", guard)
+        self.assertIn("CHECKSUM: ${{ needs.candidate.outputs.checksum }}", guard)
+        self.assertIn("artifact-ids: ${{ needs.candidate.outputs.artifact }}", download)
+        self.assertIn("CHECKSUM: ${{ needs.candidate.outputs.checksum }}", download)
+        check_outputs = textwrap.dedent(guard.split("run: |\n")[1])
+        check_files = textwrap.dedent(download.split("run: |\n")[1].split("      - uses:")[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tag = "struct-cli-v1.2.3"
+            sha = "a" * 40
+            archive = "dist/struct-ai-cli-1.2.3.tgz"
+            (root / "dist").mkdir()
+            (root / archive).write_bytes(b"tested archive")
+            (root / "manifest.json").write_text(json.dumps({"tag": tag, "revision": sha}))
+
+            def digest(name):
+                return hashlib.sha256((root / name).read_bytes()).hexdigest()
+
+            (root / "SHA256SUMS").write_text(f"{digest(archive)}  {archive}\n")
+            (root / "receipt").write_text(
+                "".join(f"{digest(name)}  {name}\n" for name in ("manifest.json", "SHA256SUMS"))
+            )
+            env = dict(ARTIFACT_ID="123", CHECKSUM=digest("receipt"), GITHUB_SHA=sha, GITHUB_REF_NAME=tag)
+
+            def run(script, expected, **changes):
+                result = subprocess.run(
+                    ["bash", "-c", script], cwd=root, env={**env, **changes}, capture_output=True
+                )
+                self.assertEqual(result.returncode == 0, expected, result)
+
+            run(check_outputs, True)
+            for invalid in ("", "0", "123,456"):
+                run(check_outputs, False, ARTIFACT_ID=invalid)
+            for invalid in ("", "bad"):
+                run(check_outputs, False, CHECKSUM=invalid)
+            run(check_files, True)
+            run(check_files, False, CHECKSUM="0" * 64)
+            run(check_files, False, GITHUB_SHA="b" * 40)
+            run(check_files, False, GITHUB_REF_NAME="struct-cli-v1.2.4")
+            for name in ("receipt", "manifest.json", "SHA256SUMS", archive):
+                with self.subTest(file=name):
+                    path = root / name
+                    original = path.read_bytes()
+                    path.unlink()
+                    run(check_files, False)
+                    path.write_bytes(original + b"changed")
+                    run(check_files, False)
+                    path.write_bytes(original)
+            (root / "dist/extra.tgz").touch()
+            run(check_files, False)
+
+
 class NpmReadback(unittest.TestCase):
     def run_steps(self, product, scenario, expected):
         npm_job = WORKFLOW.split("\n  npm:\n")[1].split("\n  pypi:\n")[0]
