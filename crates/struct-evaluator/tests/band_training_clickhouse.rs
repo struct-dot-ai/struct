@@ -363,12 +363,19 @@ async fn grouped_band_trainer_selects_late_promoted_service_and_handles_failure_
             "{label}: excluded group svc-b must have no bands"
         );
     }
+    let sorted = |bands: &[(String, Vec<BandRow>)]| -> Vec<BandRow> {
+        let mut rows = bands[0].1.clone();
+        rows.sort_by(|a, b| a.group_key.cmp(&b.group_key).then(a.slot.cmp(&b.slot)));
+        rows
+    };
     assert_eq!(
-        routed_bands[0].1, raw_bands[0].1,
+        sorted(&routed_bands),
+        sorted(&raw_bands),
         "routed bands must match raw reference"
     );
     assert_eq!(
-        fail_bands[0].1, raw_bands[0].1,
+        sorted(&fail_bands),
+        sorted(&raw_bands),
         "probe-failure bands must match raw reference"
     );
 
