@@ -207,6 +207,9 @@ pub enum Answer {
 pub struct ScriptedReader {
     pub answers: Mutex<Vec<Answer>>,
     pub reads: Mutex<Vec<ReadRequest>>,
+    /// Optional scripted answers for the 4 catalog reads (`overflow`, `refreshes`, `changes`,
+    /// `cutovers`). When `None`, every catalog read returns empty rows.
+    pub catalog_answers: Mutex<Option<Vec<ReadAnswer>>>,
     /// Where the reader notes `evaluation <monitor> begins`, each `read` and `evaluation ends` (with
     /// `raised: <text>` when it raised); none: it notes nothing and records no cost.
     pub journal: Mutex<Option<Journal>>,
@@ -217,6 +220,7 @@ impl ScriptedReader {
         ScriptedReader {
             answers: Mutex::new(answers),
             reads: Mutex::new(Vec::new()),
+            catalog_answers: Mutex::new(None),
             journal: Mutex::new(None),
         }
     }
@@ -240,10 +244,11 @@ impl ScriptedReader {
     }
 }
 
-/// One of the rollup catalog's three reads, in whichever database the scope names.
+/// One of the rollup catalog's reads, in whichever database the scope names.
 pub fn catalog_read(sql: &str) -> bool {
     sql.starts_with("SELECT RollupFamily, Dimension")
         || sql.starts_with("SELECT view, covered_until")
+        || sql.starts_with("SELECT RawTable, Since")
 }
 
 fn f(v: Option<f64>) -> RowValue {
@@ -273,7 +278,16 @@ impl Reader for ScriptedReader {
             journal.lock().unwrap().push("read".into());
         }
         let answer = if catalog_read(&request.sql) {
-            ReadAnswer::Rows(Vec::new())
+            let mut cat = self.catalog_answers.lock().unwrap();
+            if let Some(list) = cat.as_mut() {
+                if !list.is_empty() {
+                    list.remove(0)
+                } else {
+                    ReadAnswer::Rows(Vec::new())
+                }
+            } else {
+                ReadAnswer::Rows(Vec::new())
+            }
         } else {
             let mut answers = self.answers.lock().unwrap();
             let next = if answers.len() > 1 {

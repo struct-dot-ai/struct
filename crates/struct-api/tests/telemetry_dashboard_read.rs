@@ -25,7 +25,7 @@ use struct_api::time::{Clock, FixedClock};
 use struct_api::validation::decode_body;
 use struct_ql::compile::observation::ObservationCatalog;
 use struct_ql::limits::{ReadBudget, DASHBOARD_READ_BUDGET};
-use struct_ql::rollups::catalog_reads_in;
+use struct_ql::rollups::{catalog_reads_in, cutovers_read_in};
 use struct_ql::scope::ReadScope;
 use struct_ql::{ReadRequest, ReadSummary, Row, RowValue, SettingValue, Timestamp};
 use tokio::time::Instant;
@@ -35,7 +35,7 @@ type Asked = (String, Vec<(String, SettingValue)>);
 
 /// Whether a statement reads the rollup catalog's views.
 fn reads_catalog(sql: &str) -> bool {
-    sql.contains(".rollup_")
+    sql.contains(".rollup_") || sql.contains(".ingested_at_cutovers")
 }
 
 /// A reader that answers as `inner` does and keeps what it is asked. A statement that reads no
@@ -446,14 +446,19 @@ fn server_spans() -> Value {
                 "answer": "[\"RollupFamily\", \"Dimension\"]\n[\"LowCardinality(String)\", \"LowCardinality(String)\"]\n"
             },
             {
-                "sql": format!("SELECT view, covered_until FROM {DATABASE}.rollup_refreshes WHERE covered_until IS NOT NULL"),
+                "sql": format!("SELECT view, covered_until, last_success_time FROM {DATABASE}.rollup_refreshes"),
                 "parameters": [],
-                "answer": "[\"view\", \"covered_until\"]\n[\"String\", \"Nullable(DateTime)\"]\n"
+                "answer": "[\"view\", \"covered_until\", \"last_success_time\"]\n[\"String\", \"Nullable(DateTime)\", \"Nullable(DateTime)\"]\n"
             },
             {
                 "sql": format!("SELECT RollupFamily, Dimension, Since FROM {DATABASE}.rollup_dimension_changes"),
                 "parameters": [],
                 "answer": "[\"RollupFamily\", \"Dimension\", \"Since\"]\n[\"String\", \"String\", \"DateTime('UTC')\"]\n[\"log_counts\", \"log.event_name\", \"1970-01-01T00:00:00Z\"]\n[\"span_metrics\", \"http.response.status_code\", \"1970-01-01T00:00:00Z\"]\n[\"span_metrics\", \"resource.deployment.environment\", \"1970-01-01T00:00:00Z\"]\n[\"span_metrics\", \"struct.capture.completion\", \"1970-01-01T00:00:00Z\"]\n"
+            },
+            {
+                "sql": format!("SELECT RawTable, Since FROM {DATABASE}.ingested_at_cutovers"),
+                "parameters": [],
+                "answer": "[\"RawTable\", \"Since\"]\n[\"String\", \"DateTime('UTC')\"]\n"
             },
             {
                 "sql": SERVER_SPANS_SQL,
@@ -547,7 +552,7 @@ async fn a_marked_read_runs_its_own_reads_through_its_reader_under_the_budget() 
     );
     // The telemetry's own reader read the rollup catalog alone: no estimate, no data.
     let own_reads = own.asked();
-    assert_eq!(own_reads.len(), 3, "{own_reads:?}");
+    assert_eq!(own_reads.len(), 4, "{own_reads:?}");
     assert!(own_reads.iter().all(|(sql, _)| reads_catalog(sql)));
     assert!(lane
         .asked()
@@ -963,7 +968,7 @@ async fn a_cold_catalog_is_read_under_the_budget_and_a_kept_one_by_no_one() {
                 "{answer}"
             );
             let catalog = catalog_reads(&own);
-            assert_eq!(catalog.len(), 3, "{catalog:?}");
+            assert_eq!(catalog.len(), 4, "{catalog:?}");
             for (_, settings) in &catalog {
                 assert_eq!(
                     setting(settings, "max_execution_time"),
@@ -987,7 +992,7 @@ async fn a_cold_catalog_is_read_under_the_budget_and_a_kept_one_by_no_one() {
                 .await;
                 assert_eq!(status, StatusCode::OK);
             }
-            assert_eq!(catalog_reads(&own).len(), 3, "{budget:?}");
+            assert_eq!(catalog_reads(&own).len(), 4, "{budget:?}");
         }
     }
     let own = Arc::new(Kept::new(Arc::new(covered())));
@@ -1001,10 +1006,9 @@ async fn a_cold_catalog_is_read_under_the_budget_and_a_kept_one_by_no_one() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        catalog_reads(&own),
-        catalog_reads_in(&ReadScope::single("default"))
-    );
+    let mut expected = catalog_reads_in(&ReadScope::single("default"));
+    expected.push(cutovers_read_in(&ReadScope::single("default")));
+    assert_eq!(catalog_reads(&own), expected);
 }
 
 /// A cold catalog read the budget stops is the read's stop, as the hosted service answers it: 200
@@ -1092,7 +1096,7 @@ async fn a_cold_catalog_the_budget_stops_is_the_read_s_stop_and_keeps_nothing() 
                 json!("R3"),
                 "{answer}"
             );
-            assert_eq!(catalog_reads(&own).len(), 4);
+            assert_eq!(catalog_reads(&own).len(), 5);
         }
     }
     let telemetry = Telemetry::new(failing(rows("10.00")));

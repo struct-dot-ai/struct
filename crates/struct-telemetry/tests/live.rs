@@ -83,7 +83,7 @@ async fn records(database: &str) -> u64 {
 
 /// The migrations' objects (the baseline's 50 and the dead letters' table) and the runner's own
 /// table.
-const AT_HEAD: u64 = 52;
+const AT_HEAD: u64 = 60;
 
 /// Every migration's name, as a run that applies them all reports them.
 fn every_migration() -> Vec<String> {
@@ -689,7 +689,8 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             [
                 "0042_observation_tail_fields",
                 "0043_minute_timestamp_bounds",
-                "0045_log_count_join_order"
+                "0045_log_count_join_order",
+                "0046_traces_ingested_at"
             ]
         );
         // The schema through 0041, recorded as the runner records it.
@@ -778,7 +779,8 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             [
                 "0042_observation_tail_fields",
                 "0043_minute_timestamp_bounds",
-                "0045_log_count_join_order"
+                "0045_log_count_join_order",
+                "0046_traces_ingested_at"
             ]
         );
         assert_eq!(old_shop(&database).await, read_before, "stopped: {stopped}");

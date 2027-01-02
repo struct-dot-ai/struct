@@ -1146,7 +1146,9 @@ impl struct_monitors::Reader for Telemetry {
     ) -> impl std::future::Future<Output = ReadAnswer> + Send {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let hangs = format!("{} {:?}", request.sql, request.parameters).contains("svc-query");
-        let answer = if request.sql.contains("default.rollup") {
+        let answer = if request.sql.contains("default.rollup")
+            || request.sql.contains("default.ingested_at_cutovers")
+        {
             ReadAnswer::Rows(Vec::new())
         } else {
             ReadAnswer::Rows(vec![ClickHouseRow::new(vec![(

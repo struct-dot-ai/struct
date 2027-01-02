@@ -113,7 +113,7 @@ impl TelemetryReader for Scripted {
         if request.sql.starts_with("EXPLAIN ESTIMATE") {
             return Ok(Vec::new());
         }
-        if !request.sql.contains(".rollup_") {
+        if !request.sql.contains(".rollup_") && !request.sql.contains(".ingested_at_cutovers") {
             self.data_reads.fetch_add(1, Ordering::SeqCst);
             self.asked.lock().unwrap().push(request.sql.clone());
             return Err(self.data.clone());
@@ -271,7 +271,7 @@ async fn a_trace_without_query_inputs_does_not_warm_the_rollup_catalog() {
     assert_eq!(reader.counts(), (0, 1));
     assert!(reader.asked.lock().unwrap()[0].contains("FROM traces WHERE"));
     let _ = answer(&telemetry, &scalar_count()).await.unwrap();
-    assert_eq!(reader.counts(), (3, 2));
+    assert_eq!(reader.counts(), (4, 2));
 }
 
 /// The rollup catalog as the hosted API keeps it: a catalog read that fails gives no rollups, so
@@ -316,8 +316,8 @@ async fn a_read_over_its_own_memory_limit_answers_its_error() {
     assert!(error.contains("Query memory limit exceeded"), "{answer}");
     assert!(error.ends_with("(MEMORY_LIMIT_EXCEEDED)"), "{answer}");
     assert_eq!(answer["result"], Value::Null, "{answer}");
-    // The three catalog reads, then the data read.
-    assert_eq!(reader.counts(), (3, 1));
+    // The four catalog reads, then the data read.
+    assert_eq!(reader.counts(), (4, 1));
 }
 
 /// A call that waits on a read stops after 60 seconds with the hosted route's 504, dropping the
@@ -343,7 +343,7 @@ async fn a_call_stops_at_60_seconds_and_the_telemetry_serves_the_next() {
     reader.hold_catalog.store(false, Ordering::SeqCst);
     let answer = answer(&telemetry, &scalar_count()).await.unwrap();
     assert!(answer["error"].as_str().unwrap().contains("UNKNOWN_TABLE"));
-    assert_eq!(reader.counts(), (4, 1));
+    assert_eq!(reader.counts(), (5, 1));
 }
 
 /// Test reader: a statement over `m` minutes reads 60,000 rows of boundary granules plus 1,200 a minute,
