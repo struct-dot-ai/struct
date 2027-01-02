@@ -1,6 +1,6 @@
-//! The dashboard routes over PostgreSQL: every one of the 15 through the router, with the saved
-//! library in [`PgDashboardStore`] on a migrated schema, reached through PgBouncer in transaction
-//! mode when `STRUCT_STORE_TEST_URL` names one. Every test is `#[ignore]`d: it needs
+//! The dashboard routes over PostgreSQL: every one of the 15 that use rows, through the router, with
+//! the saved library in [`PgDashboardStore`] on a migrated schema, reached through PgBouncer in
+//! transaction mode when `STRUCT_STORE_TEST_URL` names one. Every test is `#[ignore]`d: it needs
 //! `STRUCT_STORE_TEST_ADMIN_URL` (README.md, "Tests that need PostgreSQL"). Each test makes a
 //! database of its own and drops it when it passes.
 

@@ -1,0 +1,368 @@
+{
+  "descriptions": {
+    "Dashboard": "Agent-native dashboard specification (struct.dashboard/v1). Queries are StructQL documents without `range` (no raw SQL). Structure only: semantic roles, never colors or fonts. `x-rollups` says which queries can read Struct's rollups, fast at any time range.",
+    "Dashboard.format": "Dashboard format version; must be `'struct.dashboard/v1'`.",
+    "Dashboard.id": "URL-safe lowercase slug identifying the dashboard (e.g. 'checkout-failing').",
+    "Dashboard.title": "Dashboard title shown in the header and search.",
+    "Dashboard.folder": "Optional folder name organizing the dashboard (e.g. `'Payments'`).",
+    "Dashboard.visibility": "Ignored in the document, with a warning. The save request's own `visibility` (`'private'` or `'team'`) says who can view a new dashboard. Without it, one a person creates is private and one an API key creates is the team's.",
+    "Dashboard.owner": "Ignored in the document, with a warning. A dashboard belongs to the person who creates it, and one an API key creates belongs to nobody. Struct's answers name the owner beside the document.",
+    "Dashboard.author": "Ignored in the document, with a warning. Struct records who saved each version from the credential of the save, and its answers name them beside the document.",
+    "Dashboard.version": "Ignored in the document, with a warning: the saved text keeps what was sent. Struct numbers each saved version, and its answers give the number beside the document.",
+    "Dashboard.saved_at": "Ignored in the document, with a warning: the saved text keeps what was sent. Struct's answers give the time each version was saved beside the document. An ISO-8601 timestamp with explicit timezone offset or 'Z' (seconds optional, e.g. '2026-11-21T12:15-08:00').",
+    "Dashboard.link": "Ignored in the document, with a warning: the saved text keeps what was sent. Struct's answers give the dashboard's permanent URL beside the document.",
+    "Dashboard.variables": "Top-level variable pickers bound as JSON values into query filters.",
+    "Dashboard.time": "Default time range for the dashboard (relative `{range}` or absolute `{from, to}`).",
+    "Dashboard.queries": "Named StructQL query documents shared by panels (no `range`, no raw SQL; at most 30).",
+    "Dashboard.queries#": "Identifier of a named StructQL query declared under top-level `queries`.",
+    "Dashboard.panels": "Map of panel ID to panel specification (at most 30 panels, narrative and status included).",
+    "Dashboard.panels#": "Identifier of a panel declared under top-level `panels`.",
+    "Dashboard.layout": "Top-level row layout (a dashboard has exactly one of `layout`, `sections` or `tabs`).",
+    "Dashboard.layout[]": "One horizontal row of 1 to 12 cells, each a panel (`'id'` or `'id:N'`) or a stack of panels, splitting the row by their shares (default 1 each).",
+    "Dashboard.layout[][]|0": "Panel id with optional positive integer row share, e.g. 'error-rate:2' or 'finding'.",
+    "Dashboard.sections": "Named collapsible sections, each with its own row layout (a dashboard has exactly one of `layout`, `sections` or `tabs`).",
+    "Dashboard.tabs": "Named pages, 1 to 10, each with its own `layout` or `sections`. A dashboard has exactly one of `layout`, `sections` or `tabs`. The panel and query limits are for the whole dashboard, across its tabs.",
+    "Panel.title": "Panel title shown in the card header.",
+    "Panel.height": "Panel height: `'s'` (small), `'m'` (medium, default) or `'l'` (large), or a whole number of 16 px units from 4 to 30.",
+    "Panel.height|1": "Height as a whole number of 16 px units, 4 to 30 (64 to 480 px); 's', 'm' and 'l' are 8, 12 and 18. Write the name when it is one of those. A height is a minimum: a row is as tall as its tallest cell, and a stack as its panels together.",
+    "Panel.time": "Optional per-panel time override (always displays a visible badge in the UI): the panel is read over it, and a save checks the panel over it too.",
+    "Panel.empty_text": "Message shown when the panel's query succeeds with no matching data.",
+    "AbsoluteTimeRange": "Explicit fixed interval with timezone-aware ISO-8601 endpoints.",
+    "AbsoluteTimeRange.from": "Inclusive start timestamp (ISO-8601 with timezone).",
+    "AbsoluteTimeRange.to": "Exclusive end timestamp (ISO-8601 with timezone).",
+    "Actor": "Person or AI agent owning a dashboard or authoring a version.",
+    "Actor.type": "Whether the actor is a person or an agent.",
+    "Actor.name": "Display name of the person or agent.",
+    "Actor.via": "How an agent gained access (e.g. \"Priya's MCP connection\").",
+    "AreaLayer": "Filled area mark over a `time_series` query.",
+    "AreaLayer.query": "Name of a `time_series` query in top-level `queries`.",
+    "AreaLayer.role": "Semantic role for the series (`primary`, `error`, `baseline`, `series`, etc.). Never a color.",
+    "AreaLayer.roles": "Pin specific group values to semantic roles (e.g. `{\"error\": \"error\"}`).",
+    "AreaLayer.shift": "Positive duration such as '30s', '5m', '3h', '7d', or '1w' (at most 366 days).",
+    "AreaLayer.label": "Legend label override for this layer.",
+    "AreaLayer.mark": "Draws a filled area under the line.",
+    "BarLayer": "Time-bucketed bar mark over a `time_series` query.",
+    "BarLayer.query": "Name of a `time_series` query in top-level `queries`.",
+    "BarLayer.role": "Semantic role for the series (`primary`, `error`, `baseline`, `series`, etc.). Never a color.",
+    "BarLayer.roles": "Pin specific group values to semantic roles (e.g. `{\"error\": \"error\"}`).",
+    "BarLayer.shift": "Positive duration such as '30s', '5m', '3h', '7d', or '1w' (at most 366 days).",
+    "BarLayer.label": "Legend label override for this layer.",
+    "BarLayer.mark": "Draws one bar per time step.",
+    "BarLayer.stack": "When true, stacks grouped series per time step.",
+    "BarsPanel": "Ranked horizontal bars comparing categories side by side. Accepts: `table`, grouped `scalar`.",
+    "BarsPanel.type": "Panel type: ranked category bar list.",
+    "BarsPanel.query": "Name of a `table` or grouped `scalar` query in top-level `queries`.",
+    "BarsPanel.unit": "Display unit for numeric axes and values (e.g. 'percent', 'ms', 's', 'bytes', 'count', 'rate', 'usd', or a StructQL UCUM unit such as '%', 'By', '{count}').",
+    "BarsPanel.max_series": "Most named bars shown (1 to 20; default 5). The groups past it are added up into an `Other` bar only when the measure is a grouped `count()` or `sum(...)` of traces or logs, not a formula or `perEntity`, and the answer is complete: every group returned, each with a number, and every name checked. Otherwise, as for `avg(duration)`, `rate()` or a percentile, they are hidden and the panel says how many.",
+    "ChartPanel": "Layered chart: `time_series` for line, area and bar; `raw` for event markers.",
+    "ChartPanel.type": "Panel type: layered time-series chart.",
+    "ChartPanel.unit": "Display unit for numeric axes and values (e.g. 'percent', 'ms', 's', 'bytes', 'count', 'rate', 'usd', or a StructQL UCUM unit such as '%', 'By', '{count}').",
+    "ChartPanel.max_series": "Most named series each line, area or bar layer draws (1 to 5; default 5), with its pinned `roles` counted; a layer with role `series` draws at most 3 groups that aren't pinned. The series past that are added up into `Other` only when they are a grouped `count()` or `sum(...)` of traces or logs, not a formula or `perEntity`. Otherwise, as for `rate()`, `avg(duration)` or a percentile, or with more pinned series than the limit, the whole chart shows an error in place of its marks: filter the query to fewer groups.",
+    "ChartPanel.layers": "Ordered stack of chart marks (`line`, `area`, `bar`, `rule`, `event`).",
+    "DashboardQueryDoc": "A StructQL query document inside a dashboard.\n\nQueries never carry ``range``: the dashboard's ``time`` (or a panel's ``time`` override)\nsupplies the time range when the query runs.",
+    "DashboardQueryDoc.version": "StructQL document version (defaults to `struct-condition/1`).",
+    "DashboardQueryDoc.kind": "Must be `'query'`.",
+    "DashboardQueryDoc.result": "Shape of the result: scalar, time_series, table, raw, trace, distribution, or fields.",
+    "DashboardQueryDoc.queries": "Named StructQL sub-queries (at most 6).",
+    "DashboardQueryDoc.traceOperators": "Trace-structure operators over traces sub-queries (at most 2). Not supported yet: a save refuses them.",
+    "DashboardQueryDoc.formulas": "Optional arithmetic formulas combining sub-queries (`unit` required).",
+    "DashboardQueryDoc.output": "Which sub-query or formula name(s) to return; defaults to the last formula or sole query.",
+    "DashboardQueryDoc.step": "Positive duration such as '30s', '5m', '3h', '7d', or '1w' (at most 366 days).",
+    "DashboardQueryDoc.traceId": "Exact trace ID to load for a `trace` result.",
+    "DashboardQueryDoc.field": "Numeric field to bucket for a `distribution` result (e.g. `'duration'`).",
+    "DashboardQueryDoc.buckets": "Number of equal-width buckets for a `distribution` result (2 to 100).",
+    "DashboardSubQuery": "One named StructQL sub-query inside a dashboard query document (no raw SQL).",
+    "DashboardSubQuery.name": "Sub-query name referenced by formulas, `output`, or `order`.",
+    "DashboardSubQuery.signal": "Telemetry signal to read: `traces`, `logs`, or `metrics`.",
+    "DashboardSubQuery.filter": "StructQL filter expression; may reference dashboard variables as `$name`.",
+    "DashboardSubQuery.aggregation": "Aggregation expression for traces/logs, e.g. `count()` or `avg(duration)` (both can read Struct's rollups; see `x-rollups`) or `p95(duration)` (a percentile, which reads raw rows).",
+    "DashboardSubQuery.metric": "Metric reducer (`metric`, `time`, `space`); required when `signal` is `metrics`.",
+    "DashboardSubQuery.perEntity": "Two-stage aggregation: aggregate per entity first, then across entities.",
+    "DashboardSubQuery.groupBy": "Up to 4 fields to group results by.",
+    "DashboardSubQuery.having": "Filter applied after aggregation (e.g. `count() >= 100`).",
+    "DashboardSubQuery.shift": "Positive duration such as '30s', '5m', '3h', '7d', or '1w' (at most 366 days).",
+    "DashboardSubQuery.select": "Fields to return for `raw` queries, or fields whose top values to return for `fields` queries.",
+    "DashboardSubQuery.order": "Ordering terms for `table` and `raw` results.",
+    "DashboardSubQuery.limit": "Maximum rows returned (1 to 1000).",
+    "EventLayer": "Point or range event markers from a `raw` query.",
+    "EventLayer.mark": "Draws a vertical marker or range for each event row.",
+    "EventLayer.query": "Name of a `raw` query in top-level `queries`. Select exactly [timestamp, text label field, optional end field] in order. The end is an RFC 3339 timestamp or trace `duration` in milliseconds.",
+    "EventLayer.role": "Semantic role for event markers (defaults to `'event'`).",
+    "EventLayer.label": "Optional legend label for the event markers.",
+    "FieldsPanel": "Top field values across matching rows. Accepts: `fields`.",
+    "FieldsPanel.type": "Panel type: top values for selected telemetry fields.",
+    "FieldsPanel.query": "Name of a `fields` query in top-level `queries`. Its output must name the fields to show in `select`: a save refuses a Fields panel without it.",
+    "FieldsPanel.top": "Number of top values shown per field (1 to 20; default 5).",
+    "HeatmapPanel": "Time-bucketed distribution heatmap. Accepts: `distribution` (with `step`).",
+    "HeatmapPanel.type": "Panel type: distribution over time (requires `step` on distribution query).",
+    "HeatmapPanel.query": "Name of a time-bucketed `distribution` query in top-level `queries`.",
+    "HeatmapPanel.unit": "Display unit for numeric axes and values (e.g. 'percent', 'ms', 's', 'bytes', 'count', 'rate', 'usd', or a StructQL UCUM unit such as '%', 'By', '{count}').",
+    "HeatmapPanel.role": "Count colors only. Omit for the default teal scale. Use 'ok' (green) for a distribution of successes or 'error' (red) for failures. The role does not filter the query.",
+    "HistogramMarker": "Vertical reference marker on a `histogram` panel (from a `scalar` query or fixed numeric `value`).",
+    "HistogramMarker.query": "Identifier of a named StructQL query declared under top-level `queries`.",
+    "HistogramMarker.value": "Fixed numeric x-axis position for the marker.",
+    "HistogramMarker.role": "Semantic role for the marker line (defaults to `'threshold'`).",
+    "HistogramMarker.label": "Label shown next to the marker (e.g. `'p95'`).",
+    "HistogramPanel": "Distribution histogram over the full time range. Accepts: `distribution`.",
+    "HistogramPanel.type": "Panel type: value distribution histogram.",
+    "HistogramPanel.query": "Name of a `distribution` query in top-level `queries`.",
+    "HistogramPanel.unit": "Display unit for numeric axes and values (e.g. 'percent', 'ms', 's', 'bytes', 'count', 'rate', 'usd', or a StructQL UCUM unit such as '%', 'By', '{count}').",
+    "HistogramPanel.markers": "Optional vertical markers (e.g. p95 from a `scalar` query).",
+    "LayoutStack": "Panels stacked top to bottom in one row cell: one of the row's 12 cells, as tall as its panels.",
+    "LayoutStack.stack": "2 to 4 panel ids, top to bottom: plain ids, without a ':N' share. A panel is placed at most once in the dashboard; one placed nowhere saves with a warning.",
+    "LayoutStack.stack[]": "Identifier of a panel declared under top-level `panels`.",
+    "LayoutStack.share": "The stack's whole-number share of the row, as ':N' is for one panel (default 1).",
+    "LineLayer": "Line mark over a `time_series` query.",
+    "LineLayer.query": "Name of a `time_series` query in top-level `queries`.",
+    "LineLayer.role": "Semantic role for the series (`primary`, `error`, `baseline`, `series`, etc.). Never a color.",
+    "LineLayer.roles": "Pin specific group values to semantic roles (e.g. `{\"error\": \"error\"}`).",
+    "LineLayer.shift": "Positive duration such as '30s', '5m', '3h', '7d', or '1w' (at most 366 days).",
+    "LineLayer.label": "Legend label override for this layer.",
+    "LineLayer.mark": "Draws one line per series.",
+    "MetricAggregation": "Per original series over the window (time), then across series (space).",
+    "MetricAggregation.space": "sum, avg, min, max, or a percentile: p and a number strictly between 0 and 100 with at most two decimals (p50, p95, p99.9, p99.99).",
+    "NarrativePanel": "Markdown prose with live query values (`{{query.value | formatter}}`).\n\nAccepts values from `scalar`, `table`, `time_series`, and `.count` from `raw`.",
+    "NarrativePanel.type": "Panel type: markdown text with live `{{query.value | formatter}}` tokens.",
+    "NarrativePanel.markdown": "Markdown template referencing query values via `{{query.value}}` or `{{query.value | formatter}}`.",
+    "NarrativePanel.fallback": "Text shown when a token has no data or errors (defaults to em dash `'—'`).",
+    "PerEntity": "Aggregate per entity first; the query's aggregation then runs across entities.",
+    "RelativeTimeRange": "Relative rolling window ending now (e.g. `{\"range\": \"3h\"}`).",
+    "RelativeTimeRange.range": "Rolling lookback duration such as '15m', '3h', or '7d'.",
+    "RuleLayer": "Horizontal threshold/reference line at a fixed `y` value.",
+    "RuleLayer.mark": "Draws a flat reference rule line.",
+    "RuleLayer.y": "Fixed y-axis value for the rule line.",
+    "RuleLayer.role": "Semantic role for the rule (defaults to `'threshold'`).",
+    "RuleLayer.label": "Optional label drawn beside the rule line.",
+    "Section": "Named, optionally collapsed section of rows. Collapsed sections defer queries until opened.",
+    "Section.title": "Section heading.",
+    "Section.collapsed": "When true, starts collapsed and defers its panels' queries until opened.",
+    "Section.layout": "Rows of panel references inside this section.",
+    "Section.layout[]": "One horizontal row of 1 to 12 cells, each a panel (`'id'` or `'id:N'`) or a stack of panels, splitting the row by their shares (default 1 each).",
+    "Section.layout[][]|0": "Panel id with optional positive integer row share, e.g. 'error-rate:2' or 'finding'.",
+    "Section.repeat": "Draw the section once per value of a variable. Only a section repeats. Put the variable's placeholder (for example `$service`) in `title`, or the viewer adds the value after it.",
+    "SectionRepeat": "One copy of the section per selected value of a variable, or per top value when the choice is All.\n\nIn a copy the variable means that one value, in the section's title and in its panels' queries.",
+    "SectionRepeat.variable": "Name of a variable under top-level `variables` whose field has discrete values (not a number or a time).",
+    "SectionRepeat.max": "The most copies drawn (1 to 10). Each panel and query of the section counts `max` times against the dashboard's limits.",
+    "SloPanel": "An SLO's error budget over the SLO's own window (7, 30 or 90 days), read from Struct's SLOs: one SLO, or every\nSLO of a service. It runs no query and takes no `time`; a save checks only that a named SLO exists.",
+    "SloPanel.time": "Not taken: each SLO is read over its own window, so a save refuses an SLO panel with a `time`.",
+    "SloPanel.type": "Panel type: an SLO's error budget left over its window, from Struct's SLOs.",
+    "SloPanel.slo": "The id of one of this installation's SLOs (exactly one of `slo` or `service`). A save refuses an id this installation has no SLO for; the SLO's own window applies, not the dashboard's time.",
+    "SloPanel.service": "A service name: the panel shows every SLO of that service (exactly one of `slo` or `service`).",
+    "StatCompare": "Historical comparison badge on a `stat` panel (e.g. `+2.3 pts vs 1w earlier`).",
+    "StatCompare.shift": "Duration to shift the comparison window back (e.g. `'1w'`).",
+    "StatPanel": "Single big number (or small tile per group up to 6 groups). Accepts: `scalar`.",
+    "StatPanel.type": "Panel type: single number / grouped stat tiles (at most 6 groups).",
+    "StatPanel.query": "Name of a `scalar` query in top-level `queries`.",
+    "StatPanel.unit": "Display unit for numeric axes and values (e.g. 'percent', 'ms', 's', 'bytes', 'count', 'rate', 'usd', or a StructQL UCUM unit such as '%', 'By', '{count}').",
+    "StatPanel.compare": "Optional comparison against an earlier window.",
+    "StatPanel.threshold": "Optional threshold highlighting rule using a semantic role.",
+    "StatPanel.trend": "Identifier of a named StructQL query declared under top-level `queries`.",
+    "StatThreshold": "Threshold coloring trigger on a `stat` panel (semantic role, never a color).",
+    "StatThreshold.value": "Fixed numeric threshold value.",
+    "StatThreshold.role": "Semantic role applied when the stat breaches the threshold (defaults to `'error'`).",
+    "StatusPanel": "Service health summary read directly from Struct's monitors (no StructQL query).",
+    "StatusPanel.type": "Panel type: service monitor health table.",
+    "StatusPanel.from": "Must be `'monitors'` (reads Struct's monitors directly; takes no query).",
+    "StatusPanel.services": "Optional list of service names to display; omit to include all monitored services.",
+    "Tab": "A named page of the dashboard. Variables and the time range apply to every tab.",
+    "Tab.title": "Tab name, unique in the dashboard (ignoring case and surrounding spaces), so a link can name the tab.",
+    "Tab.layout": "The tab's rows (exactly one of `layout` or `sections`).",
+    "Tab.layout[]": "One horizontal row of 1 to 12 cells, each a panel (`'id'` or `'id:N'`) or a stack of panels, splitting the row by their shares (default 1 each).",
+    "Tab.layout[][]|0": "Panel id with optional positive integer row share, e.g. 'error-rate:2' or 'finding'.",
+    "Tab.sections": "The tab's sections (exactly one of `layout` or `sections`).",
+    "TablePanel": "Tabular view of rows (traces, grouped aggregates, or log lines). Accepts: `raw`, `table`.\n\nThere is no separate ``logs`` panel type in v1: logs use ``table`` (e.g. with ``wrap: \"body\"``).\nTables grow vertically to fit rows up to ``TABLE_MAX_GROW_ROWS`` (20 visible rows by default,\nconfigurable up to 100 via ``max_rows``) before scrolling.",
+    "TablePanel.type": "Panel type: rows of traces, logs, or grouped aggregates.",
+    "TablePanel.query": "Name of a `raw` or `table` query in top-level `queries`.",
+    "TablePanel.wrap": "Column name (or list of column names) whose text wraps across lines, e.g. `'body'` for logs.",
+    "TablePanel.max_rows": "Maximum visible rows the table may grow to before scrolling (default 20; hard cap 100).",
+    "TraceFlamegraphPanel": "Single-trace span flame graph (v1). Accepts: `trace`, or `raw` (with `trace_id` + `pick`).\n\nMerged multi-trace flame graphs (``scope: \"aggregate\"``) are v2 and rejected in v1.",
+    "TraceFlamegraphPanel.type": "Panel type: single-trace span flame graph (v1).",
+    "TraceFlamegraphPanel.query": "Name of a `trace` query, or a `raw` query with `trace_id` when `pick` is set.",
+    "TraceFlamegraphPanel.pick": "Which trace to select from a `raw` query (`slowest`, `latest`, or `first`). Omit for a `trace` query.",
+    "TraceFlamegraphPanel.scope": "v1 supports single-trace flame graphs only (`'single'`). `'aggregate'` is v2.",
+    "TraceWaterfallPanel": "Single-trace span timeline. Accepts: `trace`, or `raw` (with `trace_id` + `pick`).",
+    "TraceWaterfallPanel.type": "Panel type: single-trace waterfall timeline.",
+    "TraceWaterfallPanel.query": "Name of a `trace` query, or a `raw` query with `trace_id` when `pick` is set.",
+    "TraceWaterfallPanel.pick": "Which trace to select from a `raw` query (`slowest`, `latest`, or `first`). Omit for a `trace` query.",
+    "Variable": "Dashboard variable picker substituted as a bound JSON value (never spliced into query text).",
+    "Variable.name": "Variable identifier referenced as `$name` inside query filters.",
+    "Variable.field": "Telemetry field whose top values populate the picker.",
+    "Variable.label": "Optional human-readable label for the picker; defaults to `name`.",
+    "Variable.multi": "When true, allows selecting multiple values and binds as a JSON array for `IN $var`.",
+    "Variable.default": "Default value (or a nonempty list when `multi` is true). Use `'all'` to drop the filter predicate."
+  },
+  "defaults": {
+    "Panel.height": "m",
+    "BarLayer.stack": false,
+    "BarsPanel.max_series": 5,
+    "ChartPanel.max_series": 5,
+    "DashboardQueryDoc.version": "struct-condition/1",
+    "EventLayer.role": "event",
+    "FieldsPanel.top": 5,
+    "HistogramMarker.role": "threshold",
+    "LayoutStack.share": 1,
+    "NarrativePanel.fallback": "—",
+    "OrderBy.direction": "desc",
+    "RuleLayer.role": "threshold",
+    "Section.collapsed": false,
+    "StatThreshold.role": "error",
+    "TraceFlamegraphPanel.scope": "single",
+    "TraceOperator.aggregation": "count()",
+    "Variable.multi": false
+  },
+  "keywords": {
+    "Dashboard.link": {
+      "format": "uri"
+    },
+    "TablePanel": {
+      "x-height-grow-cap": {"default_max_rows": 20, "max_rows_limit": 100}
+    }
+  },
+  "guide": {
+    "x-panel-accepted-results": {
+      "stat": ["scalar"],
+      "chart": ["time_series", "raw"],
+      "bars": ["table", "scalar"],
+      "table": ["raw", "table"],
+      "heatmap": ["distribution"],
+      "histogram": ["distribution"],
+      "trace.waterfall": ["trace", "raw"],
+      "trace.flamegraph": ["trace", "raw"],
+      "narrative": ["scalar", "table", "time_series", "raw"],
+      "status": [],
+      "slo": [],
+      "fields": ["fields"]
+    },
+    "x-limits": {
+      "grouped_stat_max_groups": 6,
+      "table_max_grow_rows": 20,
+      "trace_snapshot_max_spans": 1000
+    },
+    "x-layout": {
+      "height_unit_px": 16,
+      "height_presets": {"s": 8, "m": 12, "l": 18}
+    },
+    "x-narrative": {
+      "values": [
+        "first",
+        "last",
+        "min",
+        "max",
+        "avg",
+        "sum",
+        "count",
+        "min_at",
+        "max_at",
+        "change",
+        "top.<field>",
+        "top.share"
+      ],
+      "formatters": [
+        "number",
+        "compact",
+        "pct",
+        "duration",
+        "rate",
+        "bytes",
+        "time",
+        "date",
+        "delta"
+      ]
+    },
+    "x-v1-drilldowns": {
+      "custom_drilldowns_supported": false,
+      "built_in": [
+        {
+          "action": "open_in_explore",
+          "scope": "query_panels",
+          "behavior": "The panel's menu opens its query in Explore over the panel's time range, and lists a chart's layers and a histogram's queries one by one. Narrative, status and SLO panels have no such entry."
+        },
+        {
+          "action": "open_point_in_explore",
+          "scope": "chart_panel",
+          "behavior": "Clicking a point of a chart opens that layer's query in Explore, narrowed to the 5 minutes around the point."
+        }
+      ],
+      "deferred_keys": ["drilldown", "links"]
+    },
+    "x-v2-deferred": {
+      "panel_types": ["trace.sandwich"],
+      "trace_flamegraph_scopes": ["aggregate"],
+      "panel_keys": ["drilldown", "links"]
+    },
+    "x-rollups": {
+      "note": "A scalar, time_series or table query can read Struct's per-minute and hourly rollups, fast at any time range, when its aggregation is one of aggregations for its signal and every field it filters or groups by is one of fields for that signal, or another name for the same value (http.status_code for http.response.status_code, resource.deployment.environment.name for resource.deployment.environment); describe_telemetry marks these fields rollup: true in this installation's own telemetry. Even then it reads raw rows if it uses EXISTS on an attribute, an IN query(...) filter, perEntity, a having on another aggregation, a time-series step that isn't whole minutes or full-text search of log bodies, and time outside the whole buckets a rollup has computed and still keeps (the latest minute or two, partial minutes at a range's edges, data past its retention) reads raw rows either way. Every other query, every metrics query for now and every result that returns rows (raw, trace, distribution, fields) read raw rows, slower the longer the range, so raw tables, chart events, the trace panels, heatmaps, histograms and fields panels never use rollups. The plan in every query answer gives each query's source and, for raw rows, the reason. Every query in examples plans to a rollup; each is keyed by a panel type that shows it.",
+      "examples": {
+        "stat": {
+          "kind": "query",
+          "result": "scalar",
+          "queries": [
+            {
+              "name": "errors",
+              "signal": "traces",
+              "aggregation": "count()",
+              "filter": "service.name = 'checkout-api' AND kind = 'server' AND status = 'error'"
+            },
+            {
+              "name": "requests",
+              "signal": "traces",
+              "aggregation": "count()",
+              "filter": "service.name = 'checkout-api' AND kind = 'server'"
+            }
+          ],
+          "formulas": [
+            {"name": "error_rate", "expression": "errors / requests * 100", "unit": "%"}
+          ]
+        },
+        "chart": {
+          "kind": "query",
+          "result": "time_series",
+          "step": "5m",
+          "queries": [
+            {
+              "name": "requests",
+              "signal": "traces",
+              "aggregation": "count()",
+              "groupBy": ["http.route"],
+              "filter": "service.name = 'checkout-api' AND kind = 'server'"
+            }
+          ]
+        },
+        "bars": {
+          "kind": "query",
+          "result": "table",
+          "queries": [
+            {
+              "name": "latency",
+              "signal": "traces",
+              "aggregation": "avg(duration)",
+              "groupBy": ["span.name"],
+              "filter": "service.name = 'checkout-api'",
+              "order": [
+                {"by": "latency", "direction": "desc"}
+              ],
+              "limit": 5
+            }
+          ]
+        },
+        "table": {
+          "kind": "query",
+          "result": "table",
+          "queries": [
+            {
+              "name": "errors",
+              "signal": "logs",
+              "aggregation": "count()",
+              "groupBy": ["service.name", "severity_text"],
+              "filter": "severity_number >= 17",
+              "order": [
+                {"by": "errors", "direction": "desc"}
+              ],
+              "limit": 20
+            }
+          ]
+        }
+      }
+    }
+  }
+}

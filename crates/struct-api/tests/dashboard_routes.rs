@@ -41,12 +41,15 @@ struct Answer {
     json: Value,
 }
 
+/// One request; an empty `key` sends no credential.
 async fn send(router: &Router, method: &str, path: &str, key: &str, body: Option<Value>) -> Answer {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", "localhost")
-        .header("authorization", format!("Bearer {key}"));
+        .header("host", "localhost");
+    if !key.is_empty() {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
     let body = match body {
         Some(body) => {
             request = request.header("content-type", "application/json");
@@ -250,6 +253,59 @@ async fn a_key_reads_and_writes_only_with_its_dashboard_scopes() {
         let answer = send(&router, method, &path, &writer, None).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method} {path}");
     }
+}
+
+#[tokio::test]
+async fn the_schema_takes_a_dashboard_reader_and_every_answer_of_it_is_private() {
+    let (app, admin) = app(None, None).await;
+    let keys = router(InstallationKeys::new(app.clone()), Limits::default());
+    let people = router(People { app }, Limits::default());
+    let reader = api_key(&keys, &admin, &["dashboards:read"]).await;
+    let other = api_key(&keys, &admin, &["monitors:read"]).await;
+    for (router, method, key, status, code) in [
+        (&keys, "GET", admin.as_str(), 200, Value::Null),
+        (&keys, "GET", &reader, 200, Value::Null),
+        (&people, "GET", "bo", 200, Value::Null),
+        (&keys, "GET", &other, 403, json!("api_key_scope_required")),
+        (&keys, "GET", "", 401, Value::Null),
+        (&keys, "POST", &reader, 405, Value::Null),
+    ] {
+        let answer = send(router, method, "/api/dashboard-schema", key, None).await;
+        assert_eq!(answer.status, status, "{method}: {}", answer.json);
+        assert_eq!(answer.json["detail"]["code"], code, "{status}");
+        let format = &answer.json["schema"]["x-format"];
+        assert_eq!(format == "struct.dashboard/v1", status == 200, "{status}");
+        assert_eq!(answer.cache.as_deref(), Some("private, no-store"));
+    }
+}
+
+#[tokio::test]
+async fn a_heatmap_keeps_the_roles_the_viewer_colors_and_takes_no_other() {
+    let (router, admin) = server(None).await;
+    let list = "/api/dashboards";
+    let mut document: Value = serde_json::from_str(&board("Latency")).unwrap();
+    document["queries"]["size"] = json!({"kind": "query", "result": "distribution", "step": "5m",
+        "field": "duration", "buckets": 20, "queries": [{"name": "d", "signal": "traces"}]});
+    document["panels"]["depth"]["type"] = json!("heatmap");
+    for role in [None, Some("ok"), Some("error")] {
+        if let Some(role) = role {
+            document["panels"]["depth"]["role"] = json!(role);
+        }
+        let body = Some(json!({"document": document.to_string()}));
+        let saved = send(&router, "POST", list, &admin, body).await;
+        assert_eq!(saved.status, StatusCode::CREATED, "{}", saved.json);
+        let id = saved.json["dashboard"]["dashboard"]["id"].as_str().unwrap();
+        let read = send(&router, "GET", &format!("{list}/{id}"), &admin, None).await;
+        assert_eq!(read.json["documentText"], document.to_string());
+    }
+    document["panels"]["depth"]["role"] = json!("primary");
+    let body = Some(json!({"document": document.to_string()}));
+    let refused = send(&router, "POST", list, &admin, body).await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let at = &refused.json["detail"]["errors"][0]["where"];
+    assert_eq!(at, "/panels/depth/role", "{}", refused.json);
+    let listed = send(&router, "GET", list, &admin, None).await;
+    assert_eq!(listed.json["dashboards"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test]

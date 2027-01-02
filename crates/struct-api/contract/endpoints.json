@@ -210,6 +210,7 @@
     {"method": "GET", "path": "/dashboard-home", "group": "dashboards", "status": "first_release", "credential": "admin"},
     {"method": "PUT", "path": "/dashboard-home", "group": "dashboards", "status": "first_release", "credential": "admin"},
     {"method": "GET", "path": "/dashboard-folders", "group": "dashboards", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/dashboard-schema", "group": "dashboards", "status": "first_release", "credential": "key:dashboards:read"},
     {"method": "GET", "path": "/explore/saved-queries", "group": "explore", "status": "first_release", "credential": "person"},
     {"method": "POST", "path": "/explore/saved-queries", "group": "explore", "status": "first_release", "credential": "person"},
     {"method": "PATCH", "path": "/explore/saved-queries/{query_id}", "group": "explore", "status": "first_release", "credential": "person"},

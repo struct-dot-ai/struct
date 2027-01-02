@@ -183,7 +183,7 @@ changes and deletes answers call for call as `struct-api`'s in-memory store does
 once into the last place keep exactly one, and the document is kept as written.
 
 `tests/dashboards_postgres.rs` runs `PgDashboardStore` the same way, through the router: each of
-the 15 dashboard routes reads and writes its rows, a retried create keeps one dashboard, six
+the 15 dashboard routes that read or write rows does so, a retried create keeps one dashboard, six
 concurrent saves of one version keep exactly one, and an SLO panel is refused until the `slos` table
 holds its SLO.
 
