@@ -71,7 +71,7 @@ Copy all three skill directories from [`plugins/struct/skills`](https://github.c
 - `.cursor/skills/struct-debug/` (`SKILL.md`, `references/observations.md`, `references/monitors-and-friction.md`, `LICENSE`)
 - `.cursor/skills/struct-query/` (`SKILL.md`, `references/query-language.md`, `LICENSE`)
 
-For other clients, use the client's documented skills directory. Preserve any local edits to existing skills. For a client that accepts only one file per skill, append the notice to `SKILL.md` and keep the YAML frontmatter at the top.
+For other clients, use the client's documented skills directory. Preserve any local edits to existing skills. Clients that accept only one file per skill cannot load the `references/` directories; follow the [legacy 0.3.x single-file instructions](/quickstart#reuse-the-observability-skill) instead.
 
 **Upgrading from a manual `struct-observability` install:** Copy `struct-setup`, `struct-debug` and `struct-query` (with their `references/` files and `LICENSE`) into your skills directory, update any prompts or runbooks that name `struct-observability` to use the matching skill, and remove the old `struct-observability` directory once nothing references it (or temporarily replace it with the 0.6.0 deprecated pointer).
 
