@@ -123,6 +123,33 @@ describe('records from a worker thread', () => {
     expect([next.lost, next.refused]).toEqual([{}, {}]);
   });
 
+  it('count only rejected records when notifying the main thread throws', () => {
+    const block = memory().claim(1)!, reader = new RecordReader(block);
+    let calls = 0, expected = 0;
+    const writer = new RecordWriter(block, () => {
+      calls++;
+      throw new Error('notification failed');
+    });
+    const work = entry('work', [STRING]), values = ['x'.repeat(1024)];
+    for (let i = 0; i < 300; i++) {
+      writer.write(new EventRecord(work, i, null, null, 0, values));
+      if (block.pending() > RING_BYTES / 2) expected++;
+    }
+    const kept = new Kept();
+    expect(reader.read(kept)).toBe(true);
+    expect(kept.records.length).toBeGreaterThan(128);
+    expect(kept.records.length).toBeLessThan(300);
+    expect(kept.records.map(r => (r as EventRecord).time)).toEqual([...kept.records.keys()]);
+    expect(kept.lost).toEqual({ 'obs_work queue_full': 300 - kept.records.length });
+    expect(calls).toBe(expected);
+    writer.write(new EventRecord(work, 300, null, null, 0, values));
+    const next = new Kept();
+    expect(reader.read(next)).toBe(true);
+    expect(next.records.map(r => (r as EventRecord).time)).toEqual([300]);
+    expect(next.lost).toEqual({});
+    expect(calls).toBe(expected);
+  });
+
   it('wait in the block while the main thread has no room, and lose nothing', () => {
     const block = memory().claim(1)!;
     const writer = new RecordWriter(block), reader = new RecordReader(block);

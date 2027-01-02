@@ -64,13 +64,21 @@ export class RecordWriter {
       if (record instanceof SpanRecord) this.span(record);
       else this.event(record);
       const sent = this.send(SPARE_BYTES);
-      if (this.block.pending() > RING_BYTES / 2) this.onFull?.();
+      if (this.block.pending() > RING_BYTES / 2) this.notify();
       if (sent) return;
       reason = this.out.n > RING_BYTES - SPARE_BYTES ? 'record_too_large' : 'queue_full';
     } catch (error) {
       if (error === NO_ROOM) reason = 'queue_full';
     }
     this.lose(record instanceof SpanRecord ? record.contributions[0].entry : record.entry, reason);
+  }
+
+  private notify(): void {
+    try {
+      this.onFull?.();
+    } catch {
+      return;
+    }
   }
 
   /** Counts a refusal, of one definition when `id` (and the same in `hex`) names it. */
