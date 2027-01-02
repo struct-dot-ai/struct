@@ -158,6 +158,12 @@ moving the end once all its bytes are in place. The main thread alone reads them
 and frees a block only once its worker has ended. Two workers never write to the same place, except
 for numbers they add to atomically.
 
+Workers encode event fields, span fields and span links once, in the batch format. The main thread
+copies the bytes of each record it queues, not the rest of the worker's messages. It copies those
+fields and links into the batch without decoding them. A worker numbers up to 4,096 definitions
+before reusing numbers. Start a new set before numbering a span if its contributions might not fit
+in the current set. A loss already named keeps its original definition when numbers are reused.
+
 Publish configuration beside the last one, which a worker may still be reading, and number it. What a
 worker copied or looked up counts only if no later publication had begun to replace it. Otherwise the
 worker looks again. Then set the guard slots of every worker. A guard that finds nothing to do clears
@@ -176,8 +182,11 @@ At a limit, refuse at once and count what is lost:
 - Up to 256 workers have a block. One that finds none captures nothing and adds itself to the count of
   workers that can't. A block is free again once its worker has ended and the main thread has read what
   it left.
-- Each worker has 256 KiB for messages. It drops a message that doesn't fit and counts it in its
-  block. Reading makes room again. A count nobody takes for hours stops at about a billion.
+- Each worker has 256 KiB for messages. Leave 16 KiB free of records for naming losses. Drop a record
+  over 240 KiB as `record_too_large`, or one that would fit in an empty block but not now as
+  `queue_full`. Reading makes room again. A worker can name 959 combinations of reason and
+  Observation. If it has no space to name another, count the loss as `queue_full` without an
+  Observation. A count nobody takes for hours stops at about a billion.
 - The main thread's limits on open calls, and on the pairs, start values and spans they hold, count
   only its own. All workers together get half of each on top, so all threads hold at most one and a
   half times a limit. A worker that wants more first writes what it wants to hold and then adds up all
@@ -188,7 +197,10 @@ At a limit, refuse at once and count what is lost:
 - Configuration that doesn't fit its memory stops capture in every worker and adds one to the count of
   workers that can't. The next one that fits starts it again.
 
-See the tests `keeps every whole message of a worker terminated while it writes, and counts those with
+See the tests `keep all contributions of a span in one set of definition numbers`,
+`keep only the bytes of queued records across partial reads`,
+`still say how many were lost or refused when there is no room to say whose, or why`,
+`keeps every whole message of a worker terminated while it writes, and counts those with
 no room`, `gives every worker empty blocks of its own when many claim at once, also those ended workers
 had`, `hands a worker whole publications only, however often the main thread replaces them`,
 `never lets workers together hold more than half of a limit, wherever another one comes in between`,
@@ -197,6 +209,8 @@ had`, `hands a worker whole publications only, however often the main thread rep
 `takes each poll over once and whole, wherever the next comes in between, so none starts expired
 configuration again` and
 `misses no call of a worker, when the main thread first asks for one and then looks`.
+
+Verified by: [worker-records.test.ts](../../sdks/node/test/observations/worker-records.test.ts)
 
 Verified by: [worker-memory.test.ts](../../sdks/node/test/observations/worker-memory.test.ts)
 
