@@ -9,6 +9,7 @@ Auto-applied by ``struct.init()`` when ``langchain-core`` is installed.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import json
@@ -17,6 +18,7 @@ import re
 import sys
 import threading
 import uuid
+import weakref
 from typing import TYPE_CHECKING, Any, Mapping, Optional, cast
 from uuid import UUID
 
@@ -719,35 +721,44 @@ class _ModelCall:
         self.before: Optional[_ModelCall] = before.func if told and "in_callback" not in told else None
         self.hid_text = told.get("hides_text", False)
         call = self
+        looked_at = 0
         while (other := call.before) is not None:
             if other.key in other.runs:
                 call = other
+                if (looked_at := looked_at + 1) == 100:  # LangSmith's tracer keeps refused calls open for good
+                    call.before = None
             else:
                 call.before = other.before
 
-    def __call__(self, hides_text: bool, in_callback: bool = False) -> bool:
-        """The key holds a ``partial`` of this: ``hides_text`` is for the requests of async text models, and
+    def __call__(self, hides_text: bool, in_callback: bool = False) -> list[Any]:
+        """The ``chat`` spans of the LangChain calls that this provider call can be for: several if nothing
+        tells which prompt of a batch it answers, none if one of them has no span.
+
+        The key holds a ``partial`` of this: ``hides_text`` is for the requests of async text models, and
         ``in_callback`` is set in a task that LangChain started for a callback."""
         running, manager = _langchain_code(sys._getframe(1))
         if running == "callback":
-            return False
+            return []
         # This key can be from an earlier call, so a model's own run decides if the stack shows it.
         # An async text model starts on another task, without a key here, and LangChain has no token
         # counts for it. Its request has the only span with them, unless an earlier call hides it.
         run = self.runs.get(str(getattr(manager, "run_id", None)))
-        if run is not None and run.span is not None:
-            return run.kind != "text" or hides_text
+        if run is not None:
+            if hasattr(manager, "get_sync"):  # an async call's own, while a tracer can keep its run ID
+                _forget_with(manager, self.runs, str(manager.run_id))
+            return [run.span] if run.span is not None and (run.kind != "text" or hides_text) else []
         # The stack doesn't show who started this task or thread, so its request counts as
         # the model's while a LangChain call that began on another one is open. LangChain's
         # OpenAI and Anthropic packages open async streams with ``asyncio.wait_for``, which
         # starts a task before Python 3.12.
         here = None if running else _task_or_thread()
+        spans: list[Any] = []
         call: Optional[_ModelCall] = None if in_callback else self
         while call is not None:
-            if call.started_on != here and call.key in call.runs:
-                return True
+            if call.started_on != here and (state := call.runs.get(call.key)) is not None:
+                spans.append(state.span)
             call = call.before
-        return False
+        return [] if None in spans else spans
 
     def ended(self) -> None:
         """For text models, what held before this call holds again, as if its key were detached. An async
@@ -758,6 +769,13 @@ class _ModelCall:
         if self.started_on == _task_or_thread() and latest is not True:
             latest = functools.partial(latest or self, hides_text=self.hid_text)
             _otel_context.attach(_otel_context.set_value(_GENAI_SUPPRESS_KEY, latest))
+
+
+def _forget_with(part: Any, runs: dict[str, _RunState], key: str) -> None:
+    """Forget a model's run once this ``part`` of its call is gone: LangChain doesn't tell its callbacks
+    that one of them refused the call or, before 1.9.2, that the call was cancelled."""
+    with contextlib.suppress(TypeError):  # not every ID can be watched
+        runs[key].call = weakref.ref(part, lambda _: runs.pop(key, None))
 
 
 def _langchain_code(frame: Any) -> tuple[Optional[str], Any]:
@@ -1054,7 +1072,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
-        from struct_sdk.core import _safe
+        from struct_sdk.core import _safe, suppress_genai_token
 
         key = str(run_id)
         parent_key = str(parent_run_id) if parent_run_id else None
@@ -1096,6 +1114,10 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         _safe(create_span, site="langchain.on_chat_model_start.create_span")
 
         if span is None:
+            def own_requests() -> None:  # or an earlier call that is still open would
+                suppress_genai_token(owner=functools.partial(_ModelCall(self._runs, key), hides_text=True))
+
+            _safe(own_requests, site="langchain.on_chat_model_start.own_requests")
             self._runs[key] = _RunState(
                 span=None,
                 effective_parent_span=parent.span,
@@ -1104,6 +1126,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
                 nearest_agent_span=self._inherited_agent_span(parent_key),
                 kind="llm",
             )
+            _forget_with(run_id, self._runs, key)
             return
 
         def set_attrs() -> None:
@@ -1133,7 +1156,6 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
         # span — the handler already owns the ``chat <model>`` span.
         # Nothing detaches it: a stream can end in another context, or after a later
         # call has started in this one, and its ``_ModelCall`` knows when it is over.
-        from struct_sdk.core import suppress_genai_token
         enrich_token = None
         try:
             enrich_token = _ModelCall(self._runs, key)
@@ -1151,6 +1173,7 @@ class StructCallbackHandler(BaseCallbackHandler):  # type: ignore[misc]  # ty: i
             enrich_token=enrich_token,
             forced_tool_name=_forced_tool_name(invocation),
         )
+        _forget_with(run_id, self._runs, key)
 
     def on_llm_start(
         self,
@@ -1741,6 +1764,8 @@ class _RunState:
         # task that runs the tool; a node's start and end callbacks are not
         # on one task, so node runs get no current span.
         "context_token",
+        # On chat runs: a weak reference to a part of the call. See _forget_with.
+        "call",
     )
 
     def __init__(

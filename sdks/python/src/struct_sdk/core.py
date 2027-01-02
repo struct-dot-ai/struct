@@ -79,6 +79,7 @@ from opentelemetry.util.types import AttributeValue
 import requests
 from requests.adapters import HTTPAdapter
 
+from struct_sdk import _anthropic_spans
 from struct_sdk._fork_safe_http import fork_safe_session
 from struct_sdk._otel_logs import (
     BatchLogRecordProcessor,
@@ -303,9 +304,14 @@ def is_genai_suppressed() -> bool:
     """Return True if a framework layer (e.g. LangChain handler) already owns
     the chat span for the current call — provider SDK patches should skip
     creating their own span."""
+    return bool(genai_owner())
+
+
+def genai_owner() -> Any:
+    """What owns the provider call being made, as ``suppress_genai_token`` was told. False for the app's own."""
     owner: Any = _otel_context.get_value(_GENAI_SUPPRESS_KEY)
     try:
-        return bool(owner() if callable(owner) else owner)
+        return owner() if callable(owner) else owner
     except Exception:  # noqa: BLE001 — never fail the host call on instrumentation
         # The app's log handler can fail too, or make a provider call of its own.
         token = _otel_context.attach(_otel_context.set_value(_GENAI_SUPPRESS_KEY, True))
@@ -315,7 +321,7 @@ def is_genai_suppressed() -> bool:
 
 
 def suppress_genai_token(
-    *, owns_provider_stamp: bool = False, owner: Optional[Callable[[], bool]] = None
+    *, owns_provider_stamp: bool = False, owner: Any = None
 ) -> "tuple[Token[_OtelContext], Optional[asyncio.Task[Any]]]":
     """Attach the suppression key to the current OTel context.
 
@@ -325,9 +331,9 @@ def suppress_genai_token(
     schedule on DIFFERENT asyncio tasks, so the enter-task travels with the token
     for a task-affinity-safe detach.
 
-    The framework owns every provider call in the window, unless it passes
-    ``owner``: that is asked at each call whether the framework is making it. Its key
-    can stay in the context after the window, where ``owner`` answers no.
+    The framework owns every provider call in the window, and its current span is the ``chat``
+    span that covers them. Otherwise pass ``owner``: that span, or a function asked at each call for the
+    spans that can cover it. It gives none for the app's own call, or after the window, where its key can stay.
     """
     if _otel_context.get_value(_GENAI_SUPPRESS_KEY) is True:
         owner = None  # an enclosing framework already owns every call
@@ -1168,6 +1174,7 @@ class _StructSpanExporter(_InStructExportScope, _NativeEncodedExport, OTLPSpanEx
     _SUCCESS = SpanExportResult.SUCCESS
 
     def export(self, spans: Any, *args: Any, **kwargs: Any) -> Any:
+        spans = _anthropic_spans.due(spans)
         encoders = _native_otlp_encoders()
         if encoders and not args and not kwargs and self._sends_encoded():
             return self._export_encoded(
@@ -1237,13 +1244,25 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
     runs for every span the host ends, so it sets the scope's context variable
     directly instead of through ``_struct_export_scope``'s context manager."""
 
+    closed = False
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        _anthropic_spans.started(span)
+
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
+        if (record := _anthropic_spans.sent(span)) is None:
+            return
         token = _in_struct_export.set(True)
         try:
-            super().on_end(span)
+            super().on_end(record)
         finally:
             _in_struct_export.reset(token)
+
+    def shutdown(self) -> None:
+        _contain_logged(lambda: _anthropic_spans.closing(self), site="anthropic_spans.closing")
+        self.closed = True  # a provider shuts it down again after Struct did
+        super().shutdown()
 
 
 class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):

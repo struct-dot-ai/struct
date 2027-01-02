@@ -478,6 +478,16 @@ result = await registry[block.name](**block.input)   # arguments + result captur
 `anthropic.Anthropic`, `anthropic.AsyncAnthropic`, and the bedrock/vertex
 clients are all auto-instrumented for chat spans.
 
+From version 1.14.0 the `anthropic` package also makes its own OpenTelemetry span for each API
+call. In [full-app mode](#full-app-mode) Struct receives it next to the `chat` span from Struct
+or a framework, and normally counts the call once: only one of the two has the operation, provider,
+model and token fields. That is the `chat` span. If it ends before the token counts are known, for
+example when your app reads a streamed raw response later, it is the package's span, or both if the
+`chat` span has some of the tokens. So find model calls by `gen_ai.operation.name = 'chat'`, not by
+span name. Your other OpenTelemetry exporters receive both spans as they were made. A call Struct
+doesn't trace, such as `messages.parse()`, arrives as the package's `anthropic.messages.create` span
+with all of its fields. See [the calls that still count twice or not at all](https://docs.struct.ai/observability/instrumentation/python#anthropic-calls-that-count-twice).
+
 #### MCP
 
 ```python
@@ -575,7 +585,8 @@ unfinished LangChain call. `asyncio.gather`, `asyncio.to_thread` and, before Pyt
 to any new thread. This happens between the pieces of a streamed answer, in callbacks that
 set `run_inline` and, on threads, in callbacks of a sync method such as `invoke`. Calls from
 other callbacks, and on threads without that context, have a span. A LangChain call stays
-unfinished if a callback refuses it or, before `langchain-core` 1.9.2, if it is cancelled.
+unfinished until your app lets go of the error if a callback refuses it or, before
+`langchain-core` 1.9.2, if it is cancelled. LangSmith's tracer keeps a refused call open.
 
 Two kinds of custom LangChain model can have more than one span for a call, and
 their tokens can count twice:
@@ -584,6 +595,7 @@ their tokens can count twice:
 - A model that makes several requests for one streamed answer, if your app reads
   the pieces on different threads, or starts the stream inside one of its own
   spans and finishes it after that span has ended.
+  On Python 3.11, also if your app opens over 100 streams on one task and reads the newest first.
 
 #### LiteLLM
 
@@ -702,13 +714,14 @@ Emits attributes per the OTel GenAI semantic conventions:
 
 The OTel conventions ask instrumentations to document the error values
 they report ("Instrumentations SHOULD document the list of errors they
-report"). This SDK emits exactly four kinds of value, all alongside
+report"). This SDK emits exactly five kinds of value, all alongside
 span `StatusCode.ERROR`:
 
 | Value | When | Meaning |
 | --- | --- | --- |
 | exception class name (e.g. `RuntimeError`, `httpx.ConnectError`) | the instrumented call raised | We failed to execute the request. Also records an OTel exception event. |
 | `tool_error` | an `execute_tool` span whose result signalled failure **in band** — Anthropic `tool_result` blocks with `is_error: true`, MCP `CallToolResult.isError` (also on MCP `tools/call` spans), or a LangChain `ToolMessage` with `status="error"` | The tool ran and reported a failure back to the model (bad arguments, a domain "no"), so the model can self-correct. No exception object exists, so no class name is available. |
+| the `anthropic` package's error name (e.g. `api_error`) | a `chat` span that was still open when a streamed call failed and only the package saw it (`anthropic` 1.14.0 or later), for example because the server cut the stream short | Your app may have seen no exception, so there may be no class name. |
 | JSON-RPC error code (e.g. `-32602`) | an MCP `tools/call` span whose request got a JSON-RPC error response | Also in `rpc.response.status_code`; the status carries the error's message (MCP semantic conventions). |
 | `_OTHER` | an OpenAI Agents SDK span the Agents SDK marked as failed (a model call, tool, agent or the whole run), or one still open when its trace ended | The Agents SDK reports the failure as a message, not an exception, so no class name is available. `_OTHER` is the semantic conventions' fallback value. The message goes in the span status. |
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import gc
 import itertools
 import json
 import logging
@@ -466,6 +467,26 @@ async def test_an_apps_own_call_is_recorded_after_a_call_langchain_never_answere
     assert app.recorded()["direct"] == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("langchain", [_cancelled, _refused_by_a_callback])
+async def test_a_call_langchain_never_answered_is_forgotten(app: _App, monkeypatch: pytest.MonkeyPatch, langchain: Any) -> None:
+    handler: Any = struct_langchain.get_langchain_handler()
+    answer = app.langchain().astream("hi")
+    await anext(answer)
+    for tracer in (handler._tracer, None):  # without one, Struct can't start the call's span
+        monkeypatch.setattr(handler, "_tracer", tracer)
+        await app.langchain().ainvoke("hi")  # the log keeps the first error, and with it that call
+        await langchain(app)
+    await asyncio.sleep(0)  # the event loop has the last error until then
+    gc.collect()
+    assert len(handler._runs) == 1  # the open answer's
+    for n in range(150):  # a call whose ID is a string stays open, as a refused one does with LangSmith's tracer
+        handler.on_chat_model_start({}, [[]], run_id=str(n))
+    latest: Any = struct_langchain._ModelCall(handler._runs, "latest")
+    assert functools.reduce(lambda call, _: call.before, range(101), latest) is None  # it looks at 100
+    assert [chunk async for chunk in answer]
+
+
 # --- the app's call from its own LangChain callbacks -------------------------
 
 
@@ -680,20 +701,28 @@ def test_a_streamed_answer_can_end_where_it_did_not_start(app: _App) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("run", [_invoke, _ainvoke, _stream, _astream])
+@pytest.mark.parametrize("earlier_call_is_open", [False, True])
+@pytest.mark.parametrize(
+    ("run", "chat"),
+    [*itertools.product([_invoke, _ainvoke, _stream, _astream], [_Chat, _ChatWithItsOwnThreads]), (_ainvoke, _Text)],
+)
 async def test_a_request_keeps_its_own_span_when_langchains_cannot_be_made(
-    app: _App, monkeypatch: pytest.MonkeyPatch, run: Any
+    app: _App, monkeypatch: pytest.MonkeyPatch, run: Any, chat: Any, earlier_call_is_open: bool
 ) -> None:
     handler: Any = struct_langchain.get_langchain_handler()
-    await run(app.langchain(), "hi")
+    earlier = app.langchain().stream("hi")
+    next(earlier)
+    if not earlier_call_is_open:
+        list(earlier)
     with monkeypatch.context() as broken:
         broken.setattr(handler, "_tracer", None)
-        await run(app.langchain(), "unrecorded")
+        await run(app.langchain(chat), "unrecorded")
+    list(earlier)
     await run(app.langchain(), "hi")
 
     assert app.provider.asked_for == ["hi", "unrecorded", "hi"]
     assert app.recorded() == {"langchain": 2, "unrecorded": 1}
-    assert app.exporter.get_finished_spans()[1].attributes["gen_ai.usage.input_tokens"] == 10
+    assert [span.attributes["gen_ai.usage.input_tokens"] for span in app.exporter.get_finished_spans() if span.name == "chat unrecorded"] == [10]
     assert handler._runs == {}
 
 
