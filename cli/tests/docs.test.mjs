@@ -37,6 +37,10 @@ test('struct quickstart works offline in text and json modes with human wrapper 
   for (const skill of ['struct-setup', 'struct-debug', 'struct-query']) {
     assert.ok(parsed.markdown.includes(skill), skill);
   }
+  assert.ok(parsed.markdown.includes('Workflow 1: Investigate a live issue or alert'));
+  assert.ok(parsed.markdown.includes('Workflow 2: Cover a merged PR'));
+  assert.ok(parsed.markdown.includes('Investigate an alert'));
+  assert.ok(parsed.markdown.includes('Cover a merged PR'));
   assert.match(parsed.markdown, /struct observations verify/);
   assert.match(parsed.markdown, /struct notification-groups test/);
   assert.match(parsed.markdown, /expiresAfterSeconds/);
