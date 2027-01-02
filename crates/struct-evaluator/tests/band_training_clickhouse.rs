@@ -228,6 +228,32 @@ async fn grouped_band_trainer_selects_late_promoted_service_and_handles_failure_
         .await
         .unwrap();
 
+    // Populate R1 for all 30 seeded on-time hours (the 3-hour sweep only covers the last 3h)
+    // and run sweep + refresh so rollup_refreshes records live timestamps.
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {DATABASE}.span_metrics_1m_mv \
+                 (Minute, ServiceName, SpanName, SpanKind, StatusCode, HttpRoute, HttpStatusCode, \
+                  HttpMethod, DeploymentEnvironment, GenAiProvider, GenAiModel, GenAiOperation, \
+                  GenAiTool, HttpStatusCodeAny, DeploymentEnvironmentAny, Calls, Errors, \
+                  DurationSumNs, DurationMinNs, DurationMaxNs, DurationLeCounts, ComputedAt) \
+                 SELECT toStartOfMinute(Timestamp), ServiceName, 'op', 'Server', 'Ok', \
+                  '', '', '', '', '', '', '', '', '', '', countState(), countStateIf(toUInt8(0)), \
+                  sumState(Duration), minState(Duration), maxState(Duration), \
+                  sumForEachState(arrayMap(b -> toUInt64(Duration <= b), \
+                    [1000000,2000000,5000000,10000000,25000000,50000000,75000000,100000000,\
+                     150000000,200000000,250000000,300000000,400000000,500000000,750000000,\
+                     1000000000,1500000000,2000000000,2500000000,3000000000,5000000000,\
+                     7500000000,10000000000,15000000000,30000000000,60000000000,120000000000,\
+                     300000000000,600000000000,1800000000000])), now64(3) \
+                 FROM {DATABASE}.otel_traces \
+                 GROUP BY toStartOfMinute(Timestamp), ServiceName"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
     for view in ["span_metrics_1m_sweep", "span_metrics_1m_refresh"] {
         refresh_view(&admin, DATABASE, view).await;
     }

@@ -421,10 +421,17 @@ async fn logs_nanosecond_boundaries_grouped_tables_and_multicontrib_observations
 
     let (span_hex, span_id) = encoding_id(1);
     let (event_hex, event_id) = encoding_id(2);
+    let (update_hex, update_id) = encoding_id(3);
     let span_def = json!({
         "kind": "span", "version": 1, "static": [],
         "definition_id": "def_span", "output_id": "out_span",
         "span_name": {"literal": "typed-op"}, "span_kind": "server",
+        "fields": [{"name": "http.route", "type": "string"}]
+    });
+    // Span update encodings omit `span_kind` so the compiler knows multi-contribution merging applies.
+    let update_def = json!({
+        "kind": "span", "version": 1, "static": [],
+        "definition_id": "def_span", "output_id": "out_span_update",
         "fields": [{"name": "http.route", "type": "string"}]
     });
     let event_def = json!({
@@ -438,6 +445,7 @@ async fn logs_nanosecond_boundaries_grouped_tables_and_multicontrib_observations
         format!(
             "INSERT INTO {db}.observation_bindings VALUES \
              ({span_id}, {span_id}, 'obs.span', '', 1, NULL, NULL, NULL, now()), \
+             ({update_id}, {update_id}, 'obs.span', '', 1, NULL, NULL, NULL, now()), \
              ({event_id}, {event_id}, 'obs.ev', '', 1, NULL, NULL, NULL, now())"
         ),
         format!(
@@ -447,8 +455,9 @@ async fn logs_nanosecond_boundaries_grouped_tables_and_multicontrib_observations
         ),
         format!(
             "INSERT INTO {db}.observation_encodings (EncodingId, SpanKind, SpanNameLiteral, \
-             SpanNameField, FieldNames, FieldSlots, StaticAttributes, LastSeen) VALUES {}",
-            catalog_row(span_id, &span_fields, -1)
+             SpanNameField, FieldNames, FieldSlots, StaticAttributes, LastSeen) VALUES {}, {}",
+            catalog_row(span_id, &span_fields, -1),
+            catalog_row(update_id, &span_fields, -1).replacen("'Internal'", "''", 1)
         ),
         format!(
             "INSERT INTO {db}.observation_encodings (EncodingId, EventName, SeverityText, \
@@ -521,7 +530,7 @@ async fn logs_nanosecond_boundaries_grouped_tables_and_multicontrib_observations
              VALUES \
              ('svc-typed', {span_id}, {span_id}, 7, 0, 1, '{t5}', 2000000, \
               sipHash128(2), reinterpretAsFixedString(toUInt64(2)), 0, '/v1'), \
-             ('svc-multi', {span_id}, {span_id}, 8, 1, 2, '{t5}', 3000000, \
+             ('svc-multi', {update_id}, {update_id}, 8, 1, 2, '{t5}', 3000000, \
               sipHash128(9), reinterpretAsFixedString(toUInt64(9)), 0, '/new')"
         ),
         format!(
@@ -544,6 +553,7 @@ async fn logs_nanosecond_boundaries_grouped_tables_and_multicontrib_observations
         1,
         vec![
             (span_hex, span_def.to_string()),
+            (update_hex, update_def.to_string()),
             (event_hex, event_def.to_string()),
         ],
     )));
@@ -732,9 +742,32 @@ async fn dirty_r3_post_sweep_r1_stopped_minute_and_60d_old_hours() {
         "dirty hour must use R1 after sweep while clean hours stay on R3: {post_sweep}"
     );
 
-    // Phase 2: run 1h_refresh -> all 3 hours restore to single R3 segment with exact count 7
-    // (no duplicate counts).
+    // Phase 2: run 1h_refresh -> span_metrics_1h holds exact count 7 with zero duplicates;
+    // then run repair pair (which DEPENDS ON 1m_repair, so no 60s sweep-to-1h gap is needed)
+    // and verify all 3 hours restore to a single R3 segment with exact count 7.
     refresh_view(&admin, db, "span_metrics_1h_refresh").await;
+    let r3_direct: Vec<Value> = admin
+        .rows(
+            &format!(
+                "SELECT countMerge(Calls) AS n FROM {db}.span_metrics_1h \
+                 WHERE ServiceName = 'svc-r3'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        json_u64(&r3_direct[0]["n"]),
+        Some(7),
+        "span_metrics_1h must hold exact count 7 without duplicates: {r3_direct:?}"
+    );
+    refresh_repair_pair(
+        &admin,
+        db,
+        "span_metrics_1m_repair",
+        "span_metrics_1h_repair",
+    )
+    .await;
     let tel_post_1h = mk_telemetry();
     let post_1h = run_query(
         &tel_post_1h,
@@ -750,7 +783,7 @@ async fn dirty_r3_post_sweep_r1_stopped_minute_and_60d_old_hours() {
     assert_eq!(
         segment_sources(&post_1h),
         vec!["R3"],
-        "all 3 hours must return to R3 after 1h_refresh: {post_1h}"
+        "all 3 hours must return to R3 after 1h_refresh + repair: {post_1h}"
     );
 
     // Phase 3 (ERROR 2 regression): 60-day query with R3-only history at now-45d (42 calls, zero
@@ -1109,10 +1142,32 @@ async fn live_repair_views_60s_boundary_and_10m_row_24h_dashboard_probe() {
     );
     assert_eq!(m65_raw["result"]["rows"][0]["values"]["A"], json!(1.0));
 
-    // 3. 24-hour >10M-row scale & concurrency check under DASHBOARD_READ_BUDGET (10s / 10M rows,
-    //    15s call): seed 24 hourly parts × 440,000 on-time spans = 10,560,000 rows + 1 fresh late
-    //    span at h-12h; verify `idx_ingested_at` prunes >90% of rows and 4 concurrent dashboard
-    //    reads all succeed with exact parity!
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {db} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs ClickHouse"]
+async fn ten_million_row_24h_dashboard_probe_prunes_via_idx_ingested_at() {
+    let db = "struct_api_live_late_scale_10m";
+    let admin = clickhouse_support::fresh(&connection(), db, true).await;
+    let hour = Utc::now().duration_trunc(TimeDelta::hours(1)).unwrap();
+    let end_h = hour.to_rfc3339();
+
+    for view in [
+        "span_metrics_1m_sweep",
+        "span_metrics_1m_refresh",
+        "span_metrics_1h_refresh",
+    ] {
+        refresh_view(&admin, db, view).await;
+    }
+
+    // 24-hour >10M-row scale & concurrency check under DASHBOARD_READ_BUDGET (10s / 10M rows,
+    // 15s call): seed 24 hourly parts × 440,000 on-time spans = 10,560,000 rows + 1 fresh late
+    // span at h-12h; verify `idx_ingested_at` prunes >90% of rows and 4 concurrent dashboard
+    // reads all succeed with exact parity!
     for h_off in (1..=24).rev() {
         let h_start = hour - TimeDelta::hours(h_off);
         let h_epoch = h_start.timestamp();
