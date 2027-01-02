@@ -153,7 +153,7 @@ to inspect fresh events, spans or metric samples and check the expected values.
 ### Example AI application
 
 ```ts
-// app.mjs — spans + log events are emitted automatically
+// app.mjs — spans are automatic; AI content events are opt-in
 import Anthropic from "@anthropic-ai/sdk";
 import { struct } from "@struct-ai/sdk";
 
@@ -653,30 +653,18 @@ Unsent records can be lost when the drain ends. The SDK does not intercept signa
 
 #### Plain console logs (opt in)
 
-By default, `console` calls still go only to the console. With a build that supports
-this option, set `STRUCT_CONSOLE_CAPTURE=true` before loading `@struct-ai/sdk/start`
-or `@struct-ai/sdk/register`. For example, with your ingest key already set:
+Console capture is off by default. Set `STRUCT_CONSOLE_CAPTURE=true` before loading
+`@struct-ai/sdk/start` or `@struct-ai/sdk/register` unless another collector already
+forwards the same output. `console.log`, `info`, `warn`, `error` and `debug` still
+print locally. Try `console.info("checkout started")` inside a request and check
+for one log with its trace and span IDs, time, severity and method.
 
-```sh
-STRUCT_CONSOLE_CAPTURE=true OTEL_SERVICE_NAME=checkout node --import @struct-ai/sdk/register app.mjs
-```
-
-`console.log`, `info`, `warn`, `error` and `debug` print as usual. The extra record
-includes the time, severity, method and active trace and span IDs when available.
-Only a string in the first position supplies message text. Above 1,024 UTF-16 code
-units, the SDK sends an omission marker. It does not expand placeholders, serialize
-objects or copy additional arguments. This is independent of AI and Observation settings.
-
-Even a short message can contain a secret. If you need filtering in the app, use
-`struct.init({ consoleCapture: true, loggerProvider })` with your configured logger
-and ingest settings **instead of** the preload. Match both message text and fields
-before every export. A processor on another logger cannot filter these records.
-Without a supplied logger, this uses the existing private logger if available;
-passing just a tracer creates no console route.
-
-Use a single route to each destination. Leave the switch off if another collector
-already forwards the same terminal output. Try `console.info("checkout started")`
-inside one request and verify one stored record with the same trace and span IDs.
+Only a string first argument supplies text. Above 1,024 UTF-16 code units, the SDK
+sends an omission marker. It doesn't expand placeholders, serialize objects or copy
+extra arguments. Even short messages can contain secrets. For filtering, use
+`struct.init({ consoleCapture: true, loggerProvider })` with your ingest settings
+instead of a preload. Filter text and fields on that logger before every export.
+AI content and Observation settings don't control console capture.
 
 **The app already has OpenTelemetry.** Add Struct's three factories to it, as in
 [Add Struct to your existing OpenTelemetry](#add-struct-to-your-existing-opentelemetry).
@@ -749,7 +737,7 @@ struct.init({
 });
 ```
 
-- **`None`** (default): no content captured, anywhere — no log events, no span content
+- **`None`** (default): no prompt, response or tool content in log events or span
   attributes. Token counts, tool call IDs, finish reasons, and other metadata
   still flow.
 - **`EventOnly`**: per-message content lands on OTel log records
@@ -887,10 +875,12 @@ model answers, the counts add up every attempt.
   *before* the instrumented libraries, so their class prototypes are patched
   before any instance is constructed. In most Node setups this is automatic, but
   some bundlers tree-shake aggressively.
-- **No logs appearing:** `LogRecord`s only emit when `sdk.emitEvents` is true
-  (`EventOnly` or `SpanAndEvent` capture mode; the default is `None`). Pass
-  `contentCapture: ContentCaptureMode.EventOnly` (or `captureContent: true`) to
-  enable them.
+- **Console logs missing:** Set `STRUCT_CONSOLE_CAPTURE=true` for `start` or
+  `register`, or `consoleCapture: true` on the first `struct.init()`. Check that
+  your `loggerProvider` or the SDK's private logger sends logs. A tracer alone
+  provides no console route. Console capture works with `contentCapture` set to `None`.
+- **AI content events missing:** Only `EventOnly` and `SpanAndEvent` emit these
+  events. Review [content capture](#content-capture) before sharing prompts and responses.
 - **The app stops after a failed AI call:** Node.js reports a failed call that
   nothing in your app handles as an unhandled rejection, and by default it then
   stops the app. Struct leaves that to Node. Releases up to `0.5.6` hid these
