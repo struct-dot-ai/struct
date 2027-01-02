@@ -48,7 +48,11 @@ usual join planning.
 
 `migrations/0046_traces_ingested_at.sql` adds `ingested_at_cutovers` and `traces_ingested_at`,
 the arrival-time views the query planner probes to detect late-arriving rows in closed rollup
-buckets and route those buckets to a finer tier or raw rows.
+buckets and route those buckets to a finer tier or raw rows. Arrival checks subtract a 60-second
+insert-publication margin (`LATE_ROW_MARGIN_SECONDS`) to cover inserts whose `IngestedAt`
+(`DEFAULT now64(9)`) was stamped before a refresh started and became visible afterward; an insert
+held more than 60 seconds before visibility for a row outside the 3-hour sweep window is an
+accepted residual boundary because ClickHouse has no commit-timestamp column.
 
 The raw tables hold the columns the exporter of OpenTelemetry Collector contrib 0.165.0 inserts,
 plus Struct's own: `CaptureCompletion` and `IngestedAt` on spans, `IngestedAt`, `EventName` and

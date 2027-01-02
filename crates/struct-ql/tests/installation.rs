@@ -1325,4 +1325,109 @@ fn late_arrival_probe_splits_dirty_minutes_caches_per_signal_and_falls_back_on_f
         }
         other => panic!("estimate should not probe late arrivals, got {other:?}"),
     }
+
+    // 90-day query: both >32 dirty recent segments AND probe failure preserve historical R3!
+    let t = |s: &str| Timestamp::parse_iso(s).unwrap();
+    let now90 = t("2027-04-02T11:10:40Z");
+    let refs90 = vec![
+        row(&[
+            ("view", RowValue::Str("span_metrics_1m_refresh".into())),
+            (
+                "covered_until",
+                RowValue::DateTime(t("2027-04-02T11:10:00Z")),
+            ),
+            (
+                "last_success_time",
+                RowValue::DateTime(t("2027-04-02T11:10:30Z")),
+            ),
+        ]),
+        row(&[
+            ("view", RowValue::Str("span_metrics_1m_sweep".into())),
+            ("covered_until", RowValue::Null),
+            (
+                "last_success_time",
+                RowValue::DateTime(t("2027-04-02T11:05:00Z")),
+            ),
+        ]),
+        row(&[
+            ("view", RowValue::Str("span_metrics_1h_refresh".into())),
+            (
+                "covered_until",
+                RowValue::DateTime(t("2027-04-02T10:00:00Z")),
+            ),
+            (
+                "last_success_time",
+                RowValue::DateTime(t("2027-04-02T10:15:00Z")),
+            ),
+        ]),
+    ];
+    let changes90 = vec![row(&[
+        ("RollupFamily", RowValue::Str("span_metrics".into())),
+        (
+            "Dimension",
+            RowValue::Str("struct.capture.completion".into()),
+        ),
+        ("Since", RowValue::DateTime(t("2026-01-01T00:00:00Z"))),
+    ])];
+    let cutovers90 = vec![row(&[
+        ("RawTable", RowValue::Str("otel_traces".into())),
+        ("Since", RowValue::DateTime(t("2026-01-01T00:00:00Z"))),
+    ])];
+    let cat90 = catalog_from_rows_with_cutovers(&[], &refs90, &changes90, &cutovers90).unwrap();
+    let q90 = r#"{
+        "version": "struct-condition/1", "kind": "query",
+        "range": {"start": "2027-01-02T00:00:00Z", "end": "2027-04-02T11:10:00Z"},
+        "result": "scalar",
+        "queries": [{"name": "A", "signal": "traces", "filter": "service.name = 'svc'", "aggregation": "count()"}]
+    }"#;
+    let opts90 = || QueryOptions {
+        rollups: Some(Routing {
+            catalog: cat90.clone(),
+            now: now90,
+        }),
+        ..QueryOptions::default()
+    };
+    let dirty_18: Vec<Row> = (0..18)
+        .map(|i| {
+            let m = Timestamp::from_unix_micros(
+                t("2027-04-02T10:01:00Z").unix_micros() + i * 2 * 60 * 1_000_000,
+            )
+            .unwrap();
+            row(&[
+                ("minute", RowValue::DateTime(m)),
+                ("latest", RowValue::DateTime(t("2027-04-02T11:10:20Z"))),
+            ])
+        })
+        .collect();
+    for probe_ans in [
+        ReadOutcome::Rows(dirty_18),
+        ReadOutcome::Failed(ReadError {
+            message: "Code: 159. Timeout exceeded".into(),
+            type_name: "DatabaseError".into(),
+        }),
+    ] {
+        let (steps, outcome) = drive(
+            q90,
+            now90,
+            opts90(),
+            vec![
+                QueryAnswer::Read(probe_ans),
+                QueryAnswer::Read(count_rows(999)),
+            ],
+        );
+        assert_eq!(steps.len(), 2);
+        match &steps[1] {
+            QueryStep::NeedRead(req) => {
+                assert!(req.sql.contains("FROM span_metrics_1h"), "{}", req.sql);
+                assert!(req.sql.contains("FROM traces"), "{}", req.sql);
+            }
+            other => panic!("expected split R3+raw read, got {other:?}"),
+        }
+        assert_eq!(outcome.planned[0].plan.source, "R3");
+        assert_eq!(outcome.planned[0].segments[0].source, "R3");
+        assert_eq!(
+            outcome.planned[0].segments[0].span.start,
+            t("2027-01-02T00:00:00Z")
+        );
+    }
 }

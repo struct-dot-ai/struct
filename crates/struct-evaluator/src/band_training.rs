@@ -1687,4 +1687,160 @@ mod tests {
         let stop = Event::new();
         assert!(trainer.run_sweep(&stop).await.is_empty());
     }
+
+    #[tokio::test]
+    async fn band_trainer_probes_late_arrivals_classifies_cutover_errors_and_cancels_cleanly() {
+        let now_utc = Utc.with_ymd_and_hms(2026, 12, 8, 14, 0, 0).unwrap();
+        let now = timestamp(now_utc);
+        let t = |s: &str| RowValue::DateTime(Timestamp::parse_iso(s).unwrap());
+        let refreshes = vec![
+            row(vec![
+                ("view", RowValue::Str("span_metrics_1m_refresh".into())),
+                ("covered_until", t("2026-12-08T14:00:00Z")),
+                ("last_success_time", t("2026-12-08T14:00:30Z")),
+            ]),
+            row(vec![
+                ("view", RowValue::Str("span_metrics_1m_sweep".into())),
+                ("covered_until", RowValue::Null),
+                ("last_success_time", t("2026-12-08T13:05:00Z")),
+            ]),
+        ];
+        let changes = vec![row(vec![
+            ("RollupFamily", RowValue::Str("span_metrics".into())),
+            (
+                "Dimension",
+                RowValue::Str("struct.capture.completion".into()),
+            ),
+            ("Since", t("2026-01-01T00:00:00Z")),
+        ])];
+        let cutovers = vec![row(vec![
+            ("RawTable", RowValue::Str("otel_traces".into())),
+            ("Since", t("2026-01-01T00:00:00Z")),
+        ])];
+
+        let doc = || {
+            Json::parse(
+                r#"{
+                    "version": "struct-condition/1",
+                    "kind": "monitor",
+                    "queries": [{"name": "A", "signal": "traces", "filter": "service.name = 'api'", "aggregation": "count()", "window": "5m"}],
+                    "detect": {"kind": "anomaly", "on": "A", "direction": "above"}
+                }"#,
+            )
+            .unwrap()
+        };
+
+        // 1. Non-empty arrival bounds: BandTrainer probes traces_ingested_at and splits dirty minute.
+        let store = FakeStore::new(vec![("m-probe", doc())]);
+        let (r, ch, cu) = (refreshes.clone(), changes.clone(), cutovers.clone());
+        let clickhouse = FakeClickHouse::new(move |request| {
+            if request.sql.contains("rollup_overflow") {
+                ReadOutcome::Rows(Vec::new())
+            } else if request.sql.contains("rollup_refreshes") {
+                ReadOutcome::Rows(r.clone())
+            } else if request.sql.contains("rollup_dimension_changes") {
+                ReadOutcome::Rows(ch.clone())
+            } else if request.sql.contains("ingested_at_cutovers") {
+                ReadOutcome::Rows(cu.clone())
+            } else if request.sql.contains("traces_ingested_at") {
+                ReadOutcome::Rows(vec![row(vec![
+                    ("minute", t("2026-12-08T13:50:00Z")),
+                    ("latest", t("2026-12-08T14:00:10Z")),
+                ])])
+            } else {
+                ReadOutcome::Rows(recent_series_rows(now, 30, None))
+            }
+        });
+        let trainer = BandTrainer::new(
+            store.clone(),
+            clickhouse.clone(),
+            TextParser::shared(),
+            FixedClock::new(now_utc),
+            BandTrainingConfig::new("telemetry", Duration::from_secs(60)),
+        );
+        let reports = trainer.run_sweep(&Event::new()).await;
+        assert_eq!(reports[0].status, BandTrainingStatus::Trained);
+        let sqls: Vec<String> = clickhouse.requests().into_iter().map(|r| r.sql).collect();
+        assert!(sqls
+            .iter()
+            .any(|s| s.contains("FROM telemetry.ingested_at_cutovers")));
+        assert!(sqls.iter().any(|s| s.contains("FROM traces_ingested_at")));
+        assert!(sqls
+            .iter()
+            .any(|s| s.contains("FROM span_metrics_1m") && s.contains("FROM traces")));
+
+        // 2. Missing cutovers (code 60) keeps R1 without probing; ACCESS_DENIED falls back to raw.
+        for (code, msg, expect_rollup) in [
+            (60, "Code: 60. UNKNOWN_TABLE", true),
+            (497, "Code: 497. ACCESS_DENIED", false),
+        ] {
+            let store = FakeStore::new(vec![("m-cut", doc())]);
+            let (r, ch) = (refreshes.clone(), changes.clone());
+            let ch_client = FakeClickHouse::new(move |request| {
+                if request.sql.contains("rollup_overflow") {
+                    ReadOutcome::Rows(Vec::new())
+                } else if request.sql.contains("rollup_refreshes") {
+                    ReadOutcome::Rows(r.clone())
+                } else if request.sql.contains("rollup_dimension_changes") {
+                    ReadOutcome::Rows(ch.clone())
+                } else if request.sql.contains("ingested_at_cutovers") {
+                    ReadOutcome::Failed(ReadError {
+                        message: msg.into(),
+                        type_name: "DatabaseError".into(),
+                    })
+                } else {
+                    ReadOutcome::Rows(recent_series_rows(now, 30, None))
+                }
+            });
+            let trainer = BandTrainer::new(
+                store,
+                ch_client.clone(),
+                TextParser::shared(),
+                FixedClock::new(now_utc),
+                BandTrainingConfig::new("telemetry", Duration::from_secs(60)),
+            );
+            let reports = trainer.run_sweep(&Event::new()).await;
+            assert_eq!(
+                reports[0].status,
+                BandTrainingStatus::Trained,
+                "code {code}"
+            );
+            let sqls: Vec<String> = ch_client.requests().into_iter().map(|r| r.sql).collect();
+            assert_eq!(
+                sqls.iter().any(|s| s.contains("FROM span_metrics_1m")),
+                expect_rollup,
+                "code {code}"
+            );
+        }
+
+        // 3. Cancellation during the late-arrival probe writes no replacement bands.
+        let store = FakeStore::new(vec![("m-cancel", doc())]);
+        let stop = Arc::new(Event::new());
+        let stop_on_probe = Arc::clone(&stop);
+        let ch_cancel = FakeClickHouse::new(move |request| {
+            if request.sql.contains("rollup_overflow") {
+                ReadOutcome::Rows(Vec::new())
+            } else if request.sql.contains("rollup_refreshes") {
+                ReadOutcome::Rows(refreshes.clone())
+            } else if request.sql.contains("rollup_dimension_changes") {
+                ReadOutcome::Rows(changes.clone())
+            } else if request.sql.contains("ingested_at_cutovers") {
+                ReadOutcome::Rows(cutovers.clone())
+            } else if request.sql.contains("traces_ingested_at") {
+                stop_on_probe.set();
+                ReadOutcome::Rows(Vec::new())
+            } else {
+                ReadOutcome::Rows(recent_series_rows(now, 30, None))
+            }
+        });
+        let trainer = BandTrainer::new(
+            store.clone(),
+            ch_cancel,
+            TextParser::shared(),
+            FixedClock::new(now_utc),
+            BandTrainingConfig::new("telemetry", Duration::from_secs(60)),
+        );
+        let _ = trainer.run_sweep(&stop).await;
+        assert!(store.state.lock().unwrap().replace_calls.is_empty());
+    }
 }

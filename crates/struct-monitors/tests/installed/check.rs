@@ -1268,3 +1268,133 @@ fn a_point_older_than_the_horizon_is_skipped_to_the_first_point_inside_it() {
     );
     assert_eq!(world.reader.condition_reads(), 0);
 }
+
+#[test]
+fn monitor_check_probes_late_arrivals_and_classifies_cutover_errors() {
+    use struct_monitors::reader::{ReadAnswer, ReadErrorClass, ReadFailure};
+    use struct_ql::value::RowValue;
+    use struct_ql::{Row as ChRow, Timestamp};
+
+    let ts = |s: &str| RowValue::DateTime(Timestamp::parse_iso(s).unwrap());
+    let row = |cols: &[(&str, RowValue)]| {
+        ChRow::new(
+            cols.iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    };
+    let refreshes = vec![
+        row(&[
+            ("view", RowValue::Str("span_metrics_1m_refresh".into())),
+            ("covered_until", ts("2026-10-02T12:00:00Z")),
+            ("last_success_time", ts("2026-10-02T12:00:30Z")),
+        ]),
+        row(&[
+            ("view", RowValue::Str("span_metrics_1m_sweep".into())),
+            ("covered_until", RowValue::Null),
+            ("last_success_time", ts("2026-10-02T11:05:00Z")),
+        ]),
+    ];
+    let changes = vec![row(&[
+        ("RollupFamily", RowValue::Str("span_metrics".into())),
+        (
+            "Dimension",
+            RowValue::Str("struct.capture.completion".into()),
+        ),
+        ("Since", ts("2026-01-01T00:00:00Z")),
+    ])];
+    let cutovers = vec![row(&[
+        ("RawTable", RowValue::Str("otel_traces".into())),
+        ("Since", ts("2026-01-01T00:00:00Z")),
+    ])];
+
+    // 1. Non-empty arrival bounds: monitor check probes traces_ingested_at and splits dirty minute.
+    let world = World::new(
+        MonitorSpec::default(),
+        "2026-10-02T12:00:00Z",
+        vec![
+            Answer::Rows(vec![row(&[
+                ("minute", ts("2026-10-02T11:57:00Z")),
+                ("latest", ts("2026-10-02T12:00:10Z")),
+            ])]),
+            Answer::Value(Some(10.0)),
+        ],
+    );
+    *world.reader.catalog_answers.lock().unwrap() = Some(vec![
+        ReadAnswer::Rows(Vec::new()),
+        ReadAnswer::Rows(refreshes.clone()),
+        ReadAnswer::Rows(changes.clone()),
+        ReadAnswer::Rows(cutovers),
+    ]);
+    assert_eq!(world.check().outcome, "completed");
+    let sqls: Vec<String> = world
+        .reader
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.sql.clone())
+        .collect();
+    assert!(sqls.iter().any(|s| s.contains("FROM traces_ingested_at")));
+    assert!(sqls
+        .iter()
+        .any(|s| s.contains("FROM span_metrics_1m") && s.contains("FROM traces")));
+
+    // 2. Missing ingested_at_cutovers (code 60): keeps R1 without running a probe.
+    let world = World::new(
+        MonitorSpec::default(),
+        "2026-10-02T12:00:00Z",
+        vec![Answer::Value(Some(10.0))],
+    );
+    *world.reader.catalog_answers.lock().unwrap() = Some(vec![
+        ReadAnswer::Rows(Vec::new()),
+        ReadAnswer::Rows(refreshes.clone()),
+        ReadAnswer::Rows(changes.clone()),
+        ReadAnswer::Failed(ReadFailure {
+            type_name: "DatabaseError".into(),
+            message: "Code: 60. DB::Exception: Table default.ingested_at_cutovers does not exist. (UNKNOWN_TABLE)".into(),
+            class: ReadErrorClass::Other,
+            sent: true,
+        }),
+    ]);
+    assert_eq!(world.check().outcome, "completed");
+    let sqls: Vec<String> = world
+        .reader
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.sql.clone())
+        .collect();
+    assert!(!sqls.iter().any(|s| s.contains("FROM traces_ingested_at")));
+    assert!(sqls.iter().any(|s| s.contains("FROM span_metrics_1m")));
+
+    // 3. ACCESS_DENIED (code 497) on ingested_at_cutovers: fails closed to raw rows.
+    let world = World::new(
+        MonitorSpec::default(),
+        "2026-10-02T12:00:00Z",
+        vec![Answer::Value(Some(10.0))],
+    );
+    *world.reader.catalog_answers.lock().unwrap() = Some(vec![
+        ReadAnswer::Rows(Vec::new()),
+        ReadAnswer::Rows(refreshes),
+        ReadAnswer::Rows(changes),
+        ReadAnswer::Failed(ReadFailure {
+            type_name: "DatabaseError".into(),
+            message: "Code: 497. DB::Exception: Not enough privileges. (ACCESS_DENIED)".into(),
+            class: ReadErrorClass::Other,
+            sent: true,
+        }),
+    ]);
+    assert_eq!(world.check().outcome, "completed");
+    let sqls: Vec<String> = world
+        .reader
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.sql.clone())
+        .collect();
+    assert!(!sqls.iter().any(|s| s.contains("FROM span_metrics_1m")));
+    assert!(sqls.iter().any(|s| s.contains("FROM traces WHERE")));
+}

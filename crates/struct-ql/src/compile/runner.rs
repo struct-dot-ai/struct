@@ -44,7 +44,8 @@ use crate::parser::{call, Parser};
 use crate::pyfmt::{float_repr, split_whitespace, str_repr, strip};
 use crate::results::{QueryAsk, QueryReply};
 use crate::rollups::{
-    late_arrivals_read, parse_late_arrivals, route_query_with_arrivals, RollupSpec,
+    late_arrivals_read, parse_late_arrivals, preserve_history_on_probe_failure,
+    route_query_with_arrivals, RollupSpec,
 };
 use crate::sansio::{Io, ReadError, ReadOutcome, ReadRequest, ReadSummary};
 use crate::scope::ReadScope;
@@ -895,7 +896,12 @@ impl Runner {
                                 &words,
                                 Some(&arrivals),
                             ),
-                            Err(why) => Err(Fail::Condition(ConditionError::new(why, ""))),
+                            Err(why) => {
+                                match preserve_history_on_probe_failure(&route, routing.now) {
+                                    Some(preserved) => Ok(preserved),
+                                    None => Err(Fail::Condition(ConditionError::new(why, ""))),
+                                }
+                            }
                         }
                     }
                     other => other,
