@@ -246,6 +246,7 @@ it.each(['CONNECT', 'TLS'])(
           serviceName: 'warehouse',
           environment: 'local',
           apiUrl: 'https://api.test',
+          observationPollIntervalMs: 500,
           instrumentations: false,
           tracerProvider,
           loggerProvider,
