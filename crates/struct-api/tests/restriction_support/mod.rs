@@ -364,7 +364,8 @@ pub async fn a_reviewed_draft_keeps_its_pin(store: Arc<dyn ObservationStore>) {
 
 /// A publisher restricted to its reviews publishes only its own drafts created for review: a
 /// retry answers the receipt, and another agent's attempt is refused before the receipt is looked
-/// up. Unrestricted publishers keep their rule: only a person publishes a reviewed draft.
+/// up. Unrestricted publishers keep their rule: only a person, or an MCP client acting for one,
+/// publishes a reviewed draft.
 pub async fn a_publisher_restricted_to_its_reviews_publishes_only_its_own_reviewed_drafts(
     store: Arc<dyn ObservationStore>,
 ) {

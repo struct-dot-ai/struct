@@ -34,7 +34,9 @@ use super::model::{
 use super::publication::REVIEW_PIN;
 use super::request::CreateDraftRequest;
 use super::restriction::DraftReview;
-use super::store::{ArtifactBlobReader, ObservationStore, ObservationTx, StoreError};
+use super::store::{
+    ArtifactBlobReader, DraftAdmission, ObservationStore, ObservationTx, StoreError,
+};
 
 fn draft_storage_error(error: StoreError) -> Failure {
     match error {
@@ -491,6 +493,17 @@ impl Observations {
         // never deleted, so one found here is still there when the draft is written.
         self.require_definitions(&listed, request).await?;
         let mut tx = self.store.begin().await?;
+        let admission = match tx.draft_admission().await {
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(draft_storage_error(error));
+            }
+            Ok(DraftAdmission::Forbidden) => {
+                tx.rollback().await?;
+                return Err(super::publication::forbidden().into());
+            }
+            Ok(admission) => admission,
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let incarnation = format!("scope_inc_{}", uuid::Uuid::new_v4().simple());
         let scope = match tx
@@ -508,8 +521,12 @@ impl Observations {
                 return Err(draft_storage_error(error));
             }
         };
-        tx.commit().await?;
-        let mut tx = self.store.begin().await?;
+        // A first scope commits on its own, unless the admission's lock must hold until the draft
+        // is written too.
+        if admission == DraftAdmission::Ordinary {
+            tx.commit().await?;
+            tx = self.store.begin().await?;
+        }
         let (row, registered) = match self
             .write_draft(
                 tx.as_mut(),
