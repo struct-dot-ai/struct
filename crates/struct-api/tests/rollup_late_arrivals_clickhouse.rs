@@ -25,6 +25,21 @@ fn connection() -> Connection {
     }
 }
 
+async fn refresh_view(admin: &ClickHouse, view: &str) {
+    for op in ["START", "REFRESH", "WAIT", "STOP"] {
+        admin
+            .execute(&format!("SYSTEM {op} VIEW {DATABASE}.{view}"), &[])
+            .await
+            .unwrap();
+    }
+}
+
+fn json_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
 async fn run_query(telemetry: &Telemetry, clock: Arc<FixedClock>, doc: Value) -> Value {
     let json = Json::parse(&doc.to_string()).unwrap();
     let response = answer_document(telemetry, clock, "test", json)
@@ -76,14 +91,7 @@ async fn backdated_spans_agree_between_service_name_and_resource_service_name() 
 
     // Populate R1 and record sweep + refresh last_success_time in rollup_refreshes.
     for view in ["span_metrics_1m_sweep", "span_metrics_1m_refresh"] {
-        admin
-            .execute(&format!("SYSTEM REFRESH VIEW {DATABASE}.{view}"), &[])
-            .await
-            .unwrap();
-        admin
-            .execute(&format!("SYSTEM WAIT VIEW {DATABASE}.{view}"), &[])
-            .await
-            .unwrap();
+        refresh_view(&admin, view).await;
     }
 
     // Backdate spans into t-5m (outside the 3-minute refresh window) arriving now.
@@ -116,20 +124,22 @@ async fn backdated_spans_agree_between_service_name_and_resource_service_name() 
         .unwrap();
 
     // Re-running the minute refresh still does not touch t-5m (LATE_MINUTES = 3).
-    admin
-        .execute(
-            &format!("SYSTEM REFRESH VIEW {DATABASE}.span_metrics_1m_refresh"),
+    refresh_view(&admin, "span_metrics_1m_refresh").await;
+    let clean_r1: Vec<Value> = admin
+        .rows(
+            &format!(
+                "SELECT countMerge(Calls) AS n FROM {DATABASE}.span_metrics_1m \
+                 WHERE ServiceName = 'svc-clean'"
+            ),
             &[],
         )
         .await
         .unwrap();
-    admin
-        .execute(
-            &format!("SYSTEM WAIT VIEW {DATABASE}.span_metrics_1m_refresh"),
-            &[],
-        )
-        .await
-        .unwrap();
+    assert_eq!(
+        json_u64(&clean_r1[0]["n"]),
+        Some(2),
+        "R1 must hold the 2 on-time spans for svc-clean: {clean_r1:?}"
+    );
     let stale: Vec<Value> = admin
         .rows(
             &format!(
@@ -140,11 +150,8 @@ async fn backdated_spans_agree_between_service_name_and_resource_service_name() 
         )
         .await
         .unwrap();
-    let stale_n = stale[0]["n"]
-        .as_u64()
-        .or_else(|| stale[0]["n"].as_str().and_then(|s| s.parse().ok()));
     assert_eq!(
-        stale_n,
+        json_u64(&stale[0]["n"]),
         Some(0),
         "R1 must genuinely miss backdated spans: {stale:?}"
     );
@@ -154,6 +161,13 @@ async fn backdated_spans_agree_between_service_name_and_resource_service_name() 
         DATABASE,
     ));
     let telemetry = Telemetry::new(reader);
+    let catalog = telemetry.rollup_catalog().await;
+    assert!(
+        catalog
+            .iter()
+            .any(|s| s.name == "R1" && s.covered_until.is_some() && s.arrivals.is_some()),
+        "R1 must be covered with arrival bounds: {catalog:?}"
+    );
     let clock = Arc::new(FixedClock::new(Utc::now()));
 
     // 1. Scalar: service.name and resource.service.name agree on svc-late (5) while clean
