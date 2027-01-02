@@ -26,6 +26,7 @@ import {
   type SpanMetadata,
   type StructSDK,
 } from "../core.js";
+import { safeConsole as console } from "../own-work.js";
 import {
   ERROR_TYPE,
   EVENT_NAMES,

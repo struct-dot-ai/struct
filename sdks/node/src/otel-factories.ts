@@ -61,6 +61,7 @@ import {
   type StructTarget,
 } from "./exporters.js";
 import { registerFlushable, requestEndFlushCap, scheduleRequestFlush, waitAtMost } from "./flush.js";
+import { ownWorkIn } from "./own-work.js";
 import otel from "./otel-bindings.cjs";
 
 /** Options for `structSpanProcessor()`, `structLogRecordProcessor()` and `structMetricReader()`. */
@@ -1111,6 +1112,7 @@ export function structSpanProcessor(options?: StructExporterOptions): SpanProces
       processor.life.closeExports = closeableExports(exporter);
       processor.life.batch = new BatchSpanProcessor(exporter, batchOptions());
       attachIdentitySlot(processor, identity);
+      ownWorkIn(processor.life.batch, "onEnd");
       // struct.flush() flushes it; the per-request flush leaves it to the app's setup (@vercel/otel).
       processor.life.unregisterFlush = registerFlushable(processor, "span");
     },
@@ -1137,6 +1139,7 @@ export function structLogRecordProcessor(options?: StructExporterOptions): LogRe
       processor.life.closeExports = closeableExports(exporter);
       processor.life.batch = new BatchLogRecordProcessor({ exporter, ...batchOptions() });
       attachIdentitySlot(processor, identity);
+      ownWorkIn(processor.life.batch, "onEmit", "forceFlush");
       processor.life.unregisterFlush = registerFlushable(processor, "log");
     },
     "otel.log_processor.create",
@@ -1172,6 +1175,7 @@ export function structMetricReader(options?: StructMetricReaderOptions): MetricR
       reader.allowFilter = allowFilter;
       reader.closeExports = closeExports;
       attachIdentitySlot(reader, identity);
+      ownWorkIn(reader, "_runOnce"); // each collection, for the timer or a flush
       reader.unregisterFlush = registerFlushable(reader, "metric");
     },
     "otel.metric_reader.create",

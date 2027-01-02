@@ -914,3 +914,10 @@ import { diag, DiagConsoleLogger, DiagLogLevel } from '@opentelemetry/api';
 
 diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.ERROR);
 ```
+
+Starting in `0.5.7`, Struct catches errors from this logger during its own work and tries to print one warning per process: `The app's OpenTelemetry logger failed while Struct was using it`. In `0.5.6` and earlier, a logger that throws can keep Struct from starting or make it lose telemetry.
+
+**Register the logger before starting Struct.** Without a preload, a logger you register later can still interrupt work already in progress. For example, a gauge can fail while Struct collects metrics, your HTTP instrumentation can log about a pending request to Struct, or a batch can fail before the server answers. If the logger throws, you can lose data. If it returns a rejected promise that nobody handles, Node stops the app by default.
+
+- **Without a preload**, your app normally gets the logger's errors when it uses OpenTelemetry itself, including when it starts a span with `struct.getTracer()` or calls `diag.warn()`. A brief exception: while OpenTelemetry reports on an answer from Struct, your app's own `diag` calls can also lose their logger errors.
+- **With `--import @struct-ai/sdk/start` or `--import @struct-ai/sdk/register`**, Struct catches logger errors even for your app's own `diag` calls. If you call `diag.disable()` and register a new logger, that protection resumes the next time Struct does work, such as recording a span.

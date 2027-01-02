@@ -67,6 +67,7 @@ export interface StructGlobalState {
   onEsmModule?: (target: string, ns: unknown) => void;
   cjsHookInstalled?: boolean;
   esmHookInstalled?: boolean;
+  loggerFailureLogged?: boolean;
   integrations?: StructIntegrationsGlobalState;
   observations?: StructObservationsGlobalState;
 }

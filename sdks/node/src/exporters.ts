@@ -26,6 +26,7 @@ import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 
 import { limitExportAttempts } from "./export-attempts.js";
 import otel from "./otel-bindings.cjs";
+import { ownWorkIn } from "./own-work.js";
 import { ProtobufLogsSerializer, ProtobufTraceSerializer } from "./otlp-serializers.js";
 
 const { createOtlpHttpExportDelegate, httpAgentFactoryFromOptions } = otel.nodeHttp;
@@ -184,7 +185,7 @@ function withConnections<E extends object>(build: (connections: ExportConnection
   const connections = new ExportConnections();
   const exporter = build(connections);
   Object.defineProperty(exporter, EXPORT_CONNECTIONS, { value: connections });
-  return exporter;
+  return ownWorkIn(exporter, "export", "shutdown");
 }
 
 /** Each export attempt waits at most 3 s inside the export's budget. */

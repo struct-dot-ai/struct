@@ -41,6 +41,7 @@ import {
 } from './exporters.js';
 import { getGlobalState, peekNodeStart } from './global-state.js';
 import { registerImportHook, supportsSyncHooks } from './register-hooks.js';
+import { containLaterLoggers } from './own-work.js';
 import { insideDdTraceNoop } from './untraced.js';
 
 const DRAIN_TIMEOUT_MS = 2_000;
@@ -281,6 +282,7 @@ function start(): void {
         close();
       });
     });
+    containLaterLoggers();
     registration.active = true;
   } finally {
     if (!registration.active) {
