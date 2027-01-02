@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { ChatAnthropic } from "@langchain/anthropic";
+import { InMemoryCache } from "@langchain/core/caches";
 import { SpanStatusCode, type AttributeValue } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { describe, expect, it } from "vitest";
@@ -269,5 +270,20 @@ describe("Anthropic token counts — through LangChain", () => {
     const [span] = findSpans(spanExporter, "chat claude-x");
     expect(counts(span)).toEqual({ input: 11, output: 7 });
     expect(getAttr(span, "gen_ai.usage.reasoning.output_tokens")).toBe(3);
+  });
+
+  it.each([
+    ["thinking", { input_tokens: 11, output_tokens: 7, output_tokens_details: { thinking_tokens: 3 } }],
+    ["two attempts", fallback],
+  ])("records no tokens for an answer with %s that LangChain had stored", async (_kind, usage) => {
+    const { spanExporter } = await setupBoth();
+    const cache = new InMemoryCache();
+    const model = new ChatAnthropic({ model: "claude-x", apiKey: "test-key", maxRetries: 0, clientOptions: answering(usage), cache });
+    await model.invoke("hi");
+    await model.invoke("hi");
+    const [, again] = findSpans(spanExporter, "chat claude-x");
+    expect(counts(again)).toEqual({ input: 0, output: 0 });
+    expect(getAttr(again, "gen_ai.usage.cache_read.input_tokens")).toBeUndefined();
+    expect(getAttr(again, "gen_ai.usage.reasoning.output_tokens")).toBeUndefined();
   });
 });

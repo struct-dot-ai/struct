@@ -683,7 +683,7 @@ test('the self-hosted command tree has only the observability commands, with no 
   }
 
   const version = await run(['--version']);
-  assert.equal(version.stdout.trim(), '7.0.0');
+  assert.equal(version.stdout.trim(), '7.0.1');
 });
 
 test('self-hosted key presets use only supported scopes and the unified list uses one API page', async () => {

@@ -35,7 +35,7 @@ With struct-sdk 0.4.12 or newer the SDK also instruments OpenAI Chat Completions
 pip install "struct-sdk[auto,anthropic]"
 ```
 
-Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI, Celery, RQ) start it in each worker; see [Servers that fork workers](#servers-that-fork-workers):
+Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI, Celery, RQ) start it in each worker; see [Servers that fork workers](#servers-that-fork-workers). Apps on Uvicorn, such as FastAPI apps, also need a step at shutdown; see [Apps on Uvicorn](#apps-on-uvicorn):
 
 ```python
 import os
@@ -66,13 +66,44 @@ For a Django app, set `DJANGO_SETTINGS_MODULE` in the process environment before
 
 By default the SDK covers your whole service. If your service already has its own OpenTelemetry setup, Struct adds its exporters to your tracer and logger providers and still instruments the supported AI libraries, but adds no full-app instrumentation, no logging bridge and no host metrics. Send host metrics through [Any OpenTelemetry SDK](/observability/instrumentation/opentelemetry) or [Your own collector](/observability/instrumentation/opentelemetry#your-own-opentelemetry-collector). Pass `auto_instrument=False` to send only AI agent calls. AI prompt and answer capture is off by default (`ContentCaptureMode.NONE`), including `pydantic-ai` message structure and tool definitions when Struct instruments `pydantic-ai`; opting in with `content_capture` (or `capture_content=True`) emits a one-time `UserWarning` per process. That setting does not filter your app's own log messages, which full-app mode sends.
 
+## Apps on Uvicorn
+
+Docker and Kubernetes stop an app by sending it a signal called SIGTERM. When Uvicorn 0.29.0 or later gets it, Uvicorn shuts your app down and then ends the process with the same signal, so Struct's exit hook never runs. Each of these stops loses about the last second of spans and logs, and the metrics since the last minute's export. This applies to `uvicorn`, `uvicorn.run()`, `fastapi run` and Gunicorn with Uvicorn workers, and to zero-code launches of Uvicorn. The exception is a single Uvicorn process running as a container's main process, which exits normally.
+
+Call `struct.shutdown()` at the end of your app's lifespan to send that data first. It's safe in all of these setups:
+
+```python
+import os
+from contextlib import asynccontextmanager
+from struct_sdk import struct
+
+struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="checkout-api")
+
+from fastapi import FastAPI
+
+@asynccontextmanager
+async def lifespan(app):
+    # Your startup code
+    yield
+    # Your cleanup code
+    struct.shutdown()
+
+app = FastAPI(lifespan=lifespan)
+```
+
+- **Call it last.** Data your app records after it can be lost.
+- **Keep your existing shutdown handlers.** If the app uses `@app.on_event("shutdown")`, call `struct.shutdown()` at the end of the last handler instead. Adding a `lifespan` stops those handlers from running.
+- **Django has no lifespan.** Wrap its ASGI app in one that answers the `lifespan` messages, and call `struct.shutdown()` when `lifespan.shutdown` arrives.
+- **Pass the signal on.** If a start script runs `uvicorn` as a child process, the shell gets the signal and Uvicorn doesn't. The container is then killed and the step never runs. End the script with `exec uvicorn ...`. In a Dockerfile, use `CMD ["uvicorn", "myapp:app"]`, not `CMD uvicorn myapp:app`.
+- **Leave time for it.** If Struct can't be reached, the call gives up after `shutdown_timeout_seconds`, five seconds by default. Set your platform's stop timeout longer than that plus your own cleanup.
+
 ## Servers that fork workers
 
 Start Struct in the process that does the work, and shut it down before that process exits. A process that started Struct, with `struct.init()` (without `defer_start=True`) or `struct.start()`, must not fork workers that are expected to send: a worker forked after that sends what it records while it runs, but its exit hook and `struct.shutdown()` flush none of its spans, logs or metrics, so it loses about the last second of spans and logs, and the metrics since the last minute's export, when it exits. A worker that recycles after a few requests, or a job process that exits right after its job, can lose everything it recorded. Zero-code launches of these servers (`opentelemetry-instrument gunicorn …`, `… celery worker`, `… rq worker`) start Struct in the process that forks, so set Struct up in code with one of these setups instead.
 
 Each setup saves the options with `struct.init(..., defer_start=True)` in the process that forks, before it imports your app, tasks or jobs, and calls `struct.start()` in each worker. A deferred `init()` creates nothing until `start()`, so it is safe to fork after it, and `@struct.agent()` and `@struct.tool()` functions imported before the fork still record once the worker starts. Decorated functions in code imported before any `init()` record nothing.
 
-**Gunicorn with `--preload`.** `--preload` creates your app in the parent before the workers fork, before Struct starts, so Struct can't trace it automatically. Instrument it in each worker after `struct.start()`, here with the Flask instrumentor (FastAPI has `FastAPIInstrumentor.instrument_app`). Make this the only `struct.init()` call. Without `--preload`, `struct.init()` at app import already runs in each worker.
+**Gunicorn with `--preload`.** `--preload` creates your app in the parent before the workers fork, before Struct starts, so Struct can't trace it automatically. Instrument it in each worker after `struct.start()`, here with the Flask instrumentor (FastAPI has `FastAPIInstrumentor.instrument_app`). If you skip this step, FastAPI 0.142.0 and later still sends spans, but they are its own, with different names and attributes. Make this the only `struct.init()` call. Without `--preload`, `struct.init()` at app import already runs in each worker.
 
 ```python
 # gunicorn.conf.py
@@ -90,6 +121,8 @@ def post_fork(server, worker):
 def worker_exit(server, worker):
     struct.shutdown()
 ```
+
+`worker_exit` works with Gunicorn's own workers. On SIGTERM or a reload, Uvicorn workers end before Gunicorn calls it, so an app they serve also needs the [lifespan step](#apps-on-uvicorn).
 
 **Celery prefork.** Save the options at the top of the module that defines your Celery app, and start Struct in each pool process with Celery's worker signals. Celery replaces the root logger's handlers when the worker starts (`worker_hijack_root_logger`), so if Struct starts earlier, at import or zero-code, task spans still arrive but task logs don't.
 
@@ -132,6 +165,31 @@ class StructWorker(Worker):
 ```
 
 Starting and stopping Struct adds about 0.4 seconds to each job.
+
+## FastAPI request spans
+
+**After `struct-sdk` 0.5.35, Struct's FastAPI instrumentation records one span per request.** Up to 0.5.35, it also records a small span for every HTTP message your app receives or sends for that request, such as `GET /items/{item_id} http send`. An ordinary GET has two of them, and a POST with a body has three. Without them, the request's own span, logs and metrics stay the same. WebSocket messages keep their spans.
+
+To keep the small spans, for example because a dashboard uses them or to see when each part of a streamed response was sent, set `exclude_spans` to an empty list:
+
+```python
+import os
+from struct_sdk import struct
+
+struct.init(
+    ingest_key=os.environ["STRUCT_INGEST_KEY"],
+    service_name="checkout-api",
+    instrumentation_options={"fastapi": {"exclude_spans": []}},
+)
+```
+
+If you start Struct without changing code, set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS=none` instead. If you haven't set up span exclusions, you can add either setting before you upgrade: 0.5.35 and earlier already record the small spans by default.
+
+Settings you already have take precedence over the new default:
+
+- **Your own `exclude_spans` list, or the `OTEL_PYTHON_ASGI_EXCLUDE_SPANS` variable.** `exclude_spans=["receive", "send"]`, or `receive,send` in the variable, also leaves out the spans of WebSocket messages. If you set both, the list in your code wins.
+- **A `client_request_hook` or `client_response_hook`.** Struct's default keeps the spans your hook works on. Explicit exclusions take precedence: excluding `receive` stops the request hook, and excluding `send` stops the response hook. This also applies if you set `OTEL_PYTHON_ASGI_EXCLUDE_SPANS` on versions of OpenTelemetry's FastAPI instrumentor before 0.67b0, which previously ignored the variable.
+- **Your own call to `FastAPIInstrumentor.instrument_app(app)`**, as with [Gunicorn's `--preload`](#servers-that-fork-workers). The app follows OpenTelemetry's own `exclude_spans` and environment settings, not Struct's default.
 
 ## Observations options
 

@@ -16,13 +16,16 @@
  * mean no `then` or `await` on it consults `Promise.prototype.constructor` or
  * `Promise[Symbol.species]`, which an app can replace after the SDK loads.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import type { ClientRequest, ClientRequestArgs } from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { hrtime } from 'node:process';
 import { Readable } from 'node:stream';
+import * as tls from 'node:tls';
 import { TextDecoder, TextEncoder, types } from 'node:util';
 import * as zlib from 'node:zlib';
 
@@ -153,6 +156,7 @@ export const saved = Object.freeze({
       return undefined;
     }
   })(),
+  asyncContextSnapshot: AsyncLocalStorage.snapshot,
   generatorNext: Object.getPrototypeOf(Object.getPrototypeOf((function* () {})())).next as (this: Generator) => IteratorResult<unknown>,
   timerUnref: timerUnref(),
   defineProperty: Object.defineProperty,
@@ -224,6 +228,29 @@ export const saved = Object.freeze({
   bufferIndexOf: Buffer.prototype.indexOf,
   bufferToString: Buffer.prototype.toString,
   // HTTP, sockets and cancellation.
+  HttpAgent: http.Agent,
+  HttpsAgent: https.Agent,
+  releaseAgent: http.Agent.prototype.destroy,
+  enqueueRequest: (http.Agent.prototype as unknown as { addRequest: (request: ClientRequest, options: ClientRequestArgs) => void }).addRequest,
+  setHeader: http.ClientRequest.prototype.setHeader,
+  setRequestTimeout: http.ClientRequest.prototype.setTimeout,
+  setSocketTimeout: net.Socket.prototype.setTimeout,
+  destroySocket: net.Socket.prototype.destroy,
+  off: EventEmitter.prototype.removeListener,
+  tlsConnect: tls.connect,
+  tcpConnect: net.connect,
+  Socket: net.Socket,
+  isIP: net.isIP,
+  BlockList: net.BlockList,
+  blockAddress: net.BlockList.prototype.addAddress,
+  blockRange: net.BlockList.prototype.addRange,
+  blockSubnet: net.BlockList.prototype.addSubnet,
+  blocked: net.BlockList.prototype.check,
+  process,
+  nextTick: process.nextTick,
+  Error,
+  decodeURIComponent,
+  urlOrigin: getterOf(URL.prototype, 'origin') as (this: unknown) => string,
   httpRequest: http.request,
   httpsRequest: https.request,
   clientRequestEnd: http.ClientRequest.prototype.end,
@@ -566,6 +593,17 @@ export function startTimer(callback: () => void, ms: number, options: { repeat?:
     saved.apply(options.repeat ? saved.clearInterval : saved.clearTimeout, globalThis, [handle]);
   }
   return handle;
+}
+
+/** Runs `callback` on the next pass of the event loop, without holding the process open for it. */
+export function onNextPass(callback: () => void): void {
+  if (saved.immediateUnref === undefined) startTimer(callback, 0);
+  else saved.apply(saved.immediateUnref, saved.setImmediate(callback), []);
+}
+
+/** Runs what it is given in the async context of this call, so nothing started there inherits the caller's. */
+export function keepAsyncContext(): (callback: () => void) => void {
+  return saved.apply(saved.asyncContextSnapshot, AsyncLocalStorage, []) as (callback: () => void) => void;
 }
 
 /** Clears a timer made by `startTimer`, through the saved functions. */

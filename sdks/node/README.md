@@ -20,6 +20,31 @@ npm install @anthropic-ai/sdk openai @langchain/core @langchain/langgraph
 
 Requires Node 18.19 or later on Node 18, or Node 20.6 or later (`engines`: `^18.19.0 || >=20.6.0`).
 
+## Company proxies
+
+Before upgrading, check the proxy variables already set in your service. In this
+source build, Struct's own traces, logs, metrics and Observation requests use
+them even when Node's global proxy support is off. This includes the `start`
+and `register` preloads. The SDK doesn't configure proxy support for the
+application or its other exporters.
+
+For example, if an HTTP proxy listens on the local machine at port 8080,
+`HTTPS_PROXY=http://127.0.0.1:8080` routes HTTPS destinations through it.
+
+- Set `HTTP_PROXY` for HTTP destinations and `HTTPS_PROXY` for HTTPS. Set
+  `ALL_PROXY` as a fallback. A nonempty lowercase variable wins over uppercase.
+- Set `NO_PROXY` for direct routes. It accepts exact hosts, suffixes such as
+  `.example.com` or `*.example.com`, optional ports, IP literals, IP ranges
+  separated by a dash, CIDR networks and `*`. IP rules don't look up names.
+  The Observation API and ingest endpoint are checked separately.
+- Use an HTTP or HTTPS proxy URL. For Basic authentication, supply the URL
+  with percent-encoded credentials through your secret store. Prefer an HTTPS
+  proxy to protect the proxy credentials in transit. Use HTTPS **destinations**
+  too: even an HTTPS proxy sees the Struct key when forwarding plain HTTP.
+- Use Node's normal trust settings, such as `NODE_EXTRA_CA_CERTS`, not your
+  app's OpenTelemetry certificate options. A failed or invalid proxy doesn't
+  trigger a direct connection. Restart after changing proxy settings or trust.
+
 ## Quickstart
 
 Get an ingest key from
@@ -150,6 +175,12 @@ await struct.agent({ name: "checkout" }, async () => {
 // Your application owns shutdown — flush or shut down explicitly before exit.
 await struct.shutdown();
 ```
+
+`struct.shutdown()` gives pending telemetry a final chance to reach Struct.
+When the timeout expires (5 seconds by default), the SDK cancels its own
+unfinished span and log exports and retries, whether direct or through a proxy.
+Unsent records can be lost. Use `struct.flush()` if the app will keep running:
+its timeout only stops waiting. Your app still owns any providers you supply.
 
 Unused AI libraries are not eagerly imported at `init()` time on Node versions with
 `module.registerHooks()` (Node 22.15+, 24+, 26+); opt out of all or individual AI
@@ -469,10 +500,20 @@ agent, named by `functionId`. A call that passes its own
 `experimental_telemetry.integrations`, or `isEnabled: false`, is not
 traced by Struct. AI SDK 5 and 6 are not instrumented.
 
-A `streamText` call finishes, and its agent span ends, only when its result
-is read to the end, drained or aborted. In a server, pass the request's
-signal (`abortSignal: req.signal`) or call `result.consumeStream()` so a
-client disconnect does not leave the call open.
+The AI SDK reports the end of a `streamText` call only when its answer is read to
+the end or aborted. A visitor can leave before that, so do one of these in a server:
+
+- Pass the request's signal (`abortSignal: req.signal`). The call is then recorded
+  as aborted right away, and the model stops writing. Also pass
+  `consumeSseStream: consumeStream` (from `ai`) to `toUIMessageStreamResponse()`.
+  Node can lose the signal, and then this reads the answer to the end.
+- Call `void result.consumeStream()`. The call is then recorded with its token
+  counts, but the model writes the whole answer.
+
+Starting in `0.5.7`, a call is also recorded if your code only stops reading. It
+usually has no token counts and lasts only until the answer started. Struct gets it
+once Node has cleared the answer from memory. That can take minutes, or longer in an
+app with little traffic. If the process stops first, Struct doesn't get the call.
 
 ### LLM SDKs used directly — manual agent + tool scopes required
 
@@ -589,7 +630,8 @@ OTEL_SERVICE_NAME=checkout-api node --require @struct-ai/sdk/register server.cjs
 Use Node 22.22.3+ on Node 22, 24.11.1+ on Node 24, or Node 26+. The normal SDK
 import keeps its existing Node version range. Use `--import` if the app or its
 dependencies use ESM. The preload covers Node HTTP(S) and
-`fetch`, `pg` 8, `redis` 5 (node-redis), Pino 10, and Node event-loop and GC metrics.
+`fetch`, `pg` 8, `redis` 5 and 6 (node-redis; 6 starting in `0.5.7`), Pino 10, and Node event-loop
+and GC metrics.
 It sends existing Pino log records with trace IDs and keeps the configured Pino output.
 It does not send HTTP bodies, PostgreSQL query text or values, or Redis command arguments.
 It does not start GenAI instrumentation or Observations.
@@ -849,6 +891,31 @@ model answers, the counts add up every attempt.
   (`EventOnly` or `SpanAndEvent` capture mode; the default is `None`). Pass
   `contentCapture: ContentCaptureMode.EventOnly` (or `captureContent: true`) to
   enable them.
+- **The app stops after a failed AI call:** Node.js reports a failed call that
+  nothing in your app handles as an unhandled rejection, and by default it then
+  stops the app. Struct leaves that to Node. Releases up to `0.5.6` hid these
+  failures of Anthropic and OpenAI calls, so an app can stop after an upgrade
+  where it kept running before. Add a `catch()` to calls you don't wait for. Wait
+  for calls that run at the same time with `Promise.all()`: if you await them in
+  turn, the second can fail while nothing handles it yet. If you only listen for
+  events of a stream from Anthropic's `messages.stream()`, also listen for
+  `error`, and for `abort` if your app calls `stream.abort()`, for example when a
+  visitor leaves. Node.js stops the app before Struct can send the failed call, so
+  look for the error in your app's own log. To see the call in Struct too, let the
+  app stop itself, after Struct has sent it:
+
+  ```js
+  process.on("unhandledRejection", async (error) => {
+    console.error(error);
+    await struct.flush();
+    process.exit(1);
+  });
+  ```
+
+  If Struct can't be reached, the app keeps running for up to 2 seconds, until
+  `struct.flush()` gives up. To keep the app running until you have found the call,
+  log such errors yourself with
+  `process.on("unhandledRejection", (error) => console.error(error))`.
 - **Duplicate chat spans:** Ownership of the `chat` span is fixed (manual >
   framework > provider): when you call
   `ChatAnthropic.invoke()`/`.stream()`, the LangChain integration always owns

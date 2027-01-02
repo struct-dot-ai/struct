@@ -14,6 +14,10 @@
 //   and the span, read back with the codec, with the right values and trace IDs;
 // - a dependency in node_modules (strict ES module code) has no guards, and values match a build
 //   without the plugin;
+// - the text of guarded functions, minified or not, returns and throws the same in this process,
+//   where nothing of the bundle exists;
+// - property mangling that matches the guards' names shortens the app's own `count_`, and leaves
+//   its `JSON` and `parse` and the guards' names alone;
 // - with the load hook as well, each function still has one guard layer and only source module
 //   IDs, and the hook records no transform failure (the plugin marks the chunk);
 // - a thrown error's stack position, with --enable-source-maps, matches the build without it;
@@ -29,7 +33,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { startStandIn } from "../observations-smoke-support.mjs";
+import { runsElsewhere, startStandIn } from "../observations-smoke-support.mjs";
 import {
   FAKE_RUNTIME_RUNNER_SNIPPET,
   FILE_TRACING_MODES,
@@ -91,21 +95,21 @@ const rollupVersion = JSON.parse(readFileSync(join(sdk, "package-lock.json"), "u
 mkdirSync(join(app, "src"), { recursive: true });
 const packageJson = (type) => writeFileSync(join(app, "package.json"), JSON.stringify({ name: PACKAGE, version: "0.0.0", private: true, ...(type ? { type } : {}) }));
 packageJson("module");
-writeFileSync(join(app, "src", "planner.ts"), "export function plan(limit: number): { total: number } {\n  return { total: limit * 2 };\n}\n\nexport function fail(n: number): never {\n  throw new Error(\"no plan for \" + n);\n}\n");
+writeFileSync(join(app, "src", "planner.ts"), "export function plan(limit: number): { total: number } {\n  return { total: limit * 2 };\n}\n\nexport function fail(n: number): never {\n  throw new Error(\"no plan for \" + n);\n}\n\nexport const half = (n: number): number => n / 2;\n");
 writeFileSync(
   join(app, "src", "server.ts"),
   `import { context, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { struct } from "@struct-ai/sdk";
 import { depFn } from "dep";
-import { plan, fail } from "./planner.ts";
+import { plan, fail, half } from "./planner.ts";
 
 const api = process.env.SMOKE_API!;
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 struct.init({ ingestKey: "sk-smoke", endpoint: api, apiUrl: api, serviceName: "${SERVICE}", environment: "${ENVIRONMENT}" });
-// Guard layers, counted by the one argument-free \`.enter()\` each has (a minifier renames the
-// guard locals).
-const layers = (fn: Function) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+// Guard layers, counted by the one \`.enter(n\` each has (a minifier renames the guard
+// locals).
+const layers = (fn: Function) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const guarded = (fn: Function) => layers(fn) > 0;
 async function main() {
   const registry = (globalThis as any)[Symbol.for("struct.observations.runtime/1")];
@@ -120,8 +124,8 @@ async function main() {
   await struct.shutdown(2000);
     const hook = (globalThis as any)[Symbol.for("struct.observations.load-hook/1")];
   const failures = ((globalThis as any)[Symbol.for("@struct-ai/sdk.state/1")]?.observations?.unchangedFiles?.files ?? []).map((f: any) => f.reason);
-  const counter = { count_: 1 };
-  console.log("RESULT " + JSON.stringify({ configured: anySlot(), ids, value: { ...value, counted: counter.count_ + 1 }, dep: depFn(5), guarded: { plan: guarded(plan), depFn: guarded(depFn) }, layers: layers(plan), hook: hook?.installed === true, failures, at }));
+  const own = { JSON: 1, parse: 2, count_: 3 };
+  console.log("RESULT " + JSON.stringify({ configured: anySlot(), ids, value: { ...value, own: own.JSON + own.parse + own.count_ }, names: Object.keys(own), texts: [plan, half, fail].map(String), dep: depFn(5), guarded: { plan: guarded(plan), depFn: guarded(depFn) }, layers: layers(plan), hook: hook?.installed === true, failures, at }));
 }
 main();
 `
@@ -143,8 +147,10 @@ const hookNode = (() => {
 })();
 
 // Vite builds the server with its SSR build; Rollup with a TypeScript step after the plugin.
-// Property mangling that matches the guards' property names (and the app's own `count_`).
-const MANGLE = "/^(?:module|modules|enter|exit|sites|slots|id|v|symbol|kind|params|line|column)$|_$/";
+// Property mangling that matches the guards' property names (and the app's own `count_`). Terser
+// keeps built-in names such as `JSON` and `parse` by itself unless `builtins` is on.
+const MANGLE = "/^(?:JSON|parse|module|modules|enter|exit|sites|slots|id|v|symbol|kind|params|line|column)$|_$/";
+const TERSER = `terserOptions: { mangle: { properties: { builtins: true, regex: ${MANGLE} } } }`;
 const VITE = (vite, { minify = false, entry = "src/server.ts", config = "", build = "" }, plugin) => `import { build } from "${vite}";
 import { structObservations } from "@struct-ai/sdk/vite";
 const [outDir] = process.argv.slice(2);
@@ -168,9 +174,9 @@ const BUILDS = [
     // Vite 8 transforms TypeScript with Oxc, which has no property mangling: its esbuild option
     // is checked to change nothing.
     { name: `${label} ssr, esbuild mangleProps matching the guards`, type: "module", script: VITE.bind(null, vite, { config: `esbuild: { mangleProps: ${MANGLE} },` }), file: "server.js", mangled: vite === "vite" },
-    { name: `${label} ssr, Terser mangling properties matching the guards`, type: "module", script: VITE.bind(null, vite, { minify: "terser", build: `terserOptions: { mangle: { properties: { regex: ${MANGLE} } } },` }), file: "server.js", mangled: true },
+    { name: `${label} ssr, Terser mangling properties matching the guards`, type: "module", script: VITE.bind(null, vite, { minify: "terser", build: `${TERSER},` }), file: "server.js", mangled: true },
     // The same, set only for the SSR environment, which replaces the top level's options there.
-    { name: `${label} ssr, Terser mangling under environments.ssr.build`, type: "module", script: VITE.bind(null, vite, { config: `environments: { ssr: { build: { minify: "terser", terserOptions: { mangle: { properties: { regex: ${MANGLE} } } } } } },` }), file: "server.js", mangled: true },
+    { name: `${label} ssr, Terser mangling under environments.ssr.build`, type: "module", script: VITE.bind(null, vite, { config: `environments: { ssr: { build: { minify: "terser", ${TERSER} } } },` }), file: "server.js", mangled: true },
   ]),
   { name: "rollup, ES module output", type: "module", script: ROLLUP.bind(null, "src/server.ts"), file: "server.js" },
 ];
@@ -227,9 +233,11 @@ for (const [index, build] of BUILDS.entries()) {
     [`${name}: span under the active trace`]: plugin.decoded.spans.some((s) => s.trace_id === TRACE && s.parent_span_id === "00f067aa0ba902b7"),
     [`${name}: nothing captured without the plugin`]: plain.decoded.events.length === 0 && plain.decoded.spans.length === 0,
     [`${name}: one guard layer, no transform failure`]: plugin.result?.layers === 1 && plugin.result?.failures.length === 0 && plugin.result?.hook === preload,
+    [`${name}: guarded functions' text works elsewhere`]: runsElsewhere(plugin.result?.texts ?? [], [{ total: 42 }, 10.5, "Error: no plan for 21"]),
     [`${name}: same mapped stack position`]: plugin.result?.at.includes("src/planner.ts:6:") && plugin.result?.at === plain.result?.at,
   });
   if (mangled) checks[`${name}: the app's own properties were mangled`] = !plain.text.includes(".count_") && !plugin.text.includes(".count_");
+  if (mangled) checks[`${name}: JSON and parse kept, as count_ is mangled`] = /^JSON,parse,(?!count_)/.test(plugin.result?.names) && !/JSON|parse|count_/.test(plain.result?.names);
 }
 
 // Compiled JavaScript that brings its own source map: esbuild output with an external map
@@ -260,7 +268,7 @@ const late = readFileSync(join(app, "lib", "late.jsx"), "utf8").replace(/\/\/# s
 writeFileSync(join(app, "lib", "late.jsx"), late);
 writeFileSync(join(app, "lib", "late.ref.mjs"), late);
 const MAPS_BODY = (imports) => `${imports}
-const layers = (fn) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+const layers = (fn) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const at = (fn) => { try { fn(); } catch (e) { const frame = String(e.stack).split("\\n")[1]; return { message: e.message, at: frame.slice(frame.indexOf("(") + 1, -1) }; } };
 export const result = () => ({ errors: { fail: at(() => fail(1)), boom: at(() => boom(2)), multi: at(() => multiFail(3)), late: at(() => late(4)) }, layers: [fail, boom, multiFail, scale, late].map(layers) });
 `;
@@ -368,7 +376,7 @@ writeFileSync(join(app, "lib", "nameless.js"), `export function nameless(n) {\n 
 writeFileSync(join(app, "lib", "null-names.js"), 'export function nullNames(n) {\n  throw new Error("null names " + n);\n}\n//# sourceMappingURL=null-names.js.map\n');
 writeFileSync(join(app, "lib", "null-names.js.map"), JSON.stringify({ version: 3, sources: ["../orig/null-names.ts"], names: null, mappings: "AAAAA;AACA;AACA" }));
 const EDGE_BODY = (imports) => `${imports}
-const layers = (fn) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+const layers = (fn) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const at = (fn) => { try { fn(); } catch (e) { const frame = String(e.stack).split("\\n")[1]; return { message: e.message, at: frame.slice(frame.indexOf("(") + 1, -1) }; } };
 console.log("RESULT " + JSON.stringify({ errors: { hash: at(() => hashed(1)), sep: at(() => sepFail(2)), deco: at(() => deco.explode(3)), suffix: at(() => suffixed(4)), lone: at(() => lone(5)), sectioned: at(() => sectioned(6)), remote: at(() => remote(7)), packed: at(() => packed(8)), nameless: at(() => nameless(9)), nullNames: at(() => nullNames(10)) }, layers: [hashed, sepFail, deco.explode, suffixed, lone, sectioned, remote, packed, nameless, nullNames].map(layers) }));
 `;
@@ -409,7 +417,7 @@ for (const [tag, build] of [
 // (`builder.sharedPlugins`): environment `a` pauses in a later plugin's `load` of the indexed-map
 // file, after Struct's `load` has seen it, while environment `b` builds from start to end; then
 // `a` finishes. The indexed-map file must stay unguarded and the flat-map files keep one layer.
-const atFrame = 'const at = (fn) => { try { fn(); } catch (e) { const frame = String(e.stack).split("\\n")[1]; return frame.slice(frame.indexOf("(") + 1, -1); } return ""; };\nconst layers = (fn) => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;';
+const atFrame = 'const at = (fn) => { try { fn(); } catch (e) { const frame = String(e.stack).split("\\n")[1]; return frame.slice(frame.indexOf("(") + 1, -1); } return ""; };\nconst layers = (fn) => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;';
 writeFileSync(join(app, "src", "env-a.ts"), `// @ts-nocheck\nimport { sectioned } from "../lib/sectioned.jsx";\nimport { fail } from "../lib/failing.js";\n${atFrame}\nexport const done = true;\nconsole.log("RESULT " + JSON.stringify({ at: [at(() => sectioned(1)), at(() => fail(2))], layers: [sectioned, fail].map(layers) }));\n`);
 writeFileSync(join(app, "src", "env-b.ts"), `// @ts-nocheck\nimport { boom } from "../lib/boom.jsx";\n${atFrame}\nexport const done = true;\nconsole.log("RESULT " + JSON.stringify({ at: [at(() => boom(3))], layers: [boom].map(layers) }));\n`);
 const SHARED = (vite, plugin) => `import { createBuilder } from "${vite}";
@@ -480,7 +488,7 @@ writeFileSync(join(app, "lib", "typed-external.ts"), "export function typedExter
 writeFileSync(join(app, "lib", "typed-external.ts.map"), JSON.stringify({ version: 3, sources: ["../orig/typed-external.ts"], names: [], mappings: "AAAA;AACA;AACA;AACA" }));
 writeFileSync(join(app, "src", "typed.ts"), `import { typedInline } from "../lib/typed-inline";
 import { typedExternal } from "../lib/typed-external";
-const layers = (fn: Function): number => (String(fn).match(/\\.enter\\(\\)/g) ?? []).length;
+const layers = (fn: Function): number => (String(fn).match(/\\.enter\\(\\d/g) ?? []).length;
 const at = (fn: () => void): string => { try { fn(); } catch (e) { const frame = String((e as Error).stack).split("\\n")[1]!; return frame.slice(frame.indexOf("(") + 1, -1); } return ""; };
 export function report(): void {
   console.log("RESULT " + JSON.stringify({ values: [typedInline(1), typedExternal(1)], at: [at(() => typedInline(-1)), at(() => typedExternal(-1))], layers: [typedInline, typedExternal, report].map(layers) }));

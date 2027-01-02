@@ -19,9 +19,11 @@ keep it standard-library only.
 from __future__ import annotations
 
 import json
+import struct
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
@@ -140,7 +142,7 @@ class FakeAws:
             operation = parse_qs(body.decode())["Action"][0]
             responder = self._query
         elif urlsplit(handler.path).path.startswith("/model/"):
-            operation = "Converse"
+            operation = "ConverseStream" if handler.path.endswith("/converse-stream") else "Converse"
             responder = self._converse
         elif urlsplit(handler.path).path.startswith("/2015-03-31/functions/"):
             operation = "Invoke"
@@ -208,11 +210,14 @@ class FakeAws:
         return 200, headers, b""
 
     def _converse(self, operation: str, handler: BaseHTTPRequestHandler, body: bytes, request_id: str) -> tuple[int, dict[str, str], bytes]:
+        counts = {"usage": {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10}, "metrics": {"latencyMs": 12}}
+        if operation == "ConverseStream":
+            events = _event("messageStart", {"role": "assistant"}) + _event(
+                "contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": COMPLETION}}
+            ) + _event("messageStop", {"stopReason": "end_turn"}) + _event("metadata", counts)
+            return 200, {"Content-Type": "application/vnd.amazon.eventstream", "x-amzn-RequestId": request_id}, events
         result = {
-            "output": {"message": {"role": "assistant", "content": [{"text": COMPLETION}]}},
-            "stopReason": "end_turn",
-            "usage": {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10},
-            "metrics": {"latencyMs": 12},
+            "output": {"message": {"role": "assistant", "content": [{"text": COMPLETION}]}}, "stopReason": "end_turn", **counts
         }
         return 200, {"Content-Type": "application/json", "x-amzn-RequestId": request_id}, json.dumps(result).encode()
 
@@ -273,6 +278,18 @@ class FakeAws:
             f"<ResponseMetadata><RequestId>{request_id}</RequestId></ResponseMetadata></{operation}Response>"
         ).encode()
         return 200, {"Content-Type": "text/xml", "x-amzn-RequestId": request_id}, payload
+
+
+def _event(name: str, payload: dict[str, Any]) -> bytes:
+    """One message of AWS's binary event stream."""
+    headers = b"".join(
+        struct.pack("B", len(key)) + key + struct.pack(">BH", 7, len(value)) + value
+        for key, value in ((b":message-type", b"event"), (b":event-type", name.encode()), (b":content-type", b"application/json"))
+    )
+    body = json.dumps(payload).encode()
+    prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+    message = prelude + struct.pack(">I", zlib.crc32(prelude)) + headers + body
+    return message + struct.pack(">I", zlib.crc32(message))
 
 
 def _s3_operation(method: str, path: str) -> str:

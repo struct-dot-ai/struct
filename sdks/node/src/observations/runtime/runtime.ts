@@ -28,9 +28,11 @@ import {
   defineValue,
   indexOfItem,
   isObjectLike,
+  keepAsyncContext,
   mapEntryList,
   mapValueList,
   matches,
+  onNextPass,
   ownData,
   put,
   resolved,
@@ -48,6 +50,7 @@ import {
 } from './primordials.js';
 import { ConfigClient, type ConfigPackage, type PolicyWithdrawal } from './config-client.js';
 import { Core, now, type Bound, type Frame, MAX_INVOCATIONS, TERMINAL_GUARD, TERMINAL_ID_MAX, TOKEN_SPAN, TERMINAL_RESULT, TERMINAL_TIMED, WITHHELD, type CoreHealth, type PreparedPackage, type TraceContextReader } from './core/core.js';
+import { MAX_RECORDS } from './core/codec.js';
 import { finishSteps, inTurns, SUPERSEDED } from './core/install.js';
 import { Delivery, deliveryHeader } from './delivery.js';
 import { Freshness, REUSE_NS, type Clocks } from './freshness.js';
@@ -69,6 +72,10 @@ export const MAX_FAULTS = 10;
 export const MAX_OPEN_CALLS = 4096;
 const TICK_MS = 1_000;
 const MAX_BATCHES_PER_TICK = 32;
+/** How long an Observation's health shows lost records after the last one, so someone checking later sees it. */
+const LOSS_SHOWN_MS = 5 * 60_000;
+/** Why records were lost that `shutdown()` had no time or no working connection for, as Python names it. */
+const ABANDONED = 'shutdown_abandoned';
 const BATCH_RECORDS = 512;
 
 export interface GuardSite {
@@ -562,6 +569,14 @@ export class ObservationsRuntime {
   /** Expires configuration at the freshness window's end, so an untimed call's enter reads a field instead of a clock. */
   private freshnessTimer: NodeJS.Timeout | undefined;
   private continuation: NodeJS.Timeout | undefined;
+  /** A batch is to be sent on the next pass of the event loop. */
+  private waking = false;
+  /** The last tick asked for everything waiting to go, however little. */
+  private due = false;
+  /** The Observations `reportUnsent` last found with records unsent. */
+  private unsent = new SavedSet<string>();
+  /** Runs an early send outside the captured call that made it ready: nothing it starts inherits that request's context. */
+  private readonly inOwnContext = keepAsyncContext();
   private readonly freshness: Freshness;
   readonly health: Health;
   private client: ConfigClient | undefined;
@@ -583,6 +598,12 @@ export class ObservationsRuntime {
       userAgent: `${CLIENT_NAME}/${options.sdkVersion}`,
       send: options.send,
       random: options.random,
+      onLost: (contents, reason) => {
+        if (this.core === undefined) return false;
+        this.core.loseBatch(contents, reason);
+        return true;
+      },
+      onRoom: () => this.wake(),
     });
     // Loading starts once the runtime owns the guards (`start`); until then it is ready at once.
     this.ready = resolved(undefined);
@@ -689,6 +710,7 @@ export class ObservationsRuntime {
     if (this.coreFailure === undefined) {
       try {
         const core = new Core(this.options.traceContext, newEpoch() * TOKEN_SPAN, this.options.clocks, this.delivery, MAX_BATCHES_PER_TICK, this.health);
+        core.onBatchReady = () => this.wake();
         const failure = core.configure({ resource: this.options.resource, schema_url: '', redaction: this.options.redaction, batch_records: BATCH_RECORDS });
         if (failure !== null) {
           this.coreFailed(failure);
@@ -1568,11 +1590,13 @@ export class ObservationsRuntime {
     }
   }
 
-  /** Ticks the core (metric intervals, expired spans), then drains it into delivery. `force`
-   * collects the current metric interval now: for a flush, before an instance may freeze. */
-  private drain(force = false): void {
+  /** Ticks the core (metric intervals, expired spans), then drains one batch into delivery and leaves
+   * the rest to `wake`. A `pass` ticks only for the metric interval a flush asked for: that goes
+   * before any later event. */
+  private drain(pass = false): void {
     const core = this.core;
     if (core === undefined || this.inCore) return;
+    let batch: Uint8Array | null = null;
     this.inCore = true;
     try {
       if (core.cutTemporary()) {
@@ -1580,15 +1604,13 @@ export class ObservationsRuntime {
         const bound = setItems(this.bound);
         for (let i = 0; i < bound.length; i++) this.refresh(bound[i]);
       }
-      core.tick(force);
+      if (!pass || core.wanted > core.intervals) core.tick(false);
       const ownsCut = this.continuation === undefined;
-      let prepared = 0;
-      while (prepared < MAX_BATCHES_PER_TICK) {
-        const batch = core.drain();
-        if (batch === null) break;
-        this.delivery.offer(batch);
-        prepared++;
-      }
+      if (!pass) this.due = true;
+      if (this.shouldSend(core)) batch = core.drain(MAX_RECORDS);
+      if (core.waiting === 0) this.due = false;
+      if (batch !== null) this.delivery.offer(batch, core.contents);
+      let prepared = batch === null ? 0 : 1;
       if (ownsCut) {
         while (prepared < MAX_BATCHES_PER_TICK && core.drainPaid()) prepared++;
         if (core.paidFrames > 0) this.continuation = startTimer(() => this.finishContinuation(core), 0);
@@ -1596,6 +1618,36 @@ export class ObservationsRuntime {
     } finally {
       this.leaveCore();
     }
+    if (batch !== null) this.wake();
+  }
+
+  /**
+   * Whether a batch goes now: the send queue has room for it, and either enough waits for one or
+   * the tick asked for what there is. While another batch already waits to be sent, only a full
+   * one goes: a slow server gets fewer, larger requests, and the send queue holds more records.
+   */
+  private shouldSend(core: Core): boolean {
+    const behind = this.delivery.behind;
+    return (core.batchReady(behind) || (this.due && !behind && core.waiting > 0)) && this.delivery.hasRoom();
+  }
+
+  /**
+   * Sends a batch on the next pass of the event loop, when one should go: captures call this once
+   * enough waits, and delivery once a batch is sent. One batch a pass, so requests the app is
+   * serving run in between.
+   */
+  private wake(): void {
+    const core = this.core;
+    if (this.waking || core === undefined || this.stopped || !this.shouldSend(core)) return;
+    this.waking = true;
+    onNextPass(() => this.inOwnContext(() => {
+      this.waking = false;
+      try {
+        if (!this.stopped) this.drain(true);
+      } catch {
+        this.fault();
+      }
+    }));
   }
 
   private finishContinuation(core: Core): void {
@@ -1664,8 +1716,11 @@ export class ObservationsRuntime {
     }
   }
 
-  /** Process-level conditions: no transform active, files the transform failed on. */
+  /** Conditions the tick finds: Observations that lost records, no transform active, files the transform failed on. */
   private reportProcess(): void {
+    const losses = this.core?.takeLosses() ?? {};
+    const reasons = saved.keys(losses);
+    for (let i = 0; i < reasons.length; i++) this.reportLost(losses[reasons[i]]!, reasons[i]);
     if (this.configApplied && this.modules.length === 0 && !loadHookInstalled()) {
       // No module registered and no load-time transform installed: no transform ran here. When
       // the load-time entry ran and refused, its reason is the code (`unsupported_node`,
@@ -1693,6 +1748,11 @@ export class ObservationsRuntime {
       this.health.report(key, failure.reason, 'installation_failed');
     }
     if (failures.dropped > 0) this.health.report('transform:dropped', 'unchanged_files_dropped', 'installation_failed');
+  }
+
+  private reportLost(observations: SavedSet<string>, reason: string): void {
+    const ids = observations.items();
+    for (let i = 0; i < ids.length; i++) this.health.report(`lost:${reason}:${ids[i]}`, reason, 'capacity_rejected', ids[i], LOSS_SHOWN_MS);
   }
 
   private deliveryStatus(): string | undefined {
@@ -1784,8 +1844,23 @@ export class ObservationsRuntime {
       };
     }
     this.prepareFlush();
-    this.drain(true);
-    return this.delivery.flushWait();
+    // What this flush covers is set now: nothing captured later extends it.
+    const core = this.core, covers = core?.mark();
+    let wait!: { done: Promise<boolean>; drop: () => void };
+    // Each round waits for the covered batches queued by then. The flush ends with the round that has
+    // the last of them, or when a request fails.
+    const round = (): Promise<void> => {
+      let more = core !== undefined && this.core === core && !this.stopped;
+      try {
+        this.drain();
+        more &&= covers!(core!.drained);
+      } catch {
+        this.fault();
+      }
+      wait = this.delivery.flushWait(more, covers);
+      return chain(wait.done, (sent) => (sent && more ? round() : undefined));
+    };
+    return { done: round(), drop: () => wait.drop() };
   }
 
   /**
@@ -1800,6 +1875,27 @@ export class ObservationsRuntime {
     } catch {
       // Health is best effort.
     }
+  }
+
+  /**
+   * `prepareFlush` for shutdown's last health flush: also reports each Observation with records not
+   * sent yet. Asked again, it clears those whose records have gone since. True while any are left.
+   */
+  reportUnsent(): boolean {
+    if (this.stopped) return false;
+    const unsent = new SavedSet<string>();
+    try {
+      this.core?.addUnsent(unsent);
+      this.delivery.addUnsent(unsent);
+      const before = this.unsent.items();
+      for (let i = 0; i < before.length; i++) if (!unsent.has(before[i])) this.health.recover(`lost:${ABANDONED}:${before[i]}`);
+      this.unsent = unsent;
+      this.reportLost(unsent, ABANDONED);
+    } catch {
+      // Health is best effort.
+    }
+    this.prepareFlush();
+    return unsent.size > 0;
   }
 
   /**

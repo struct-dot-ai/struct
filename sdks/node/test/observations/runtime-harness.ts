@@ -13,6 +13,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 
+import * as esbuild from 'esbuild';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = join(here, '..', '..');
 const crates = join(pkg, '..', 'native', 'native');
@@ -36,6 +38,13 @@ let files = 0;
 /** Removes this harness's temporary directory (compiled definitions, batches); suites call it in `afterAll`. */
 export function cleanupHarness(): void {
   rmSync(work, { recursive: true, force: true });
+}
+
+/** Code for `new Worker()` that imports the runtime's sources. Bundled, since not every Node runs TypeScript in a worker. */
+export async function workerCode(contents: string): Promise<{ code: string; options: { eval: true; execArgv: string[] } }> {
+  const stdin = { contents, loader: 'ts' as const, resolveDir: join(pkg, 'src/observations/runtime') };
+  const { outputFiles } = await esbuild.build({ stdin, bundle: true, write: false, platform: 'node', format: 'esm' });
+  return { code: outputFiles[0].text, options: { eval: true, execArgv: ['--input-type=module'] } };
 }
 
 export interface DefinitionRecord {

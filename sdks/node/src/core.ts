@@ -52,6 +52,7 @@ import {
   bindProviderExportIdentity,
   buildLogExporter,
   buildSpanExporter,
+  closeableExports,
   normalizeExportIdentity,
   sendAllAtShutdown,
 } from "./exporters.js";
@@ -81,12 +82,13 @@ import { SDK_VERSION } from "./version.js";
 
 /**
  * Saved at load for shutdown and Observations registration: an app that replaces the timer
- * functions or `Object.defineProperty` later can't make `shutdown()` reject or leave the
- * Observations runtime registered.
+ * functions, the clock or `Object.defineProperty` later can't make `shutdown()` reject, skip its
+ * last flush or leave the Observations runtime registered.
  */
 const savedApply = Reflect.apply;
 const savedSetTimeout = setTimeout;
 const savedClearTimeout = clearTimeout;
+const savedNow = performance.now.bind(performance);
 const savedDefineProperty = Object.defineProperty;
 
 export const DEFAULT_ENDPOINT = "https://ingest.struct.ai";
@@ -659,6 +661,8 @@ export class StructSDK {
   private _initialized = false;
   private _tracerProvider: NodeTracerProvider | undefined;
   private _loggerProvider: LoggerProvider | undefined;
+  private _closeSpanExports?: () => void;
+  private _closeLogExports?: () => void;
   private _spanFanout: FanoutSpanProcessor | undefined;
   private _logFanout: FanoutLogRecordProcessor | undefined;
   private _ingestKey = "";
@@ -798,6 +802,7 @@ export class StructSDK {
         const spanProcessor = sendAllAtShutdown(new SpanBatch(spanExporter, { ...BATCH_SETTINGS }), spanExporter);
 
         this._spanFanout = new FanoutSpanProcessor();
+        this._closeSpanExports = closeableExports(spanExporter);
         this._tracerProvider = new NodeTracerProvider({
           resource: privateResource!,
           spanProcessors: [
@@ -911,6 +916,8 @@ export class StructSDK {
       this._initialized = false;
       this._tracerProvider = undefined;
       this._loggerProvider = undefined;
+      this._closeSpanExports = undefined;
+      this._closeLogExports = undefined;
       this._spanFanout = undefined;
       this._logFanout = undefined;
       this._appTracerProvider = undefined;
@@ -1022,6 +1029,7 @@ export class StructSDK {
    */
   private _buildPrivateLogs(target: { endpoint: string; ingestKey: string }, resource: ReturnType<typeof resourceFromAttributes>): Array<() => void> {
     const logExporter = buildLogExporter(target, this._internalLogger);
+    this._closeLogExports = closeableExports(logExporter);
     const startup = peekNodeStart();
     if (startup?.sdk === this) startup.exporters.push(logExporter);
     const LogBatch = (startup?.sdk === this && startup.batches?.BatchLogRecordProcessor) || BatchLogRecordProcessor;
@@ -1131,8 +1139,8 @@ export class StructSDK {
    * Shut down the SDK and flush pending telemetry.
    *
    * Returns within `timeoutMs` (default: SDK init's `shutdownTimeoutMs`,
-   * fallback 5000ms). If the ingest endpoint is unreachable, in-flight
-   * telemetry may be dropped — the trade-off vs. blocking process exit.
+   * fallback 5000ms). At the deadline, cancel SDK-owned span and log exports
+   * and their retries. Undelivered telemetry may be dropped.
    *
    * The application owns shutdown: `init()` installs no `beforeExit` or
    * signal hooks. Call `await struct.flush()` (the SDK keeps running) or
@@ -1163,12 +1171,26 @@ export class StructSDK {
     // Order matches the previous behavior (logger first, tracer second) so
     // any consumer that depended on relative ordering keeps working.
     const flushAll = async (): Promise<void> => {
-      const captures = observations?.forceFlush().catch(() => undefined);
-      const health = this._healthLogs?.processor.flushWithin(timeout);
-      if (captures) await captures;
+      const until = savedNow() + timeout;
+      const flushHealth = () => {
+        const left = until - savedNow();
+        return this._healthLogs?.processor.flushWithin(left > 0 ? left : 0);
+      };
+      const report = () => {
+        const unsent = observations?.reportUnsent();
+        void flushHealth();
+        return unsent;
+      };
+      // Captures leave the last part of the time to logs, spans and the report of what they lost.
+      // What hasn't gone by then is reported too, and still goes until the deadline.
+      const captures = observations?.flushWithin(timeout - (timeout < 4_000 ? timeout / 4 : 1_000));
+      void flushHealth();
+      await captures;
+      const again = report() ? observations?.forceFlush().then(report, report) : undefined;
       await this._loggerProvider?.shutdown().catch(() => undefined);
       await this._tracerProvider?.shutdown().catch(() => undefined);
-      await health;
+      await again;
+      await flushHealth();
     };
 
     // The deadline race uses timer functions saved at load and no `Promise.race` (it iterates its
@@ -1218,6 +1240,8 @@ export class StructSDK {
     }
 
     if (timedOut || result === "timeout") {
+      if (this._closeLogExports) safe(this._closeLogExports, "shutdown.logs", this._internalLogger);
+      if (this._closeSpanExports) safe(this._closeSpanExports, "shutdown.spans", this._internalLogger);
       // DEBUG-only: atexit context is noisy enough; a WARN here would
       // clutter user stderr for a fault we already handled.
       this._internalLogger.debug(

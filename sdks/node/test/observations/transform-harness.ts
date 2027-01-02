@@ -83,6 +83,20 @@ export function removeRuntime(): void {
   delete (globalThis as Record<symbol, unknown>)[RUNTIME_KEY];
 }
 
+/** Starts a runtime after modules loaded: it takes over the records in the lazy registry. */
+export function startRuntime(): FakeRuntime {
+  const global = globalThis as Record<symbol, any>;
+  const records = global[RUNTIME_KEY].modules.map((ref: WeakRef<any>) => ref.deref());
+  const runtime = installRuntime();
+  for (const record of records) {
+    const { id, file, sites, skipped } = record;
+    const { slots, ...ends } = global[RUNTIME_KEY].module(id, file, sites, skipped);
+    record.slots.splice(0, slots.length, ...slots);
+    Object.assign(record, ends);
+  }
+  return runtime;
+}
+
 export function options(filename: string, extra: Partial<TransformOptions> = {}): TransformOptions {
   return { filename, packageName: '@acme/agent', pathInPackage: filename, ...extra };
 }
@@ -171,6 +185,37 @@ export async function settle<T>(
     return { ok: true, value: await fn() };
   } catch (error) {
     return { ok: false, error };
+  }
+}
+
+/** An app with its own `JSON` and `parse`, names the guards' header uses too, and a `count_`. */
+export const OWN_NAMES = [
+  "export function box() { return { JSON: 1, 'parse': 2, count_: 3 }; }",
+  "export const sum = (b: ReturnType<typeof box>) => b.JSON + b['parse'] + b.count_;",
+  '',
+].join('\n');
+
+/** A build option that asks to shorten those names and the ones guards use. */
+export const SHORTENED =
+  /^(?:JSON|parse|module|modules|enter|exit|sites|slots|skipped|id|v|symbol|kind|params|line|column)$|_$/;
+
+/**
+ * Checks a build of `OWN_NAMES` that shortens `SHORTENED`, with a runtime already running and with
+ * one started later: `count_` alone is shortened, and each call is recorded.
+ */
+export function expectOwnNames(code: string): void {
+  for (const running of [true, false]) {
+    const early = running ? installRuntime() : null;
+    const m = evaluate(code, 'out.js');
+    const { calls } = early ?? startRuntime();
+    removeRuntime();
+    const box = m.box();
+    expect(m.sum(box)).toBe(6);
+    expect(Object.keys(box)).toEqual(['JSON', 'parse', expect.not.stringMatching('count_')]);
+    expect(endings(calls)).toEqual([
+      { symbol: 'box', kind: 0, value: box },
+      { symbol: 'sum', kind: 0, value: 6 },
+    ]);
   }
 }
 

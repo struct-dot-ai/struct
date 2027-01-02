@@ -8,6 +8,7 @@
 // - the capture core loads inside Next.js and the route's first-party function binds;
 // - a call of `plan(21)` under a trace context returns `{ total: 42 }`, and the request keeps one
 //   stable Vercel-style request context whose `waitUntil` stores its callbacks;
+// - the minified text of guarded functions returns and throws the same in an empty context;
 // - running the stored callbacks after the response, before any explicit flush or shutdown,
 //   delivers the event (with its values and trace ID), the span (with its parent) and counter
 //   and histogram points, read back with the codec;
@@ -26,7 +27,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-import { startStandIn } from "../observations-smoke-support.mjs";
+import { runsElsewhere, startStandIn } from "../observations-smoke-support.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sdk = join(here, "..", "..");
@@ -121,17 +122,17 @@ write(
 }
 `
 );
-write("lib/planner.ts", `export function plan(limit: number): { total: number } {\n  return { total: limit * 2 };\n}\n`);
+write("lib/planner.ts", `export function plan(limit: number): { total: number } {\n  return { total: limit * 2 };\n}\nexport function fail(n: number): never {\n  throw new Error("no plan for " + n);\n}\nexport const half = (n: number): number => n / 2;\n`);
 write("app/layout.tsx", `export default function Layout({ children }: { children: React.ReactNode }) {\n  return <html><body>{children}</body></html>;\n}\n`);
 write("app/page.tsx", `export default function Page() {\n  return <p>smoke</p>;\n}\n`);
-const route = (body) => `import { context, trace, TraceFlags } from "@opentelemetry/api";\nimport { plan } from "../../../lib/planner";\nexport const dynamic = "force-dynamic";\nexport async function GET() {\n${body}\n}\n`;
+const route = (body) => `import { context, trace, TraceFlags } from "@opentelemetry/api";\nimport { fail, half, plan } from "../../../lib/planner";\nexport const dynamic = "force-dynamic";\nexport async function GET() {\n${body}\n}\n`;
 write(
   "app/api/state/route.ts",
   route(`  // Uses plan, so this route loads the planner module too (and its guards register).
   const registry = (globalThis as any)[Symbol.for("struct.observations.runtime/1")];
   const modules = registry?.owner?.modules ?? [];
   return Response.json({ owner: registry?.owner !== undefined, bound: modules.some((m: any) => m.slots.some(Boolean)), planLoaded: typeof plan === "function",
-    ordinaryResource: (globalThis as any).__smokeOrdinaryResource });`)
+    texts: [plan, half, fail].map(String), ordinaryResource: (globalThis as any).__smokeOrdinaryResource });`)
 );
 write(
   "app/api/plan/route.ts",
@@ -246,6 +247,7 @@ for (const bundler of ["webpack", "turbopack"]) {
         "the route's function bound (a nonzero slot)": state?.bound === true,
         "ordinary spans use the selected provider": state?.ordinaryResource === (provider === "app" ? "smoke-app-provider" : SERVICE),
         "plan(21) returns 42": plan.result?.total === 42,
+        "guarded functions' minified text works elsewhere": runsElsewhere(state?.texts ?? [], [{ total: 42 }, 10.5, "Error: no plan for 21"]),
         "one flush scheduled on the request context": plan.scheduled === 1 && after.ran === 1,
         "exact event with values and the parent's IDs": early.events.length === 1 && early.events.some((e) => e.event === "next.plan.result" && e.fields["next.total"]?.int === "42" && e.fields["next.limit"]?.int === "21" && e.trace_id === TRACE && e.span_id === PARENT),
         "exact span under the request's trace": early.spans.length === 1 && early.spans.some((s) => s.trace_id === TRACE && s.parent_span_id === PARENT && /^[0-9a-f]{16}$/.test(s.span_id) && s.span_id !== PARENT),

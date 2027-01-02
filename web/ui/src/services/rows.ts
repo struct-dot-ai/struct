@@ -1,6 +1,7 @@
 import { formatMs, formatPercent, formatRate } from './format';
 import { serviceState, STATE_ORDER, type ServiceMonitor, type ServiceState } from './health';
 import type { TableRow } from './documents';
+import type { ServiceSignals } from './signals';
 
 /** A service's requests per second, share in error and p95 over the page's range. */
 export type Traffic = { requests: number | null; errorRate: number | null; p95: number | null };
@@ -10,17 +11,19 @@ export type ServiceRow = {
   state: ServiceState;
   monitors: ServiceMonitor[];
   traffic: Traffic | undefined;
+  signals?: ServiceSignals;
 };
 
 /**
- * Every service the list shows: those that sent spans in the last 7 days (`inventory`), those
- * with traffic in the range (`table`, rows of the services table read) and those a monitor
- * targets, each with its state and traffic.
+ * Every service the list shows: those in the 7-day inventory (`inventory`), those with traffic
+ * (`table`) or signals (`signals`) in the range and those a monitor targets, each with its state,
+ * traffic and signal counts.
  */
 export function serviceRows(
   inventory: readonly string[],
   table: readonly TableRow[],
-  monitors: ReadonlyMap<string, ServiceMonitor[]>
+  monitors: ReadonlyMap<string, ServiceMonitor[]>,
+  signals?: ReadonlyMap<string, ServiceSignals>
 ): ServiceRow[] {
   const traffic = new Map<string, Traffic>(
     table.map((row) => [
@@ -32,7 +35,12 @@ export function serviceRows(
       },
     ])
   );
-  const names = new Set([...inventory, ...traffic.keys(), ...monitors.keys()]);
+  const names = new Set([
+    ...inventory,
+    ...traffic.keys(),
+    ...monitors.keys(),
+    ...(signals?.keys() ?? []),
+  ]);
   names.delete('');
   return [...names].map((name): ServiceRow => {
     const serviceMonitors = monitors.get(name) ?? [];
@@ -41,6 +49,7 @@ export function serviceRows(
       state: serviceState(serviceMonitors),
       monitors: serviceMonitors,
       traffic: traffic.get(name),
+      ...(signals ? { signals: signals.get(name) } : {}),
     };
   });
 }

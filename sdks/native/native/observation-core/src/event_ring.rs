@@ -363,6 +363,20 @@ pub fn footprint(body: u64) -> Option<u64> {
     align_up(HEADER.checked_add(body)?, ALIGN)
 }
 
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WakePoint {
+    Parking,
+    BeforeClear,
+    Cleared,
+    BeforeArm,
+    Armed,
+    RecheckedDue,
+    Waiting,
+    Kick { already_pending: bool },
+    Notified,
+}
+
 pub struct Ring {
     map: Mapping,
     /// Moved by the one producer, under the interpreter lock.
@@ -404,6 +418,8 @@ pub struct Ring {
     stop: AtomicBool,
     keeper: Mutex<Option<JoinHandle<()>>>,
     keeper_thread: std::sync::OnceLock<Thread>,
+    #[cfg(feature = "test-support")]
+    wake_probe: std::sync::OnceLock<Box<dyn Fn(WakePoint) + Send + Sync>>,
     /// Keeper bookkeeping exported in stats: segments faulted in and released, loop faults.
     faulted: AtomicUsize,
     released: AtomicUsize,
@@ -441,6 +457,8 @@ impl Ring {
             stop: AtomicBool::new(false),
             keeper: Mutex::new(None),
             keeper_thread: std::sync::OnceLock::new(),
+            #[cfg(feature = "test-support")]
+            wake_probe: std::sync::OnceLock::new(),
             faulted: AtomicUsize::new(0),
             released: AtomicUsize::new(0),
             keeper_faults: AtomicUsize::new(0),
@@ -564,17 +582,25 @@ impl Ring {
         self.header(start, KIND_RECORD, body, stamp)?;
         self.write.store(end, Ordering::Relaxed);
         // One writer (the producer, holding the proof): a store, not a locked increment.
-        self.published_records.store(
-            self.published_records
-                .load(Ordering::Relaxed)
-                .saturating_add(1),
-            Ordering::Relaxed,
-        );
+        let records = self
+            .published_records
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
+        self.published_records.store(records, Ordering::Relaxed);
         self.published.store(end, Ordering::Release);
-        if end >= self.kick_at.load(Ordering::Relaxed) {
+        if (!cfg!(target_family = "wasm") && self.crossed_reader_mark(write, end, records))
+            || end >= self.kick_at.load(Ordering::Relaxed)
+        {
             self.kick();
         }
         Ok(())
+    }
+
+    fn crossed_reader_mark(&self, write: u64, end: u64, records: u64) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let bytes = self.reader_wake_bytes.load(Ordering::Relaxed);
+        (write < bytes && end >= bytes)
+            || records == self.reader_wake_records.load(Ordering::Relaxed)
     }
 
     /// Gives the keeper more work to do on every run. Only the first call takes effect.
@@ -587,6 +613,18 @@ impl Ring {
         self.kick();
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn probe_without_timed_polls(&self, probe: impl Fn(WakePoint) + Send + Sync + 'static) {
+        let _ = self.wake_probe.set(Box::new(probe));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn probe(&self, point: WakePoint) {
+        if let Some(probe) = self.wake_probe.get() {
+            probe(point);
+        }
+    }
+
     /// Wakes a sender waiting in the batcher, for work that is not in the ring: a handed-over
     /// metric set. Never called by a capture.
     pub fn notify_reader(&self) {
@@ -597,8 +635,8 @@ impl Ring {
         }
     }
 
-    /// Wakes the keeper, at most once between its runs. Only on the paths where half the spare is
-    /// used or a record was refused for want of provisioning, never per record. With no keeper
+    /// Wakes the keeper, at most once between its runs. A writer requests provisioning or
+    /// crosses a sleeping reader's mark, never signalling delivery itself. With no keeper
     /// thread (WebAssembly), raises `provisioned` to the window in place: its memory is committed,
     /// so that is a few atomic updates.
     #[cfg(target_family = "wasm")]
@@ -609,6 +647,10 @@ impl Ring {
 
     #[cfg(not(target_family = "wasm"))]
     fn kick(&self) {
+        #[cfg(feature = "test-support")]
+        self.probe(WakePoint::Kick {
+            already_pending: self.kicked.load(Ordering::Relaxed),
+        });
         if !self.kicked.swap(true, Ordering::AcqRel) {
             if let Some(thread) = self.keeper_thread.get() {
                 thread.unpark();
@@ -756,12 +798,15 @@ impl Ring {
     /// reaches the bytes or the published records reach the records. The batcher passes the
     /// earliest of every sleeping sender's own marks, and `None` once none sleeps. Called with
     /// the batcher's lock held; a sender rechecks the ring after arming and before it sleeps.
+    /// The paired fences here and in `crossed_reader_mark` prevent the sender and publisher
+    /// from both missing the other's update.
     pub fn set_reader_wake(&self, wake: Option<(u64, u64)>) {
         match wake {
             Some((bytes, records)) => {
                 self.reader_wake_bytes.store(bytes, Ordering::SeqCst);
                 self.reader_wake_records.store(records, Ordering::SeqCst);
                 self.reader_waiting.store(true, Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::SeqCst);
             }
             None => {
                 self.reader_waiting.store(false, Ordering::SeqCst);
@@ -924,9 +969,10 @@ impl Ring {
         while !self.stop.load(Ordering::Acquire)
             && self.map.generation == crate::generation::current()
         {
-            // Cleared before reading the state, so a producer that crosses the mark after this
-            // read wakes the next run.
-            self.kicked.store(false, Ordering::Release);
+            // Acquire every coalesced kick before checking the marks. A later kick wakes the next run.
+            self.kicked.swap(false, Ordering::AcqRel);
+            #[cfg(feature = "test-support")]
+            self.probe(WakePoint::Cleared);
             let outcome = crate::guard::contain(|| {
                 let now = Instant::now();
                 let demand = self.demand();
@@ -964,6 +1010,18 @@ impl Ring {
                 self.keeper_faults.fetch_add(1, Ordering::Relaxed);
                 POLL_MAX
             });
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = self.wake_probe.get() {
+                probe(WakePoint::Parking);
+                loop {
+                    std::thread::park();
+                    if self.stop.load(Ordering::Acquire) || self.kicked.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                probe(WakePoint::BeforeClear);
+                continue;
+            }
             std::thread::park_timeout(poll);
         }
     }
@@ -1214,6 +1272,44 @@ mod tests {
         assert_eq!(outer, Ok(()));
         assert_eq!(inner, Some(Err(Refusal::Reentrant)));
         ring.stop();
+    }
+
+    #[test]
+    fn crossing_an_armed_record_or_byte_mark_kicks_the_keeper_once() {
+        let size = footprint(32).unwrap();
+        for marks in [
+            (u64::MAX, 512),
+            (512 * size, u64::MAX),
+            (511 * size + 1, u64::MAX),
+        ] {
+            let ring = Ring::start_with(false).unwrap();
+            ring.set_reader_wake(Some(marks));
+            for _ in 0..511 {
+                bytes(&ring, 32, 1).unwrap();
+            }
+            assert!(!ring.kicked.load(Ordering::Acquire));
+            bytes(&ring, 32, 2).unwrap();
+            assert!(ring.kicked.swap(false, Ordering::AcqRel), "{marks:?}");
+            bytes(&ring, 32, 3).unwrap();
+            assert!(!ring.kicked.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn only_current_reader_marks_kick_the_keeper() {
+        let ring = Ring::start_with(false).unwrap();
+        ring.set_reader_wake(Some((1, 1)));
+        ring.set_reader_wake(None);
+        bytes(&ring, 32, 1).unwrap();
+        assert!(!ring.kicked.load(Ordering::Acquire));
+        ring.set_reader_wake(Some((u64::MAX, 2)));
+        assert_eq!(
+            ring.push(TestWriter, 32, 0, |_| false),
+            Err(Refusal::Encode)
+        );
+        assert!(!ring.kicked.load(Ordering::Acquire));
+        bytes(&ring, 32, 2).unwrap();
+        assert!(ring.kicked.load(Ordering::Acquire));
     }
 
     /// With the window full and nothing read, each keeper run halves what is left, so the writer
