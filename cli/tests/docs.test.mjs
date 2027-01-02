@@ -31,6 +31,15 @@ test('struct quickstart works offline in text and json modes with human wrapper 
   assert.match(parsed.markdown, /Phase 0/);
   assert.ok(parsed.markdown.includes('struct docs plugin'));
   assert.ok(parsed.markdown.includes('struct-observability-LICENSE.txt'));
+  assert.ok(
+    parsed.markdown.includes('https://github.com/struct-dot-ai/agent-skills/releases/tag/struct-v0.6.0')
+  );
+  for (const skill of ['struct-setup', 'struct-debug']) {
+    assert.ok(parsed.markdown.includes(skill), skill);
+  }
+  assert.doesNotMatch(parsed.markdown, /\bstruct-query\b/);
+  assert.ok(parsed.markdown.includes('select **Investigate an alert**'));
+  assert.ok(parsed.markdown.includes('use **Cover a merged PR**'));
   assert.match(parsed.markdown, /struct observations verify/);
   assert.match(parsed.markdown, /struct notification-groups test/);
   assert.match(parsed.markdown, /expiresAfterSeconds/);
@@ -92,8 +101,22 @@ test('the offline plugin guide resolves both names and includes the marketplace 
   ]) {
     assert.ok(lines.includes(command), command);
   }
-  assert.ok(markdown.includes('.cursor/skills/struct-observability/'));
-  assert.ok(markdown.includes('struct:struct-observability'));
+  for (const skill of ['struct-setup', 'struct-debug']) {
+    assert.ok(markdown.includes(`.cursor/skills/${skill}/`), skill);
+    assert.ok(markdown.includes(`struct:${skill}`), skill);
+  }
+  assert.doesNotMatch(markdown, /\bstruct-query\b/);
+  assert.doesNotMatch(markdown, /0\.7\.0|deprecated pointer/i);
+  assert.ok(markdown.includes('references/'));
+  assert.ok(markdown.includes('https://docs.struct.ai/quickstart#reuse-the-observability-skill'));
+  assert.doesNotMatch(markdown, /append the notice to `SKILL\.md`/);
+  assert.ok(markdown.includes('> Use struct-debug to check whether the checkout latency monitor exists'));
+  assert.ok(markdown.includes('confirm `struct-observability` instead'));
+  assert.ok(
+    markdown.includes(
+      '> Use struct-observability to check whether the checkout latency monitor exists. Report its name and state. Make no changes.'
+    )
+  );
   assert.ok(markdown.includes('struct docs mcp'));
   assert.ok(markdown.includes('list_monitors'));
   assert.doesNotMatch(markdown, /<SetupPrompt|<Visibility/);

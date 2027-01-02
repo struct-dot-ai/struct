@@ -7,7 +7,7 @@ import { SetupPrompt } from '/snippets/setup-prompt.mdx';
 
 This guide covers Struct Cloud. For your own server, start with the [self-hosted quick start](/self-hosting/quick-start).
 
-Using Claude Code, Codex or Cursor? [Install the Struct plugin or skill](/mcp/plugin) to give your agent guidance on choosing, publishing and verifying live Observations. If you already have a Struct MCP connection, keep it and add only the skill.
+Using Claude Code, Codex or Cursor? [Install the Struct plugin or skills](/mcp/plugin) to give your agent dynamic observability workflows for setup, querying telemetry and debugging with live Observations. If you already have a Struct MCP connection, keep it and add only the skills.
 
 <Visibility for="humans">
 <div className="struct-human-content">
@@ -30,7 +30,7 @@ If your agent created a new workspace, it will give you a claim link and code. S
 - [Create a monitor](/observability/monitors/create) — backtest and tune alerts over traces, logs, metrics and Observations.
 - [Connect Slack](/integrations/slack) or [configure notification groups](/observability/monitors/results-and-delivery) — route and test alert delivery.
 - [Set up Struct Agent](/agent/setup) — optional ongoing alert triage, investigations and PR fixes.
-- [Prepare a persistent agent for Slack](#reuse-the-observability-skill) with the portable observability skill and its own bot identity.
+- [Prepare a persistent agent for Slack](#reuse-the-observability-skill) with the portable Struct skills and its own bot identity.
 
 </div>
 </Visibility>
@@ -268,20 +268,22 @@ Never conflate an earlier stage with a later one in your final report:
 
 When a persistent agent works in Slack, give it [its own stable Slack app identity](/integrations/slack#persistent-agents-in-slack). Verify that its posts and replies use the same app across sessions before turning on delivery.
 
-Use the [Struct plugin guide](/mcp/plugin) for marketplace and skill-only installs. Give the agent the workspace, service, environment and permissions for each job. The skill covers onboarding, incident investigation, monitoring changes to your code and reviewing telemetry health.
+Use the [Struct plugin guide](/mcp/plugin) for marketplace and skill-only installs. Give the agent the workspace, service, environment and permissions for each job. The two skills cover setup and SDK instrumentation (`struct-setup`), and live incident investigation, runtime Observations, merged-PR monitoring, read-only telemetry queries, observability health reviews, freshness and usage checks (`struct-debug`).
 
-If your client requires the legacy ZIP format, download [skill version 0.3.2](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-0.3.2.zip).
+For portable ZIP downloads of plugin 0.6.0, use the [`struct-v0.6.0` GitHub release](https://github.com/struct-dot-ai/agent-skills/releases/tag/struct-v0.6.0). Its `struct-0.6.0.zip` archive puts `plugin.json`, `mcp.json`, `LICENSE`, and `skills/` (`struct-setup`, `struct-debug`, and their `references/` directories) directly at the archive root.
 
-For versions 0.3.0 through 0.3.2, download the [MIT license](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-LICENSE.txt) separately and keep it with the extracted skill. If your client accepts only one file, append the notice to the end of `SKILL.md` and leave its YAML frontmatter in place.
+For older single-file clients that require the legacy 0.3.x ZIP format, download [legacy skill version 0.3.2](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-0.3.2.zip).
 
-- In an Agent Skills-compatible repository, extract the legacy `skills/struct-observability/` directory into `.agents/skills/` and save the notice as `.agents/skills/struct-observability/LICENSE`.
-- In Devin, for a legacy ZIP, first extract it, copy the notice into `skills/struct-observability/LICENSE` and repackage `plugin.json` and `skills/` at the archive root. Upload the licensed ZIP under **Customize → Plugins → Add plugin → Upload .zip**. Choose organization scope to share it across sessions and invoke `@skills:struct-observability`. [Devin plugins](https://docs.devin.ai/product-guides/plugins#from-a-repository-a-zip-or-the-editor)
-- In Grok Bot, give the bot the extracted `skills/struct-observability/SKILL.md` and ask it to save the file as a skill named `struct-observability`. Call the skill by name from a chat or routine. [Grok Bot skills](https://docs.x.ai/grok-bot/skills-routines-and-automations#save-a-skill)
-- In Capy, [connect Struct and Slack](/mcp/capy) and save the skill in the project. The guide includes prompts for the connection check, alert investigation, and merged-PR coverage.
+For legacy versions 0.3.0 through 0.3.2, download the [MIT license](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-LICENSE.txt) separately and keep it with the extracted skill. If your client accepts only one file, append the notice to the end of `SKILL.md` and leave its YAML frontmatter in place.
+
+- In an Agent Skills-compatible repository, for a legacy 0.3.x ZIP, extract `skills/struct-observability/` into `.agents/skills/` and save the notice as `.agents/skills/struct-observability/LICENSE`.
+- In Devin, upload `struct-0.6.0.zip` from the [`struct-v0.6.0` release](https://github.com/struct-dot-ai/agent-skills/releases/tag/struct-v0.6.0) under **Customize → Plugins → Add plugin → Upload .zip** with organization scope (it already includes `plugin.json`, `mcp.json`, `LICENSE` and `skills/` at the archive root), or install **From repository** using `struct-dot-ai/agent-skills` with subdirectory `plugins/struct`. For a legacy 0.3.x ZIP, first extract it, copy the notice into `skills/struct-observability/LICENSE` and repackage `plugin.json` and `skills/` at the archive root; legacy installs invoke `@skills:struct-observability`. [Devin plugins](https://docs.devin.ai/product-guides/plugins#from-a-repository-a-zip-or-the-editor)
+- In Grok Bot, for a legacy single-file install, give the bot the extracted `skills/struct-observability/SKILL.md` and ask it to save the file as a skill named `struct-observability`. Call the skill by name from a chat or routine. [Grok Bot skills](https://docs.x.ai/grok-bot/skills-routines-and-automations#save-a-skill)
+- In Capy, [connect Struct and Slack](/mcp/capy) and save the skills in the project. The guide includes prompts for the connection check, alert investigation, and merged-PR coverage.
 
 ### Devin quickstart
 
-1. Confirm the Devin organization that handles your Slack channels and install the skill there. For a persistent Devin Bot, configure the app under the Bot's **Settings → Slack**. For an Oncall responder, choose the service identity for Devin's Slack app under **Run as**. Invite the selected app to the channels it will use. [Devin Bot Slack setup](https://docs.devin.ai/work-with-devin/bots/slack) · [Responder settings](https://docs.devin.ai/product-guides/devin-oncall#responder-settings)
+1. Confirm the Devin organization that handles your Slack channels and install the Struct plugin skills there. For a persistent Devin Bot, configure the app under the Bot's **Settings → Slack**. For an Oncall responder, choose the service identity for Devin's Slack app under **Run as**. Invite the selected app to the channels it will use. [Devin Bot Slack setup](https://docs.devin.ai/work-with-devin/bots/slack) · [Responder settings](https://docs.devin.ai/product-guides/devin-oncall#responder-settings)
 2. Add Struct as a custom HTTP MCP in **Customize → MCPs**. Get the endpoint with `struct mcp url`, complete sign-in for the intended workspace, and select the connector in the session or responder. Have a fresh session read a known monitor and its firings. [Connect Struct MCP](/mcp/connect)
 3. For shell workflows, use an [organization blueprint](https://docs.devin.ai/onboard-devin/environment/blueprints) to put the [Struct CLI](/reference/cli#install) in the cloud snapshot. If the setup shell uses nvm, load its Node runtime and make the installed command available to new shells. Build the snapshot and verify `struct --version` and `struct --help` in a fresh session. Use [device login](/reference/cli-auth#sign-in) when the CLI needs its own workspace access.
-4. Complete [Devin Oncall setup](https://docs.devin.ai/product-guides/devin-oncall#setup), then create an **Alerts** responder for your alert channel. In its runbook, load `struct-observability` and select **Investigate an alert**. Verify that one controlled firing starts an investigation and Devin replies as its Slack app. To audit new coverage, have a [scheduled session](https://docs.devin.ai/product-guides/scheduled-sessions) select deployed PRs and use **Cover a merged PR**.
+4. Complete [Devin Oncall setup](https://docs.devin.ai/product-guides/devin-oncall#setup), then create an **Alerts** responder for your alert channel. In its runbook, load `struct-debug` to investigate a live alert (for a legacy 0.3.x install, load `struct-observability` and select **Investigate an alert**). Verify that one controlled firing starts an investigation and Devin replies as its Slack app. To audit new coverage, have a [scheduled session](https://docs.devin.ai/product-guides/scheduled-sessions) select deployed PRs and load `struct-debug` to cover a merged PR (for a legacy 0.3.x install, load `struct-observability` and use **Cover a merged PR**).
