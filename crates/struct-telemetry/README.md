@@ -46,13 +46,18 @@ on the right of the joins in the minute log refresh and its hourly sweep. ClickH
 lookup tables from those catalogs instead of buffering the events. Other queries keep their
 usual join planning.
 
-`migrations/0046_traces_ingested_at.sql` adds `ingested_at_cutovers` and `traces_ingested_at`,
-the arrival-time views the query planner probes to detect late-arriving rows in closed rollup
-buckets and route those buckets to a finer tier or raw rows. Arrival checks subtract a 60-second
-insert-publication margin (`LATE_ROW_MARGIN_SECONDS`) to cover inserts whose `IngestedAt`
-(`DEFAULT now64(9)`) was stamped before a refresh started and became visible afterward; an insert
-held more than 60 seconds before visibility for a row outside the 3-hour sweep window is an
-accepted residual boundary because ClickHouse has no commit-timestamp column.
+`migrations/0046_traces_ingested_at.sql` adds `ingested_at_cutovers`, `traces_ingested_at`,
+the dual-source arrival views (`span_metrics_1m_arrivals`, `log_counts_1m_arrivals`), and four
+late-row repair materialized views (`span_metrics_1m_repair`, `log_counts_1m_repair` at `:45`,
+and `span_metrics_1h_repair`, `log_counts_1h_repair` at `:55` depending on their minute repairs).
+Together with the planner's late-arrival probe, late or backdated rows are served from raw/finer
+tiers immediately and repaired into R1/R2/R3 within ~2 minutes (with tight `idx_ingested_at`
+pruning on multi-hour probes). Arrival checks subtract a 60-second insert-publication margin
+(`LATE_ROW_MARGIN_SECONDS`) to cover inserts whose `IngestedAt` (`DEFAULT now64(9)`) was stamped
+before a refresh started and became visible afterward; an insert held more than 60 seconds before
+visibility for a row outside the 3-hour sweep window is a documented residual boundary because
+ClickHouse has no commit-timestamp column. Without repair views deployed, probes spanning beyond
+the 3-hour sweep window scan pre-sweep granules within the query/dashboard row budget.
 
 The raw tables hold the columns the exporter of OpenTelemetry Collector contrib 0.165.0 inserts,
 plus Struct's own: `CaptureCompletion` and `IngestedAt` on spans, `IngestedAt`, `EventName` and

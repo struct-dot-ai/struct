@@ -82,6 +82,10 @@ pub struct ArrivalBounds {
     pub sweep_at: Option<Timestamp>,
     /// When the rollup's repair view (`*_1m_repair` / `*_1h_repair`) last succeeded, if deployed.
     pub repair_at: Option<Timestamp>,
+    /// For hourly rollups (`R3`), when its minute source's (`R1`/`R2`) refresh last succeeded.
+    pub source_refresh_at: Option<Timestamp>,
+    /// For hourly rollups (`R3`), when its minute source's (`R1`/`R2`) repair last succeeded.
+    pub source_repair_at: Option<Timestamp>,
 }
 
 impl ArrivalBounds {
@@ -93,13 +97,30 @@ impl ArrivalBounds {
         (minute_us >= sweep_start && minute_us < sweep_end).then_some(sweep_us)
     }
 
+    /// Lower bound on `IngestedAt` for repaired mode (`repair_at` present). For `R3`, also
+    /// bounded by the minute source's refresh and repair timestamps when known.
+    fn repaired_seen_until_us(&self, grain_seconds: i64) -> Option<i64> {
+        let repair_at = self.repair_at?;
+        let margin = LATE_ROW_MARGIN_SECONDS * SECOND_US;
+        let mut floor = self.refresh_at.unix_micros().min(repair_at.unix_micros());
+        if grain_seconds != 60 {
+            if let Some(sr) = self.source_refresh_at {
+                floor = floor.min(sr.unix_micros());
+            }
+            if let Some(srep) = self.source_repair_at {
+                floor = floor.min(srep.unix_micros());
+            }
+        }
+        Some(floor - margin)
+    }
+
     /// Arrival instant (Unix microseconds) before which every row stamped in `minute_us` is
     /// guaranteed to be in a rollup of `grain_seconds`.
     pub fn seen_until_us(&self, minute_us: i64, grain_seconds: i64) -> i64 {
         let margin = LATE_ROW_MARGIN_SECONDS * SECOND_US;
         let refresh_us = self.refresh_at.unix_micros();
-        if let Some(repair_at) = self.repair_at {
-            return refresh_us.min(repair_at.unix_micros()) - margin;
+        if let Some(seen) = self.repaired_seen_until_us(grain_seconds) {
+            return seen;
         }
         let minute_us = minute_us.div_euclid(60 * SECOND_US) * (60 * SECOND_US);
         let minute_reach = minute_us + MINUTE_REFRESH_LOOKBACK_SECONDS * SECOND_US;
@@ -114,8 +135,15 @@ impl ArrivalBounds {
             self.sweep_recomputed_us(minute_us)
                 .map_or(from_refresh, |ts| from_refresh.max(ts))
         } else {
+            // `*_1h_refresh` only guarantees `1m_refresh` reached `h_floor`, so the final two
+            // minutes of the newest closed hour (`minute_reach > h_floor`) are only guaranteed to
+            // `h_floor` unless a sweep ran after `h_floor` and before `refresh_us`. This holds
+            // even if `1m_refresh` stalled at `h_floor + 30s` and later recovered.
             let h_floor = refresh_us.div_euclid(3600 * SECOND_US) * (3600 * SECOND_US);
-            let base = minute_reach.min(refresh_us);
+            let mut base = minute_reach.min(h_floor).min(refresh_us);
+            if let Some(sr) = self.source_refresh_at {
+                base = base.min(sr.unix_micros());
+            }
             let in_window = minute_us >= h_floor - HOUR_REFRESH_LOOKBACK_SECONDS * SECOND_US
                 && minute_us < h_floor;
             let from_sweep = in_window
@@ -686,11 +714,31 @@ pub fn catalog_from_rows_with_cutovers(
         if let (Some(table), Some(refresh_at)) = (raw_table(spec.signal), started_of(&spec.refresh))
         {
             if let Some((_, from)) = cutover_by_table.iter().find(|(t, _)| t == table) {
+                let (src_refresh, src_repair) = if spec.grain_seconds != 60 {
+                    let minute_prefix = match spec.signal {
+                        Signal::Traces => {
+                            Some(("span_metrics_1m_refresh", "span_metrics_1m_repair"))
+                        }
+                        Signal::Logs => Some(("log_counts_1m_refresh", "log_counts_1m_repair")),
+                        Signal::Metrics => None,
+                    };
+                    match minute_prefix {
+                        Some((rf, rp)) => (
+                            started.iter().find(|(v, _)| v == rf).map(|(_, at)| *at),
+                            started.iter().find(|(v, _)| v == rp).map(|(_, at)| *at),
+                        ),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
                 owned.arrivals = Some(ArrivalBounds {
                     from: *from,
                     refresh_at,
                     sweep_at: started_of(&spec.sweep),
                     repair_at: started_of(&spec.repair),
+                    source_refresh_at: src_refresh,
+                    source_repair_at: src_repair,
                 });
             }
         }
@@ -986,6 +1034,7 @@ struct Tier<'c> {
 fn holes_for(
     spec: &RollupSpec,
     grain_us: i64,
+    raw_boundary_us: i64,
     arrivals: Option<&BTreeMap<Timestamp, Timestamp>>,
 ) -> Vec<i64> {
     let (Some(bounds), Some(arrivals)) = (&spec.arrivals, arrivals) else {
@@ -996,10 +1045,12 @@ fn holes_for(
     }
     let mut holes: Vec<i64> = Vec::new();
     for (&minute, &latest) in arrivals {
-        if minute < bounds.from {
+        let minute_us = minute.unix_micros();
+        // Never punch holes before the cutover or before raw retention: raw tables drop parts
+        // past 30 days, so replacing an older R3 hour with raw would lose preexisting R3 counts.
+        if minute < bounds.from || minute_us < raw_boundary_us {
             continue;
         }
-        let minute_us = minute.unix_micros();
         if latest.unix_micros() >= bounds.seen_until_us(minute_us, spec.grain_seconds) {
             holes.push(minute_us.div_euclid(grain_us) * grain_us);
         }
@@ -1106,7 +1157,7 @@ fn fit<'c>(
         }
     }
     let grain_us = grain * SECOND_US;
-    let holes_us = holes_for(spec, grain_us, arrivals);
+    let holes_us = holes_for(spec, grain_us, raw_retention_boundary_us(now), arrivals);
     Ok(Ok(Tier {
         spec,
         grain_us,
@@ -1214,6 +1265,43 @@ fn raw_retention_boundary_us(now: Timestamp) -> i64 {
     -((-kept).div_euclid(hour_us)) * hour_us
 }
 
+/// Keep every segment ending at or before `raw_boundary_us` (splitting a straddling `R3` segment
+/// cleanly at `raw_boundary_us`), collapse `[raw_boundary_us, span.end]` into one `raw` segment,
+/// and coalesce adjacent same-source segments.
+fn split_at_raw_retention(segments: &[Segment], raw_boundary_us: i64) -> Option<Vec<Segment>> {
+    let cut = Timestamp::from_unix_micros(raw_boundary_us)?;
+    let mut kept = Vec::new();
+    let mut tail_start: Option<(Timestamp, bool)> = None;
+    let mut tail_end: Option<(Timestamp, bool)> = None;
+    for seg in segments {
+        if seg.span.end.unix_micros() <= raw_boundary_us {
+            kept.push(seg.clone());
+        } else if seg.span.start.unix_micros() < raw_boundary_us && seg.source == "R3" {
+            kept.push(Segment {
+                source: seg.source.clone(),
+                span: Span::absolute(seg.span.start, cut),
+            });
+            tail_start.get_or_insert((cut, true));
+            tail_end = Some((seg.span.end, seg.span.hi_inc));
+        } else {
+            tail_start.get_or_insert((seg.span.start, seg.span.lo_inc));
+            tail_end = Some((seg.span.end, seg.span.hi_inc));
+        }
+    }
+    if let (Some((start, lo_inc)), Some((end, hi_inc))) = (tail_start, tail_end) {
+        kept.push(Segment {
+            source: RAW.into(),
+            span: Span {
+                start,
+                end,
+                lo_inc,
+                hi_inc,
+            },
+        });
+    }
+    Some(coalesce_segments(kept))
+}
+
 /// Collapse scattered recent dirty segments when `segments.len() > MAX_SPLIT_SEGMENTS` without
 /// replacing historical `R3` segments older than `raw_boundary_us` with raw reads.
 fn collapse_fragmented(segments: Vec<Segment>, raw_boundary_us: i64) -> Result<Vec<Segment>, Fail> {
@@ -1258,39 +1346,11 @@ fn collapse_fragmented(segments: Vec<Segment>, raw_boundary_us: i64) -> Result<V
     }
     // Pass 2: collapse the entire retained recent interval `[raw_boundary_us, end]` to one raw
     // segment, keeping any historical `R3` segments before `raw_boundary_us` intact.
-    let mut kept = Vec::new();
-    let mut tail_start: Option<(Timestamp, bool)> = None;
-    let mut tail_end: Option<(Timestamp, bool)> = None;
-    for seg in collapsed {
-        if seg.span.end.unix_micros() <= raw_boundary_us {
-            kept.push(seg);
-            continue;
-        }
-        if seg.span.start.unix_micros() < raw_boundary_us && seg.source == "R3" {
-            let cut = at(raw_boundary_us)?;
-            kept.push(Segment {
-                source: seg.source,
-                span: Span::absolute(seg.span.start, cut),
-            });
-            tail_start.get_or_insert((cut, true));
-            tail_end = Some((seg.span.end, seg.span.hi_inc));
-        } else {
-            tail_start.get_or_insert((seg.span.start, seg.span.lo_inc));
-            tail_end = Some((seg.span.end, seg.span.hi_inc));
-        }
-    }
-    if let (Some((start, lo_inc)), Some((end, hi_inc))) = (tail_start, tail_end) {
-        kept.push(Segment {
-            source: RAW.into(),
-            span: Span {
-                start,
-                end,
-                lo_inc,
-                hi_inc,
-            },
-        });
-    }
-    let kept = coalesce_segments(kept);
+    let kept = split_at_raw_retention(&collapsed, raw_boundary_us).ok_or_else(|| {
+        Fail::Refused(crate::errors::Refusal::invalid(
+            "a rollup bucket leaves the representable times",
+        ))
+    })?;
     if kept.len() <= MAX_SPLIT_SEGMENTS {
         Ok(kept)
     } else {
@@ -1315,37 +1375,7 @@ pub fn preserve_history_on_probe_failure(route: &Route, now: Timestamp) -> Optio
     if !has_old_r3 {
         return None;
     }
-    let cut = Timestamp::from_unix_micros(raw_boundary_us)?;
-    let mut kept = Vec::new();
-    let mut tail_start: Option<(Timestamp, bool)> = None;
-    let mut tail_end: Option<(Timestamp, bool)> = None;
-    for seg in &route.segments {
-        if seg.span.end.unix_micros() <= raw_boundary_us {
-            kept.push(seg.clone());
-        } else if seg.span.start.unix_micros() < raw_boundary_us && seg.source == "R3" {
-            kept.push(Segment {
-                source: seg.source.clone(),
-                span: Span::absolute(seg.span.start, cut),
-            });
-            tail_start.get_or_insert((cut, true));
-            tail_end = Some((seg.span.end, seg.span.hi_inc));
-        } else {
-            tail_start.get_or_insert((seg.span.start, seg.span.lo_inc));
-            tail_end = Some((seg.span.end, seg.span.hi_inc));
-        }
-    }
-    if let (Some((start, lo_inc)), Some((end, hi_inc))) = (tail_start, tail_end) {
-        kept.push(Segment {
-            source: RAW.into(),
-            span: Span {
-                start,
-                end,
-                lo_inc,
-                hi_inc,
-            },
-        });
-    }
-    let segments = coalesce_segments(kept);
+    let segments = split_at_raw_retention(&route.segments, raw_boundary_us)?;
     if !segments.iter().any(|s| s.source == "R3") {
         return None;
     }
@@ -1552,6 +1582,7 @@ pub fn late_arrivals_read(
     catalog: &[RollupSpec],
     max_grain_seconds: i64,
     has_observations: bool,
+    now: Timestamp,
 ) -> Option<ReadRequest> {
     let (otel_view, obs_view) = match signal {
         Signal::Traces => ("traces_ingested_at", "obs_spans"),
@@ -1567,9 +1598,11 @@ pub fn late_arrivals_read(
         return None;
     }
     let cutover = bounded.iter().map(|(_, b, _)| b.from).max()?;
+    let raw_floor = Timestamp::from_unix_micros(raw_retention_boundary_us(now))?;
+    let min_start = cutover.max(raw_floor);
     let max_covered = bounded.iter().map(|(_, _, cu)| *cu).max()?;
-    let (start, lo_inc) = if cutover > span.start {
-        (cutover, true)
+    let (start, lo_inc) = if min_start > span.start {
+        (min_start, true)
     } else {
         (span.start, span.lo_inc)
     };
@@ -1593,14 +1626,35 @@ pub fn late_arrivals_read(
     let ts_param = |us: i64| -> Option<String> {
         Some(params.add(ParamValue::Str(Timestamp::from_unix_micros(us)?.ts()), DT64))
     };
-    let refresh_seen_us = |b: &ArrivalBounds| {
-        b.repair_at.map_or(b.refresh_at.unix_micros(), |r| {
-            b.refresh_at.unix_micros().min(r.unix_micros())
-        }) - margin
+    let spec_seen_us = |spec: &RollupSpec, b: &ArrivalBounds| -> i64 {
+        if let Some(seen) = b.repaired_seen_until_us(spec.grain_seconds) {
+            return seen;
+        }
+        let r = b.refresh_at.unix_micros();
+        if spec.grain_seconds == 60 {
+            return r - margin;
+        }
+        let h_floor = r.div_euclid(3600 * SECOND_US) * (3600 * SECOND_US);
+        let sweep_covered_h_end = b
+            .sweep_at
+            .map(Timestamp::unix_micros)
+            .is_some_and(|s| s + margin <= r && s >= h_floor);
+        let mut seen = if sweep_covered_h_end {
+            r
+        } else {
+            r.min(h_floor)
+        };
+        if let Some(sr) = b.source_refresh_at {
+            seen = seen.min(sr.unix_micros());
+        }
+        seen - margin
     };
     let windows: Vec<(Span, Vec<String>)> = if bounded.iter().all(|(_, b, _)| b.repair_at.is_some())
     {
-        let since_us = bounded.iter().map(|(_, b, _)| refresh_seen_us(b)).min()?;
+        let since_us = bounded
+            .iter()
+            .map(|(spec, b, _)| spec_seen_us(spec, b))
+            .min()?;
         vec![(
             probe_span,
             vec![format!("IngestedAt >= {}", ts_param(since_us)?)],
@@ -1609,13 +1663,16 @@ pub fn late_arrivals_read(
         let mut or_terms = vec![format!(
             "IngestedAt >= toDateTime64(toStartOfMinute(Timestamp), 9, 'UTC') + toIntervalSecond({late_offset})"
         )];
-        for (_, b, cu) in &bounded {
+        for (spec, b, cu) in &bounded {
             let cu_p = params.add(ParamValue::Str(cu.ts()), DT64);
-            let seen_p = ts_param(refresh_seen_us(b))?;
+            let seen_p = ts_param(spec_seen_us(spec, b))?;
             or_terms.push(format!("(Timestamp < {cu_p} AND IngestedAt >= {seen_p})"));
         }
         let or_clause = format!("({})", or_terms.join(" OR "));
-        let min_refresh_seen = bounded.iter().map(|(_, b, _)| refresh_seen_us(b)).min()?;
+        let min_refresh_seen = bounded
+            .iter()
+            .map(|(spec, b, _)| spec_seen_us(spec, b))
+            .min()?;
 
         // Boundary where every non-repaired spec has sweep coverage (`None` if any lacks a sweep).
         let unrepaired_starts: Option<Vec<i64>> = bounded
@@ -1684,19 +1741,16 @@ pub fn late_arrivals_read(
                     let recent_floor = bounded
                         .iter()
                         .map(|(spec, b, _)| {
+                            let seen = spec_seen_us(spec, b);
                             if b.repair_at.is_some() {
-                                return refresh_seen_us(b);
+                                return seen;
                             }
                             let r = b.refresh_at.unix_micros();
                             let s = b.sweep_at.map_or(r, Timestamp::unix_micros);
-                            if spec.grain_seconds == 60 {
-                                r.min(s) - margin
-                            } else if s + margin <= r {
-                                s - margin
+                            if spec.grain_seconds == 60 || s + margin <= r {
+                                seen.min(s - margin)
                             } else {
-                                // Sweep ran after 1h_refresh (:05..:15): R3 has no sweep boost yet,
-                                // so bound conservatively at the recent window's first minute + 2m.
-                                (r - margin).min(recent_min + late_offset * SECOND_US)
+                                seen.min(recent_min + late_offset * SECOND_US)
                             }
                         })
                         .min()?;
@@ -2588,11 +2642,17 @@ mod tests {
                 refresh_at: Timestamp::parse_iso("2027-01-02T10:10:30Z").unwrap(),
                 sweep_at: Some(Timestamp::parse_iso("2027-01-02T10:05:00Z").unwrap()),
                 repair_at: None,
+                source_refresh_at: None,
+                source_repair_at: None,
             })
         );
         assert_eq!(
             r3.arrivals.as_ref().unwrap().sweep_at,
             r1.arrivals.as_ref().unwrap().sweep_at
+        );
+        assert_eq!(
+            r3.arrivals.as_ref().unwrap().source_refresh_at,
+            Timestamp::parse_iso("2027-01-02T10:10:30Z")
         );
         assert_eq!(r3.arrivals.as_ref().unwrap().repair_at, None);
 
@@ -2636,6 +2696,8 @@ mod tests {
             refresh_at: t("2027-01-02T10:10:30Z"),
             sweep_at: Some(t("2027-01-02T10:05:00Z")),
             repair_at: None,
+            source_refresh_at: None,
+            source_repair_at: None,
         });
 
         // Clean range: on-time spans before seen_until stay on R1.
@@ -2789,12 +2851,16 @@ mod tests {
             refresh_at: t("2027-01-02T11:10:30Z"),
             sweep_at: Some(t("2027-01-02T11:05:00Z")),
             repair_at: None,
+            source_refresh_at: None,
+            source_repair_at: None,
         });
         r3.arrivals = Some(ArrivalBounds {
             from: t("2027-01-01T00:00:00Z"),
             refresh_at: t("2027-01-02T10:15:00Z"),
             sweep_at: Some(t("2027-01-02T11:05:00Z")),
             repair_at: None,
+            source_refresh_at: Some(t("2027-01-02T11:10:30Z")),
+            source_repair_at: None,
         });
         let arrivals = BTreeMap::from([
             (t("2027-01-02T09:30:00Z"), t("2027-01-02T10:10:00Z")),
@@ -2883,12 +2949,16 @@ mod tests {
             refresh_at: t("2027-04-02T11:10:30Z"),
             sweep_at: Some(t("2027-04-02T11:05:00Z")),
             repair_at: None,
+            source_refresh_at: None,
+            source_repair_at: None,
         });
         r3_90.arrivals = Some(ArrivalBounds {
             from: t("2027-01-01T00:00:00Z"),
             refresh_at: t("2027-04-02T10:15:00Z"),
             sweep_at: Some(t("2027-04-02T10:05:00Z")),
             repair_at: None,
+            source_refresh_at: Some(t("2027-04-02T11:10:30Z")),
+            source_repair_at: None,
         });
         let scattered: BTreeMap<Timestamp, Timestamp> = (0..18)
             .map(|i| {
@@ -2922,7 +2992,7 @@ mod tests {
         let clean_90 = route_query_with_arrivals(
             &q,
             ninety_days,
-            Some(&[r1_90, r3_90]),
+            Some(&[r1_90.clone(), r3_90.clone()]),
             now,
             None,
             &parser,
@@ -2940,11 +3010,111 @@ mod tests {
         assert_eq!(preserved.segments[1].source, RAW);
         assert_eq!(preserved.segments[1].span.start, t("2027-03-03T12:00:00Z"));
         assert_eq!(preserved.segments[1].span.end, t("2027-04-02T11:10:00Z"));
+
+        // ERROR 2 regression: 17 separated backdated hours OLDER than 30-day raw retention never
+        // punch holes in R3 (raw TTL has already dropped preexisting rows in those hours!).
+        let old_dirty: BTreeMap<Timestamp, Timestamp> = (0..17)
+            .map(|i| {
+                let m = Timestamp::from_unix_micros(
+                    t("2027-02-01T00:00:00Z").unix_micros() + i * 2 * 3600 * SECOND_US,
+                )
+                .unwrap();
+                (m, t("2027-04-02T11:10:20Z"))
+            })
+            .collect();
+        let old_preserved = route_query_with_arrivals(
+            &q,
+            ninety_days,
+            Some(&[r1_90, r3_90]),
+            now,
+            None,
+            &parser,
+            &words,
+            Some(&old_dirty),
+        )
+        .unwrap();
+        assert_eq!(old_preserved.source, "R3");
+        assert_eq!(old_preserved.segments.len(), 2);
+        assert_eq!(old_preserved.segments[0].source, "R3");
+        assert_eq!(
+            old_preserved.segments[0].span.end,
+            t("2027-04-02T10:00:00Z")
+        );
+
+        // ERROR 1 regression: 1m_refresh stalls at 10:00:30, sweep is 09:05, 1h_refresh succeeds
+        // at 10:15, 09:59 row arrives at 10:00:45 — hour 09:00 must be dirty in R3 both while
+        // 1m_refresh is stalled AND after 1m_refresh recovers at 10:16:30!
+        for (r1_at, expect_0959_source) in [
+            (t("2027-01-02T10:00:30Z"), RAW),
+            (t("2027-01-02T10:16:30Z"), "R1"),
+        ] {
+            let mut m1 = r1.clone();
+            let mut h1 = r3.clone();
+            m1.covered_until = Some(
+                Timestamp::from_unix_micros(
+                    r1_at.unix_micros().div_euclid(60 * SECOND_US) * (60 * SECOND_US),
+                )
+                .unwrap(),
+            );
+            h1.covered_until = Some(t("2027-01-02T10:00:00Z"));
+            m1.arrivals = Some(ArrivalBounds {
+                from: t("2027-01-01T00:00:00Z"),
+                refresh_at: r1_at,
+                sweep_at: Some(t("2027-01-02T09:05:00Z")),
+                repair_at: None,
+                source_refresh_at: None,
+                source_repair_at: None,
+            });
+            h1.arrivals = Some(ArrivalBounds {
+                from: t("2027-01-01T00:00:00Z"),
+                refresh_at: t("2027-01-02T10:15:00Z"),
+                sweep_at: Some(t("2027-01-02T09:05:00Z")),
+                repair_at: None,
+                source_refresh_at: Some(r1_at),
+                source_repair_at: None,
+            });
+            let stalled_span = Span::absolute(t("2027-01-02T08:00:00Z"), t("2027-01-02T10:00:00Z"));
+            let late_0959 =
+                BTreeMap::from([(t("2027-01-02T09:59:00Z"), t("2027-01-02T10:00:45Z"))]);
+            let r = route_query_with_arrivals(
+                &q,
+                stalled_span,
+                Some(&[m1.clone(), h1.clone()]),
+                t("2027-01-02T10:17:00Z"),
+                None,
+                &parser,
+                &words,
+                Some(&late_0959),
+            )
+            .unwrap();
+            assert_eq!(tiling_problem(&r.segments, &stalled_span), None);
+            assert_eq!(r.segments[0].source, "R3");
+            assert_eq!(r.segments[0].span.end, t("2027-01-02T09:00:00Z"));
+            assert_eq!(r.segments.last().unwrap().source, expect_0959_source);
+            let probe = late_arrivals_read(
+                Signal::Traces,
+                stalled_span,
+                &[m1, h1],
+                3600,
+                false,
+                t("2027-01-02T10:17:00Z"),
+            )
+            .unwrap();
+            assert!(
+                probe
+                    .parameters
+                    .iter()
+                    .any(|(_, v)| *v == ParamValue::str("2027-01-02 09:59:00.000000")),
+                "probe must catch 10:00:45 arrival even after 1m_refresh recovers: {:?}",
+                probe.parameters
+            );
+        }
     }
 
     #[test]
     fn late_arrivals_read_builds_expected_probes_and_parses_rows() {
         let t = |s: &str| Timestamp::parse_iso(s).unwrap();
+        let now = t("2027-01-02T10:12:00Z");
         let mut r1 = rollups().into_iter().find(|s| s.name == "R1").unwrap();
         r1.covered_until = Some(t("2027-01-02T10:10:00Z"));
         r1.arrivals = Some(ArrivalBounds {
@@ -2952,11 +3122,20 @@ mod tests {
             refresh_at: t("2027-01-02T10:10:30Z"),
             sweep_at: Some(t("2027-01-02T10:05:00Z")),
             repair_at: None,
+            source_refresh_at: None,
+            source_repair_at: None,
         });
         // Within sweep coverage [07:00, 10:10): single fast branch with tight floor 10:04.
         let span = Span::absolute(t("2027-01-02T08:00:00Z"), t("2027-01-02T10:12:00Z"));
-        let req =
-            late_arrivals_read(Signal::Traces, span, std::slice::from_ref(&r1), 60, false).unwrap();
+        let req = late_arrivals_read(
+            Signal::Traces,
+            span,
+            std::slice::from_ref(&r1),
+            60,
+            false,
+            now,
+        )
+        .unwrap();
         assert!(
             req.sql.contains("FROM traces_ingested_at WHERE") && !req.sql.contains("UNION ALL"),
             "{}",
@@ -2983,7 +3162,7 @@ mod tests {
         r1_old.arrivals.as_mut().unwrap().from = t("2027-01-01T00:00:00Z");
         let full_day = Span::absolute(t("2027-01-02T00:00:00Z"), t("2027-01-02T10:12:00Z"));
         let partitioned =
-            late_arrivals_read(Signal::Traces, full_day, &[r1_old], 60, false).unwrap();
+            late_arrivals_read(Signal::Traces, full_day, &[r1_old], 60, false, now).unwrap();
         assert!(partitioned.sql.contains("UNION ALL"), "{}", partitioned.sql);
         assert!(partitioned
             .parameters
@@ -2995,8 +3174,15 @@ mod tests {
             .any(|(_, v)| *v == ParamValue::str("2027-01-02 10:04:00.000000")));
 
         // With observations, probes obs_spans too.
-        let with_obs =
-            late_arrivals_read(Signal::Traces, span, std::slice::from_ref(&r1), 60, true).unwrap();
+        let with_obs = late_arrivals_read(
+            Signal::Traces,
+            span,
+            std::slice::from_ref(&r1),
+            60,
+            true,
+            now,
+        )
+        .unwrap();
         assert!(
             with_obs.sql.contains("FROM obs_spans WHERE"),
             "{}",
@@ -3005,8 +3191,15 @@ mod tests {
 
         // With repair_at set, uses tight single IngestedAt >= {since} without per-minute OR.
         r1.arrivals.as_mut().unwrap().repair_at = Some(t("2027-01-02T10:10:45Z"));
-        let repaired =
-            late_arrivals_read(Signal::Traces, span, std::slice::from_ref(&r1), 60, false).unwrap();
+        let repaired = late_arrivals_read(
+            Signal::Traces,
+            span,
+            std::slice::from_ref(&r1),
+            60,
+            false,
+            now,
+        )
+        .unwrap();
         assert!(
             !repaired.sql.contains("toIntervalSecond(120)"),
             "{}",
@@ -3015,7 +3208,7 @@ mod tests {
 
         // Span ending before cutover needs no probe.
         let old = Span::absolute(t("2027-01-02T07:00:00Z"), t("2027-01-02T08:00:00Z"));
-        assert!(late_arrivals_read(Signal::Traces, old, &[r1], 60, false).is_none());
+        assert!(late_arrivals_read(Signal::Traces, old, &[r1], 60, false, now).is_none());
 
         // Logs probe includes TimestampTime bounds (and obs_events omits them).
         let mut r2 = rollups().into_iter().find(|s| s.name == "R2").unwrap();
@@ -3025,8 +3218,10 @@ mod tests {
             refresh_at: t("2027-01-02T10:10:30Z"),
             sweep_at: None,
             repair_at: Some(t("2027-01-02T10:10:45Z")),
+            source_refresh_at: None,
+            source_repair_at: None,
         });
-        let logs_req = late_arrivals_read(Signal::Logs, span, &[r2], 60, true).unwrap();
+        let logs_req = late_arrivals_read(Signal::Logs, span, &[r2], 60, true, now).unwrap();
         assert!(logs_req.sql.contains("FROM logs WHERE") && logs_req.sql.contains("TimestampTime"));
         assert!(logs_req.sql.contains("FROM obs_events WHERE"));
 

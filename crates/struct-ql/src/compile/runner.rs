@@ -797,6 +797,7 @@ impl Runner {
         span: Span,
         catalog: &[RollupSpec],
         max_grain_seconds: i64,
+        now: Timestamp,
     ) -> Result<Result<BTreeMap<Timestamp, Timestamp>, String>, Fail> {
         let key: LateProbeKey = (
             signal,
@@ -813,25 +814,31 @@ impl Runner {
             .observations
             .as_ref()
             .is_some_and(|obs| !obs.of(signal).is_empty());
-        let outcome =
-            match late_arrivals_read(signal, span, catalog, max_grain_seconds, has_observations) {
-                None => Ok(BTreeMap::new()),
-                Some(request) => {
-                    // A probe belongs to no planned read, while still running under the signal's limits.
-                    self.reading = None;
-                    let prev_signal = self.signal.replace(signal);
-                    let answer = self
-                        .execute_or_cause(request.sql, request.parameters, &request.settings)
-                        .await;
-                    self.signal = prev_signal;
-                    match answer? {
-                        Ok(rows) => parse_late_arrivals(&rows).map_err(|e| {
-                            format!("late-row probe returned unreadable rows: {}", e.text())
-                        }),
-                        Err(cause) => Err(format!("late-row probe failed ({})", cause.type_name)),
-                    }
+        let outcome = match late_arrivals_read(
+            signal,
+            span,
+            catalog,
+            max_grain_seconds,
+            has_observations,
+            now,
+        ) {
+            None => Ok(BTreeMap::new()),
+            Some(request) => {
+                // A probe belongs to no planned read, while still running under the signal's limits.
+                self.reading = None;
+                let prev_signal = self.signal.replace(signal);
+                let answer = self
+                    .execute_or_cause(request.sql, request.parameters, &request.settings)
+                    .await;
+                self.signal = prev_signal;
+                match answer? {
+                    Ok(rows) => parse_late_arrivals(&rows).map_err(|e| {
+                        format!("late-row probe returned unreadable rows: {}", e.text())
+                    }),
+                    Err(cause) => Err(format!("late-row probe failed ({})", cause.type_name)),
                 }
-            };
+            }
+        };
         self.probed_late_arrivals.insert(key, outcome.clone());
         Ok(outcome)
     }
@@ -882,11 +889,17 @@ impl Runner {
                             .max()
                             .unwrap_or(60);
                         match self
-                            .probe_late_arrivals(query.signal, span, &routing.catalog, max_grain)
+                            .probe_late_arrivals(
+                                query.signal,
+                                span,
+                                &routing.catalog,
+                                max_grain,
+                                routing.now,
+                            )
                             .await?
                         {
                             Ok(arrivals) if arrivals.is_empty() => Ok(route),
-                            Ok(arrivals) => route_query_with_arrivals(
+                            Ok(arrivals) => match route_query_with_arrivals(
                                 query,
                                 span,
                                 Some(&routing.catalog),
@@ -895,7 +908,18 @@ impl Runner {
                                 &*parser,
                                 &words,
                                 Some(&arrivals),
-                            ),
+                            ) {
+                                Err(Fail::Condition(_)) => {
+                                    match preserve_history_on_probe_failure(&route, routing.now) {
+                                        Some(preserved) => Ok(preserved),
+                                        None => Err(Fail::Condition(ConditionError::new(
+                                            "ConditionError",
+                                            "",
+                                        ))),
+                                    }
+                                }
+                                other => other,
+                            },
                             Err(why) => {
                                 match preserve_history_on_probe_failure(&route, routing.now) {
                                     Some(preserved) => Ok(preserved),

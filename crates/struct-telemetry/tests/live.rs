@@ -83,7 +83,7 @@ async fn records(database: &str) -> u64 {
 
 /// The migrations' objects (the baseline's 50 and the dead letters' table) and the runner's own
 /// table.
-const AT_HEAD: u64 = 54;
+const AT_HEAD: u64 = 60;
 
 /// Every migration's name, as a run that applies them all reports them.
 fn every_migration() -> Vec<String> {
